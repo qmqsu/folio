@@ -270,6 +270,17 @@ bool folio_update_install(const folio_update_info_t* info,char* error,size_t cap
 bool folio_update_confirm_boot(bool ready){return ready;}
 void esp_restart(void){++restart_calls;}
 static unsigned card_sync_calls, emergency_replies, voluntary_off_calls, power_suspend_calls;
+static bool mock_sensor_on;
+static sc7a20h_sample_t mock_accel;
+bool sc7a20h_powered(void* sensor) { (void)sensor;return mock_sensor_on; }
+esp_err_t sc7a20h_power_down(void* sensor) { (void)sensor;mock_sensor_on=false;return ESP_OK; }
+esp_err_t sc7a20h_apply_config(void* sensor,const sc7a20h_sensor_config_t* config) {
+    (void)sensor;assert(config->odr==SC7A20H_ODR_50 && config->fs==SC7A20H_FS_4G);
+    mock_sensor_on=true;return ESP_OK;
+}
+esp_err_t read_pico_accel_read(void* sensor,sc7a20h_sample_t* sample) {
+    (void)sensor;*sample=mock_accel;return ESP_OK;
+}
 static int64_t mock_us = 1000000;
 static uint32_t mock_utc = 1793021760; // 2026-10-26 21:36, Asia/Shanghai.
 static bool mock_clock_valid = true;
@@ -419,7 +430,7 @@ esp_err_t folio_power_suspend(read_pico_handle_t* hardware, bool off) {
 void folio_settings_defaults(folio_settings_t* settings) {
     *settings = (folio_settings_t){.font_size = 38, .margin = 48, .line_gap = 10, .paragraph_gap = 12,
         .refresh_every = 8, .idle_minutes = 5, .timezone_minutes = 480, .justify = 1,
-        .auto_resume = 0, .home_chart = 0, .auto_shutdown_minutes=30};
+        .auto_resume = 0, .home_chart = 0, .auto_shutdown_minutes=30, .tap_layout=FOLIO_TAP_NEXT_RIGHT};
 }
 bool folio_settings_load(folio_settings_t* settings) { folio_settings_defaults(settings); return true; }
 bool folio_settings_save(const folio_settings_t* settings) {
@@ -544,6 +555,7 @@ static void save_pgm(const char* directory, const char* name) {
 static void tap_rect(EpdRect r) { handle_tap(r.x + r.width / 2, r.y + r.height / 2); }
 static void tap_row(unsigned row) { handle_tap(200, LIST_TOP + (int)row * LIST_ROW + 48); }
 static void open_tools(void) { handle_tap(342, 600); assert(s_view == VIEW_TOOLS); }
+
 static void assert_body_bounds(void) {
     memset(screen, 255, sizeof(screen));
     (void)folio_font_set_size(s_font, s_settings.font_size);
@@ -749,6 +761,70 @@ static void advance_clock(unsigned seconds) {
     mock_us += (int64_t)seconds * 1000000;
     mock_utc += seconds;
 }
+static void test_page_controls(const char* directory) {
+    uint32_t start=folio_reader_position(s_reader);
+    s_hw.sensor_ready=true;
+    const int next[][2]={{342,0},{341,1215},{0,608},{683,607}};
+    const int prev[][2]={{341,1215},{342,0},{683,607},{0,608}};
+    const int next_edge[][2]={{456,608},{227,608},{342,810},{342,404}};
+    const int prev_edge[][2]={{227,608},{456,608},{342,404},{342,810}};
+    const int menu[][2]={{342,608},{228,405},{455,809}};
+    for(unsigned i=0;i<4;++i) {
+        handle_key(1,false);tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));
+        bool second_before=tap_next_second_half(s_settings.tap_layout);
+        tap_rect(turn_choice(0,i>=2));
+        assert(tap_layout_vertical(s_settings.tap_layout)==(i>=2) && tap_next_second_half(s_settings.tap_layout)==second_before);
+        tap_rect(turn_choice(1,i%2==0));
+        assert(s_settings.tap_layout==i+1);
+        if(i)assert(persisted_settings.tap_layout==i+1);
+        if(i==0)save_pgm(directory,"reading-turn-horizontal");
+        if(i==2)save_pgm(directory,"reading-turn-vertical");
+        tap_rect(back_rect());tap_rect(done_rect());
+        handle_screen_press(next[i][0],next[i][1],false);
+        assert(s_view==VIEW_READING && folio_reader_position(s_reader)>start);
+        handle_screen_press(prev[i][0],prev[i][1],false);
+        assert(folio_reader_position(s_reader)==start);
+        handle_screen_press(next_edge[i][0],next_edge[i][1],false);
+        assert(s_view==VIEW_READING && folio_reader_position(s_reader)>start);
+        handle_screen_press(prev_edge[i][0],prev_edge[i][1],false);
+        assert(s_view==VIEW_READING && folio_reader_position(s_reader)==start);
+        for(unsigned j=0;j<sizeof(menu)/sizeof(menu[0]);++j) {
+            handle_screen_press(menu[j][0],menu[j][1],false);
+            assert(s_view==VIEW_TOOLS && folio_reader_position(s_reader)==start);
+            tap_rect(done_rect());
+        }
+        handle_screen_press(100,360,true);assert(s_view==VIEW_TOOLS);
+        tap_rect(done_rect());
+    }
+    handle_key(1,false);tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));
+    tap_rect(turn_choice(0,0));tap_rect(turn_choice(1,1));tap_rect(toggle_rect(800,true));
+    tap_rect(back_rect());tap_rect(done_rect());
+    assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
+    int64_t now=mock_us;
+    mock_accel=(sc7a20h_sample_t){.z_mg=1000,.status=8};
+    for(unsigned i=0;i<30;++i)refresh_shake(false,now+=20000);
+    assert(mock_sensor_on && folio_reader_position(s_reader)==start);
+    mock_accel.x_mg=1100;refresh_shake(false,now+=20000);
+    assert(folio_reader_position(s_reader)==start);
+    mock_accel.x_mg=-1000;refresh_shake(false,now+=60000);
+    uint32_t after=folio_reader_position(s_reader);assert(after>start);
+    for(unsigned i=0;i<25;++i) {
+        mock_accel.x_mg=i%2?1100:-1100;refresh_shake(false,now+=20000);
+    }
+    assert(folio_reader_position(s_reader)==after);
+    open_tools();refresh_shake(false,now+=20000);assert(!mock_sensor_on);
+    tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
+    tap_rect(back_rect());tap_rect(done_rect());handle_key(0,false);
+    assert(folio_reader_position(s_reader)==start && !s_settings.shake_next);
+    int64_t last=s_last_activity;
+    unsigned regions=region_frames;
+    uint32_t clock=screen_hash(reader_clock_rect);
+    advance_clock(60);refresh_home_clock();
+    assert(s_last_activity==last && region_frames==regions+1 && screen_hash(reader_clock_rect)!=clock);
+    refresh_home_clock();assert(region_frames==regions+1);
+    puts("four half-screen directions, fixed center tap menu and boundaries, long press, shake gating and minute clock tick passed");
+}
+
 static void tap_nav(unsigned index) { handle_tap(138 + (int)index * 204, 1168); }
 static void fixture_activity(void) {
     // The demo history belongs only to this disposable fake card. Exercise the
@@ -2069,9 +2145,12 @@ static void test_native_font_selection(const char* directory) {
     save_pgm(directory,"174-font-download");
     go_back(); assert(s_view==VIEW_FONTS);
     select_font(2); /* No usable resource but the original Songti can be restored. */
-    assert(s_view == VIEW_ERROR && strstr(s_error, "folio-fonts/") && strstr(s_error, "内存不足"));
+    assert(s_view == VIEW_ERROR && strstr(s_error, "folio-fonts") && strstr(s_error, "修复") && s_font_repair_face==2);
     assert_font_identity(ids[0], ids[2]);
     save_pgm(directory, "173-native-card-recovery-hint");
+    show_view(VIEW_FONTS,true);handle_tap(550,LIST_TOP+2*LIST_ROW+48);
+    assert(s_view==VIEW_UPDATE && s_download_face==2);
+    go_back();assert(s_view==VIEW_FONTS);
     retained = s_font; opens = font_open_attempts;
     fail_settings_write = true; select_font(0); fail_settings_write = false;
     assert_font_identity(ids[0], ids[2]);
@@ -2264,6 +2343,7 @@ int main(int argc, char** argv) {
     uint32_t first = folio_reader_position(s_reader);
     handle_tap(600, 600); assert(folio_reader_position(s_reader) > first);
     handle_key(0, false); assert(folio_reader_position(s_reader) == first);
+    test_page_controls(argv[2]);
     open_tools();
     const folio_catalog_metadata_t* timed_book=folio_catalog_metadata(s_catalog,s_current_book);
     assert(timed_book);uint64_t timed_before=timed_book->reading_seconds;

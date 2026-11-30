@@ -16,7 +16,7 @@ static void setup_save(view_t view) {
     if(!folio_settings_save(&s_settings))show_error("设置未能保存，请重试。",view);else show_view(view,false);
 }
 static void draw_wifi(void) {
-    page_header("返回","Wi-Fi","2.4 GHz · 需要联网时自动连接已保存网络");
+    page_header("返回","Wi-Fi","2.4 GHz · 记满 8 个后忘记最久未用的网络");
     folio_network_status_t state;folio_network_get_status(&state);
     panel((EpdRect){48,232,588,88});
     wr_paragraph(72,266,612,24,32,2,INK,s_setup_message);

@@ -104,6 +104,7 @@ static bool s_online_leaving, s_online_card_lost, s_online_wifi_setup;
 static bool s_online_stopping;
 static view_t s_online_target = VIEW_DEVICE;
 static unsigned s_online_wait, s_download_face;
+static unsigned s_font_repair_face;
 static int64_t s_online_deadline, s_online_draw_at;
 static folio_online_snapshot_t s_online_snapshot;
 static char s_online_message[192];
@@ -129,6 +130,7 @@ static bool s_wr_searching;
 static char s_wr_query[FOLIO_CATALOG_QUERY_CAP];
 static bool s_power_initialized;
 static bool s_suspend_pending, s_suspend_power_off;
+static void turn_page(bool next);
 static void* s_ui_task;
 static folio_power_event_t s_deferred_power;
 bool folio_main_io_cancelled(void) {
@@ -239,6 +241,78 @@ static void scan_fonts(void) {
         if (n > 0 && (size_t)n < sizeof(*s_fonts)) ++s_font_count;
     }
     closedir(dir);
+}
+
+// Estimate gravity while the reader is steady. A shake needs two opposite
+// impulses on the same axis, then a fresh period of rest before the next page.
+typedef struct {
+    int gravity[3];
+    int axis, sign;
+    int64_t last_sample, steady_since, peak_at;
+    bool armed;
+} shake_gesture_t;
+static shake_gesture_t s_shake;
+static int64_t s_next_shake_poll;
+
+static bool shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample, int64_t now) {
+    const int mg[]={sample->x_mg,sample->y_mg,sample->z_mg};
+    if(!gesture->last_sample || now-gesture->last_sample>150000) {
+        *gesture=(shake_gesture_t){.last_sample=now,.steady_since=now};
+        memcpy(gesture->gravity,mg,sizeof(mg));
+        return false;
+    }
+    gesture->last_sample=now;
+    int delta[3],axis=0;
+    for(int i=0;i<3;++i) {
+        delta[i]=mg[i]-gesture->gravity[i];
+        if(abs(delta[i])>abs(delta[axis]))axis=i;
+    }
+    if(gesture->peak_at && now-gesture->peak_at>320000)gesture->peak_at=0;
+    if(!gesture->armed || (abs(delta[axis])<220 && !gesture->peak_at)) {
+        for(int i=0;i<3;++i)gesture->gravity[i]+=delta[i]/4;
+        if(abs(delta[axis])>=220)gesture->steady_since=now;
+        else if(now-gesture->steady_since>=400000)gesture->armed=true;
+    }
+    if(!gesture->armed)return false;
+    if(gesture->peak_at) {
+        if(now-gesture->peak_at>=40000 && gesture->sign*delta[gesture->axis]<=-750) {
+            *gesture=(shake_gesture_t){0};return true;
+        }
+    } else if(abs(delta[axis])>=750) {
+        gesture->peak_at=now;gesture->axis=axis;gesture->sign=delta[axis]>0?1:-1;
+    }
+    return false;
+}
+
+static void refresh_shake(bool touching, int64_t now) {
+    if(!s_hw.sensor_ready)return;
+    if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending) {
+        if(sc7a20h_powered(s_hw.sensor) && now>=s_next_shake_poll) {
+            if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+1000000;
+        }
+        s_shake=(shake_gesture_t){0};
+        return;
+    }
+    if(touching) {s_shake=(shake_gesture_t){0};return;}
+    if(now<s_next_shake_poll)return;
+    if(!sc7a20h_powered(s_hw.sensor)) {
+        sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
+        config.odr=SC7A20H_ODR_50;
+        config.fs=SC7A20H_FS_4G;
+        bool ok=sc7a20h_apply_config(s_hw.sensor,&config)==ESP_OK;
+        s_next_shake_poll=now+(ok?40000:1000000);
+        return;
+    }
+    s_next_shake_poll=now+20000;
+    sc7a20h_sample_t sample;
+    if(read_pico_accel_read(s_hw.sensor,&sample)!=ESP_OK) {
+        s_shake=(shake_gesture_t){0};s_next_shake_poll=now+1000000;return;
+    }
+    if((sample.status & 0x08) && shake_detect(&s_shake,&sample,now)) {
+        s_last_activity=now;
+        activity_track(true,true);
+        turn_page(true);
+    }
 }
 
 static bool save_reader(void) {
@@ -475,7 +549,7 @@ static bool handle_card_lost(void) {
     close_reader(); catalog_close(); activity_close(); folio_cover_clear_cache();
     // A resident native font remains usable even when its resource later becomes
     // unavailable. Do not replace it with Songti merely because the card vanished.
-    if (!s_font || !folio_font_is_builtin_path(s_active_font) || !folio_font_builtin_label(s_active_font)) {
+    if (!s_font || folio_font_paged_asset(s_font) || !folio_font_is_builtin_path(s_active_font) || !folio_font_builtin_label(s_active_font)) {
         folio_font_close(s_font); s_font = NULL;
         load_system_font();
     }
@@ -628,6 +702,10 @@ static void select_font(size_t index) {
     folio_font_close(s_font); s_font = NULL;
     enum { FONT_LOAD_FAILED, FONT_READER_FAILED, FONT_SAVE_FAILED } failure = FONT_LOAD_FAILED;
     bool ready = open_active_font(candidate.font_path);
+    if(index>0 && index<FOLIO_FONT_BUILTIN_COUNT) {
+        if(!ready)s_font_repair_face=index;
+        else if(s_font_repair_face==index)s_font_repair_face=0;
+    }
     if (ready && had_reader) {
         failure = FONT_READER_FAILED;
         ready = reopen_font_reader(book, anchor, previous_cover);
@@ -661,7 +739,7 @@ static void select_font(size_t index) {
     const char* message = failure == FONT_SAVE_FAILED ? "字体选择未能保存，已恢复原字体和阅读位置。" :
         failure == FONT_READER_FAILED ? "新字体未能完成阅读排版，已恢复原字体和阅读位置。" :
         !strcmp(candidate.font_path, FOLIO_FONT_BUILTIN_PATH) ? "内置宋体未能加载，已恢复原字体。" :
-        folio_font_is_builtin_path(candidate.font_path) ? "已恢复原字体。可将配套字库放入 TF 卡根目录 folio-fonts/ 后重试；内存不足时也无法加载。" :
+        folio_font_is_builtin_path(candidate.font_path) ? "配套字体未能加载。可在字体列表点“修复”重新下载，或检查 TF 卡上的 folio-fonts 目录。" :
         "无法加载这款字体，已恢复原字体。请检查 TF 卡和 TrueType glyf 字体文件。";
     show_error(message, s_fonts_return);
 }
@@ -928,8 +1006,13 @@ static void handle_tap(int x,int y) {
         else { int row=library_hit(x,y);size_t i=s_shelf_page*LIBRARY_PAGE_SIZE+(size_t)(row<0?0:row);
             if(row>=0 && i<s_shelf_count)open_book_absolute(s_shelf_indexes[i],true); }
     } else if(s_view==VIEW_READING) {
-        if(x>=width()/3 && x<2*width()/3)show_view(VIEW_TOOLS,true);
-        else turn_page(x>=2*width()/3);
+        int w=width(), h=height();
+        if (x>=w/3 && x<2*w/3 && y>=h/3 && y<2*h/3) {
+            show_view(VIEW_TOOLS,true);
+            return;
+        }
+        bool second_half = tap_layout_vertical(s_settings.tap_layout) ? y>=h/2 : x>=w/2;
+        turn_page(second_half == tap_next_second_half(s_settings.tap_layout));
     } else if(s_view==VIEW_TOOLS) {
         if(y<480 || hit((EpdRect){56,504,368,116},x,y) || hit((EpdRect){56,1064,572,112},x,y)) {tools_action(0);return;}
         const int actions[]={1,3,2,4,5,6};
@@ -943,7 +1026,7 @@ static void handle_tap(int x,int y) {
         size_t index=s_list_page*list_rows()+(size_t)row;
         if(s_view==VIEW_FONTS) {
             if(index>0 && index<FOLIO_FONT_BUILTIN_COUNT && x>=470 && strcmp(s_fonts[index],s_active_font) &&
-               !folio_font_builtin_installed(s_fonts[index])) {
+               (s_font_repair_face==index || !folio_font_builtin_installed(s_fonts[index]))) {
                 s_download_face=index;s_update_local=false;s_online_message[0]=0;
                 s_online_confirm=false;memset(&s_online_snapshot,0,sizeof(s_online_snapshot));
                 show_view(VIEW_UPDATE,true);
@@ -977,7 +1060,10 @@ static void handle_tap(int x,int y) {
         if(hit((EpdRect){48,216,588,96},x,y)) {
             bool right=x>=342;
             if(s_settings_tab==1){if(!right)show_view(VIEW_HOME_SETTINGS,true);return;}
-            unsigned tab=right?2:0; if(tab!=s_settings_tab){s_settings_tab=tab;show_view(VIEW_SETTINGS,true);}return;
+            for(unsigned i=0;i<3;++i)if(hit(reading_choice(216,i),x,y) && s_settings_tab!=reading_tabs[i]){
+                s_settings_tab=reading_tabs[i];show_view(VIEW_SETTINGS,true);break;
+            }
+            return;
         }
         if(!s_settings_tab) {
             if(hit((EpdRect){48,328,588,160},x,y)){enter_fonts();return;}
@@ -1004,6 +1090,27 @@ static void handle_tap(int x,int y) {
                 change_setting(15,(int)i);return;
             }
         } else {
+            if(s_settings_tab==3) {
+                folio_settings_t choice=s_settings;
+                static const folio_tap_layout_t layouts[2][2] = {
+                    {FOLIO_TAP_NEXT_LEFT, FOLIO_TAP_NEXT_RIGHT},
+                    {FOLIO_TAP_NEXT_TOP, FOLIO_TAP_NEXT_BOTTOM}
+                };
+                bool vertical=tap_layout_vertical(choice.tap_layout);
+                bool second=tap_next_second_half(choice.tap_layout);
+                for (unsigned col=0; col<2; ++col) {
+                    if (hit(turn_choice(0,col),x,y)) vertical=col;
+                    if (hit(turn_choice(1,col),x,y)) second=col;
+                }
+                choice.tap_layout=layouts[vertical][second];
+                int shake=toggle_hit(800,x,y,choice.shake_next);
+                if(shake>=0 && s_hw.sensor_ready)choice.shake_next=shake;
+                if(choice.tap_layout!=s_settings.tap_layout || choice.shake_next!=s_settings.shake_next) {
+                    if(!folio_settings_save(&choice))show_error("翻页设置未能保存，请重试。",VIEW_SETTINGS);
+                    else {s_settings=choice;show_view(VIEW_SETTINGS,false);}
+                }
+                return;
+            }
             int t=toggle_hit(336,x,y,!s_settings.footer_hidden);
             if(t>=0){if(t!=(int)!s_settings.footer_hidden)change_setting(9,1);return;}
             for(unsigned i=0;i<2;++i) {
@@ -1029,6 +1136,12 @@ static void handle_tap(int x,int y) {
     }
 }
 static int key_at(int x,int y) {return y>=KEY_AREA_TOP && x>=0 && x<KEY_AREA_WIDTH?x/KEY_PITCH:-1;}
+static void handle_screen_press(int x,int y,bool held) {
+    if(held && s_view==VIEW_READING &&
+       hit((EpdRect){0,0,width(),height()},x,y)) {
+        show_view(VIEW_TOOLS,true);
+    } else handle_tap(x,y);
+}
 static void handle_key(int key,bool held) {
     activity_track(s_view==VIEW_READING,true);
     if(online_active() && s_view!=VIEW_OFF_CONFIRM) {
@@ -1053,12 +1166,22 @@ static void handle_key(int key,bool held) {
         else move_list(key==0?-1:1);
     } else if(s_view==VIEW_FILES && key!=1)files_move(key==0?-1:1);
     else if(key==1)go_back();
-    else if(s_view==VIEW_SETTINGS && s_settings_tab!=1){s_settings_tab=s_settings_tab?0:2;show_view(VIEW_SETTINGS,true);}
+    else if(s_view==VIEW_SETTINGS && s_settings_tab!=1){
+        unsigned index=s_settings_tab==0?0:s_settings_tab==3?1:2;
+        s_settings_tab=reading_tabs[(index+(key==2?1:2))%3];show_view(VIEW_SETTINGS,true);
+    }
 }
 // Clock refresh is automatic, so it must not postpone the user's idle lock.
 static void refresh_home_clock(void) {
     if(s_reader_notice && s_view==VIEW_READING && esp_timer_get_time()>=s_reader_notice_until){s_reader_notice=NULL;show_view(VIEW_READING,false);}
     uint32_t minute=folio_power_unix_time()/60;
+    if(s_view==VIEW_READING && s_font && s_reader && !s_reader_cover && !s_settings.footer_hidden &&
+       minute!=s_reader_clock_minute) {
+        int64_t idle=s_last_activity;
+        epd_fill_rect(reader_clock_rect,PAPER,fb());
+        draw_reader_clock();present_region(reader_clock_rect);
+        s_last_activity=idle;
+    }
     if(s_view==VIEW_HOME && s_font) {
         bool changed=minute!=s_home_clock_minute;
         int64_t now=esp_timer_get_time();
@@ -1173,7 +1296,8 @@ void app_main(void) {
                         int first_key = key_at(start_x, start_y), last_key = key_at(last_x, last_y);
                         int dx = last_x - start_x, dy = last_y - start_y;
                         if (first_key >= 0 && last_key == first_key) handle_key(first_key, now - press_time >= 600000);
-                        else if (first_key < 0 && last_key < 0 && abs(dx) < 36 && abs(dy) < 36) handle_tap(last_x, last_y);
+                        else if (first_key < 0 && last_key < 0 && abs(dx) < 36 && abs(dy) < 36)
+                            handle_screen_press(last_x,last_y,now-press_time>=600000);
                         else if (first_key < 0 && last_key < 0 && abs(dx) >= 100 && abs(dy) < 80) {
                             if (s_view == VIEW_READING) turn_page(dx < 0);
                             else if (s_view == VIEW_LIBRARY || s_view == VIEW_TOC || s_view == VIEW_BOOKMARKS || s_view == VIEW_FONTS) move_list(dx < 0 ? 1 : -1);
@@ -1199,9 +1323,10 @@ void app_main(void) {
             next_activity_save=now+30000000;
             activity_record_book(); activity_flush(); (void)catalog_save();
         }
-        if(!pressed){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
+        refresh_shake(pressed,esp_timer_get_time());
         uint32_t browser_utc;
         if(folio_network_take_utc(&browser_utc)) {bool saved=folio_power_set_time(browser_utc);setup_time_received(saved);if(!saved)ESP_LOGW(TAG,"PMU time could not be saved");}
+        if(!pressed){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
         if (idle_lock_due(pressed)) suspend_device(false);
         read_pico_epd_service();
         // Short taps must be sampled down and up; slower polling loses them.

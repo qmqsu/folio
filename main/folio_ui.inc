@@ -431,14 +431,11 @@ static void reader_chapter_label(size_t chapter,int size,int max_width,char* out
     }
     snprintf(out,cap,"%s",raw);
 }
-static void draw_reader_footer(void) {
-    if(s_settings.footer_hidden)return;
-    epd_fill_rect((EpdRect){0,1160,684,56},PAPER,fb());
-    size_t chapter=folio_reader_current_chapter(s_reader);
-    char chapter_label[192];
-    reader_chapter_label(chapter,22,240,chapter_label,sizeof(chapter_label));
-    const char* heading=chapter==SIZE_MAX?folio_reader_title(s_reader):chapter_label;
-    char clock[24],power[32],page[40];ui_clock(clock,sizeof(clock));
+static const EpdRect reader_clock_rect = {0,1160,216,56};
+static uint32_t s_reader_clock_minute;
+static void draw_reader_clock(void) {
+    s_reader_clock_minute = folio_power_unix_time() / 60;
+    char clock[24],power[32];ui_clock(clock,sizeof(clock));
     folio_power_status(power,sizeof(power),s_settings.timezone_minutes);
     const char* battery=strrchr(power,' ');battery=battery?battery+1:"--%";
     const char* period=ui_period();
@@ -453,6 +450,15 @@ static void draw_reader_footer(void) {
         int time_width=text_width(22,clock);
         label(32,1198,132,22,MUTED,clock);label(32+time_width+14,1198,210,22,MUTED,battery);
     }
+}
+static void draw_reader_footer(void) {
+    if(s_settings.footer_hidden)return;
+    epd_fill_rect((EpdRect){0,1160,684,56},PAPER,fb());
+    draw_reader_clock();
+    size_t chapter=folio_reader_current_chapter(s_reader);
+    char chapter_label[192], page[40];
+    reader_chapter_label(chapter,22,240,chapter_label,sizeof(chapter_label));
+    const char* heading=chapter==SIZE_MAX?folio_reader_title(s_reader):chapter_label;
     centered_in((EpdRect){222,1178,240,30},22,MUTED,heading);
     unsigned mode=FOLIO_READER_FOOTER(&s_settings);
     if(mode==2)snprintf(page,sizeof(page),"%u%%",s_settings.progress_chapter?folio_reader_chapter_percent(s_reader):folio_reader_percent(s_reader));
@@ -550,17 +556,31 @@ static void draw_contents(bool bookmarks) {
     }
     pager(s_list_page,count,list_rows());
 }
-// Two tab groups share the settings screens: 排版/阅读显示 (tabs 0/2) and
-// 外观/电源 (VIEW_HOME_SETTINGS and tab 1).
 static void toggle_row(int y,const char* name,bool on) {
     label(72,baseline_for_center_y(30,name,y+48),332,30,INK,name);
     action(toggle_rect(y,false),"关闭",!on); action(toggle_rect(y,true),"开启",on);
 }
 static bool power_group(void) { return s_view==VIEW_HOME_SETTINGS || s_settings_tab==1; }
+static const unsigned reading_tabs[] = {0, 3, 2};
+static EpdRect reading_choice(int y, unsigned i) { return (EpdRect){48+(int)i*200,y,188,96}; }
+static bool tap_layout_vertical(folio_tap_layout_t layout) {
+    return layout == FOLIO_TAP_NEXT_TOP || layout == FOLIO_TAP_NEXT_BOTTOM;
+}
+static bool tap_next_second_half(folio_tap_layout_t layout) {
+    return layout == FOLIO_TAP_NEXT_RIGHT || layout == FOLIO_TAP_NEXT_BOTTOM;
+}
+static EpdRect turn_choice(unsigned row, unsigned column) {
+    return (EpdRect){48 + 300 * (int)column, 400 + 176 * (int)row, 288, 96};
+}
 static void settings_tabs(void) {
-    bool power=power_group();
-    const char* names[2]={power?"外观":"排版",power?"电源":"阅读显示"};
-    unsigned selected=power ? s_view==VIEW_SETTINGS : s_settings_tab==2;
+    if (!power_group()) {
+        const char* names[] = {"排版","翻页","阅读显示"};
+        for (unsigned i=0;i<3;++i)
+            action(reading_choice(216,i),names[i],s_settings_tab==reading_tabs[i]);
+        return;
+    }
+    const char* names[2]={"外观","电源"};
+    unsigned selected=s_view==VIEW_SETTINGS;
     for(unsigned i=0;i<2;++i)action((EpdRect){48+(int)i*300,216,288,96},names[i],selected==i);
 }
 static void draw_settings(void) {
@@ -611,6 +631,22 @@ static void draw_settings(void) {
             for(unsigned i=0;i<AUTO_SHUTDOWN_CHOICES;++i)if(s_settings.auto_shutdown_minutes==auto_shutdown_minutes[i])
                 folio_gfx_round_rect(fb(),auto_shutdown_choice(i),UI_RADIUS,MUTED,3);
         }
+    } else if(s_settings_tab==3) {
+        bool vertical = tap_layout_vertical(s_settings.tap_layout);
+        const char* titles[] = {"翻页区域", "下一页"};
+        const char* options[][2] = {{"左右半屏", "上下半屏"}, {vertical ? "上" : "左", vertical ? "下" : "右"}};
+        bool selected[] = {vertical, tap_next_second_half(s_settings.tap_layout)};
+        for (unsigned row = 0; row < 2; ++row) {
+            label(48,turn_choice(row,0).y-24,636,30,INK,titles[row]);
+            for (unsigned column = 0; column < 2; ++column)
+                action(turn_choice(row,column),options[row][column],selected[row]==column);
+        }
+        label(48,740,636,26,MUTED,"轻点屏幕中央打开菜单");
+        if(s_hw.sensor_ready)toggle_row(800,"晃动翻页",s_settings.shake_next);
+        else {
+            label(72,baseline_for_center_y(30,"晃动翻页",848),332,30,INK,"晃动翻页");
+            centered_in((EpdRect){344,800,292,96},26,MUTED,"运动传感器不可用");
+        }
     } else {
         toggle_row(336,"底部状态",!s_settings.footer_hidden);
         const char* titles[]={"显示方式","计算范围"};
@@ -627,7 +663,7 @@ static void draw_settings(void) {
         label(48,864,636,26,MUTED,"下划线深浅");
         const char* shades[]={"浅","中","深"};
         for(unsigned i=0;i<3;++i)action((EpdRect){48+(int)i*200,880,188,96},shades[i],s_settings.underline_shade==i);
-        centered_in((EpdRect){48,1000,588,64},26,MUTED,s_settings.footer_hidden?"状态已隐藏 · 点屏幕中间可打开菜单":"页码与百分比均使用所选计算范围");
+        centered_in((EpdRect){48,1000,588,64},26,MUTED,s_settings.footer_hidden?"底部状态已隐藏":"页码与百分比均使用所选计算范围");
     }
 }
 static void draw_fonts(void) {
@@ -642,14 +678,15 @@ static void draw_fonts(void) {
         int y=LIST_TOP+(int)row*LIST_ROW; bool current=strcmp(s_fonts[i],s_active_font)==0;
         bool remembered=strcmp(s_fonts[i],desired)==0;
         bool missing=i>0 && i<FOLIO_FONT_BUILTIN_COUNT && !current && !folio_font_builtin_installed(s_fonts[i]);
+        bool repair=i>0 && s_font_repair_face==i && !current;
         const char* state=current?(fallback?"当前使用 · 临时回退":"当前使用"):
-            remembered?"已记住 · 暂未加载":!strcmp(s_fonts[i],FOLIO_FONT_BUILTIN_PATH)?"设备内置":
+            repair?"加载失败 · 可重新下载":remembered?"已记住 · 暂未加载":!strcmp(s_fonts[i],FOLIO_FONT_BUILTIN_PATH)?"设备内置":
             missing?"未安装 · 可下载":folio_font_is_builtin_path(s_fonts[i])?"配套字库 · 已安装":"TF 卡字体";
         selected_panel((EpdRect){48,y,588,96},current);
         label(64,baseline_for_center_y(32,name,y+32),558,32,INK,name);
         label(64,baseline_for_center_y(22,state,y+72),558,22,MUTED,state);
-        if(missing)
-            action((EpdRect){470,y+8,152,80},"下载",false);
+        if(missing || repair)
+            action((EpdRect){470,y+8,152,80},repair?"修复":"下载",false);
         else if(current)icon((EpdRect){588,y+32,32,32},FOLIO_ICON_CHECK,INK);
     }
     if(!s_font_count) { centered(342,520,588,34,INK,"字体列表暂时无法加载"); centered(342,588,588,26,MUTED,"请返回后重试，原选择已保留"); }

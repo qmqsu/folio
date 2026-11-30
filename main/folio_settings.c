@@ -33,11 +33,12 @@ typedef struct {
 // Frozen legacy wire sizes include the aligned u32 checksum, not today's struct.
 #define SETTINGS_V2_BYTES 288u
 #define SETTINGS_V3_BYTES 292u
+#define SETTINGS_V5_BYTES 296u // v4 and v5 share the same layout.
 _Static_assert(offsetof(settings_record_t, settings) == 8, "preserve record header");
 _Static_assert(offsetof(folio_settings_t, footer_hidden) == 276, "preserve v2 settings");
 _Static_assert(offsetof(folio_settings_t, auto_shutdown_enabled) == 280, "preserve v3 settings");
-_Static_assert(offsetof(settings_record_t, checksum) == 292, "v4 checksum alignment");
-_Static_assert(sizeof(settings_record_t) == 296, "v4 record size");
+_Static_assert(offsetof(folio_settings_t, tap_layout) == 284, "preserve v4/v5 settings");
+_Static_assert(sizeof(settings_record_t) == 300, "v6 record size");
 
 static bool s_nvs_ready;
 
@@ -80,6 +81,7 @@ static bool valid_settings(const folio_settings_t* value) {
            value->home_chart <= 1 && value->footer_hidden <= 1 &&
            value->progress_chapter <= 1 && value->underline <= 2 && value->underline_shade <= 2 &&
            value->weight_step >= -2 && value->weight_step <= 2 && value->auto_shutdown_enabled <= 1 && valid_auto_shutdown_minutes(value->auto_shutdown_minutes) &&
+           value->tap_layout >= FOLIO_TAP_NEXT_RIGHT && value->tap_layout <= FOLIO_TAP_NEXT_TOP && value->shake_next <= 1 &&
            memchr(value->font_path, '\0', sizeof(value->font_path)) != NULL;
 }
 
@@ -96,6 +98,7 @@ void folio_settings_defaults(folio_settings_t* settings) {
     settings->justify = 1;
     settings->auto_resume = 0;
     settings->auto_shutdown_minutes = 30;
+    settings->tap_layout = FOLIO_TAP_NEXT_RIGHT;
 }
 
 bool folio_settings_load(folio_settings_t* settings) {
@@ -116,8 +119,9 @@ bool folio_settings_load(folio_settings_t* settings) {
     if (error != ESP_OK || record.magic != SETTINGS_MAGIC) return false;
     folio_settings_t loaded;
     folio_settings_defaults(&loaded);
-    if (record.version == 2 || record.version == 3) {
-        const size_t legacy_size = record.version == 2 ? SETTINGS_V2_BYTES : SETTINGS_V3_BYTES;
+    if (record.version >= 2 && record.version <= 5) {
+        const size_t sizes[] = {SETTINGS_V2_BYTES, SETTINGS_V3_BYTES, SETTINGS_V5_BYTES, SETTINGS_V5_BYTES};
+        const size_t legacy_size = sizes[record.version - 2];
         const size_t end = legacy_size - sizeof(uint32_t);
         uint32_t old_checksum;
         if (size != legacy_size) return false;
@@ -130,9 +134,10 @@ bool folio_settings_load(folio_settings_t* settings) {
             if (loaded.progress_chapter) loaded.reserved[0] &= (uint8_t)~0x60u;
         }
     } else {
-        if ((record.version != 4 && record.version != 5) || size != sizeof(record) ||
+        if (record.version != 6 || size != sizeof(record) ||
             record.checksum != checksum(&record, offsetof(settings_record_t, checksum))) return false;
         loaded = record.settings;
+        if (loaded.tap_layout == 0) loaded.tap_layout = FOLIO_TAP_NEXT_RIGHT;
     }
     // Verify the original bytes above before migrating, without resetting other preferences.
     if (record.version < 5) loaded.weight_step = 0;
@@ -147,7 +152,7 @@ bool folio_settings_save(const folio_settings_t* settings) {
     if (!s_nvs_ready || settings == NULL || !valid_settings(settings)) return false;
     settings_record_t record = {0};
     record.magic = SETTINGS_MAGIC;
-    record.version = 5;
+    record.version = 6;
     record.settings = *settings;
     record.checksum = checksum(&record, offsetof(settings_record_t, checksum));
     nvs_handle_t handle;

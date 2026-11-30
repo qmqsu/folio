@@ -13,6 +13,13 @@
 #define FOLIO_IDLE_MINUTES_MAX 30
 #define FOLIO_IDLE_MINUTES_STEP 5
 
+typedef enum {
+    FOLIO_TAP_NEXT_RIGHT = 1, // Zero was the legacy three-zone layout.
+    FOLIO_TAP_NEXT_LEFT,
+    FOLIO_TAP_NEXT_BOTTOM,
+    FOLIO_TAP_NEXT_TOP
+} folio_tap_layout_t;
+
 typedef struct {
     uint16_t font_size;
     uint16_t margin;
@@ -37,7 +44,8 @@ typedef struct {
     uint8_t auto_shutdown_enabled; // 0=off (default), 1=on; only while locked.
     int8_t weight_step; // -2..2 relative to the variable font default.
     uint16_t auto_shutdown_minutes; // 30 (default), 180, or 360. Known old choices migrate on load.
-
+    uint8_t tap_layout; // folio_tap_layout_t
+    uint8_t shake_next;
 } folio_settings_t;
 
 void folio_settings_defaults(folio_settings_t* settings);

@@ -84,6 +84,7 @@ static int tracked_inflate_init(z_streamp stream, int bits,
 static struct { void *pointer; size_t size; } allocations[1024];
 static size_t live_allocations, live_bytes, allocation_calls, allocation_fail_at = SIZE_MAX;
 static size_t allocation_sizes[65536];
+static size_t max_allocation = SIZE_MAX;
 static size_t allocation_failures;
 static unsigned file_calls, live_files, live_descriptors, live_mappings;
 static bool fail_mapping;
@@ -95,7 +96,7 @@ static void *tracked_malloc(size_t size)
 {
     CHECK(allocation_calls < sizeof(allocation_sizes) / sizeof(*allocation_sizes));
     allocation_sizes[allocation_calls++] = size;
-    if (allocation_calls >= allocation_fail_at) {
+    if (allocation_calls >= allocation_fail_at || size > max_allocation) {
         ++allocation_failures;
         return NULL;
     }
@@ -679,6 +680,20 @@ static void test_card_only(const char* missing, const char* valid_pack)
         folio_font_close(font);
         check_clean();
     }
+    max_allocation = 512 * 1024;
+    folio_font_t* kai = folio_font_open(native_paths[2],34);
+    CHECK(kai && folio_font_paged_asset(kai) && !strcmp(folio_font_paged_asset(kai),card_faces[1].path));
+    CHECK(kai->length < max_allocation && folio_font_draw_glyph(kai,frame_a,32,80,0x4e66));
+    folio_font_close(kai);
+    check_clean();
+    FILE* damaged = fopen(card_faces[1].path,"r+b");
+    CHECK(damaged && fseek(damaged,-1,SEEK_END)==0);
+    int last = fgetc(damaged);
+    CHECK(last!=EOF && fseek(damaged,-1,SEEK_END)==0 && fputc(last^1,damaged)!=EOF && fclose(damaged)==0);
+    CHECK(!folio_font_open(native_paths[2],34));
+    check_clean();
+    max_allocation = SIZE_MAX;
+    puts("WenKai: 512 KiB allocation ceiling, verified paged rendering and same-size corruption rejection passed");
     for (unsigned failure = 0; failure < 5; ++failure) {
         reset_hooks();
         fail_crypto_init = failure == 0;

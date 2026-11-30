@@ -94,6 +94,7 @@ typedef struct {
 
 typedef struct {
     FILE* file;
+    const char* asset_path; // Static path of a verified, paged distribution asset.
     uint32_t glyf_offset, glyf_length;
     uint32_t var_offsets, var_data, var_length;
     uint16_t tuple_count, tuple_peaks[64*8];
@@ -865,6 +866,7 @@ static folio_font_t* font_open_deflated(const uint8_t* data, size_t total, size_
 #if defined(ESP_PLATFORM) || defined(FOLIO_TEST_CARD_FONT)
 /* Only these unmodified OFL assets can stand in for a built-in face. */
 #include "folio_font_assets.h"
+static folio_font_t* open_card_face(FILE* file, uint32_t length, int pixel_height);
 
 static folio_font_t* font_open_card_face(const char* id, int pixel_height) {
     size_t i = 0;
@@ -886,11 +888,17 @@ static folio_font_t* font_open_card_face(const char* id, int pixel_height) {
         font->length = length;
         font->bytes = font_alloc(length);
     }
-    bool ok = font && font->bytes;
+    // Fragmented PSRAM can accommodate the metrics but not the entire face.
+    // Verify the same open file before handing ownership to the paged reader.
+    bool paged = font && !font->bytes && length > CARD_RESIDENT_LIMIT;
+    uint8_t* chunk = paged ? font_alloc(8192) : NULL;
+    size_t block = paged ? 8192 : 32768;
+    bool ok = font && (font->bytes || chunk);
     for (size_t pos = 0; ok && pos < length;) {
-        size_t n = length - pos < 32768 ? length - pos : 32768;
-        ok = !font_cancelled() && fread(font->bytes + pos, 1, n, file) == n &&
-             psa_hash_update(&hash, font->bytes + pos, n) == PSA_SUCCESS;
+        size_t n = length - pos < block ? length - pos : block;
+        uint8_t* dst = paged ? chunk : font->bytes + pos;
+        ok = !font_cancelled() && fread(dst, 1, n, file) == n &&
+             psa_hash_update(&hash, dst, n) == PSA_SUCCESS;
         pos += n;
         font_yield();
     }
@@ -900,6 +908,13 @@ static folio_font_t* font_open_card_face(const char* id, int pixel_height) {
          psa_hash_finish(&hash, digest, sizeof(digest), &n) == PSA_SUCCESS &&
          n == sizeof(digest) && !memcmp(digest, card_faces[i].sha256, n);
     psa_hash_abort(&hash);
+    free(chunk);
+    if (ok && paged) {
+        folio_font_close(font);
+        font = open_card_face(file, (uint32_t)length, pixel_height);
+        if (font) font->card->asset_path = card_faces[i].path;
+        return font;
+    }
     if (fclose(file) != 0 || !ok) { folio_font_close(font); return NULL; }
     return font_finish_builtin(font, pixel_height);
 }
@@ -1239,6 +1254,12 @@ folio_font_t* folio_font_open_first_on_card(int pixel_height, char* path_out, ui
     }
     closedir(dir);
     return font;
+}
+
+const char* folio_font_paged_asset(const folio_font_t* font) {
+    if (!font) return NULL;
+    if (font->card && font->card->asset_path) return font->card->asset_path;
+    return folio_font_paged_asset(font->fallback);
 }
 
 void folio_font_close(folio_font_t* font) {

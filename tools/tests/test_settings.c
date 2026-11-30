@@ -103,7 +103,7 @@ static void test_v3_compatibility(void) {
     assert(memcmp(&loaded, &old.settings, sizeof(old.settings)) == 0);
     assert(!loaded.auto_shutdown_enabled && loaded.auto_shutdown_minutes == 30);
     assert(folio_settings_save(&loaded));
-    assert(persisted_size == 296 && persisted[4] == 5);
+    assert(persisted_size == sizeof(settings_record_t) && persisted[4] == 6);
     assert(folio_settings_load(&loaded) && memcmp(&loaded, &old.settings, sizeof(old.settings)) == 0);
     // Damaged or shortened legacy blobs must not silently import, or erase NVS.
     for (unsigned version = 2; version <= 3; ++version) {
@@ -125,6 +125,7 @@ static void assert_default_settings(const folio_settings_t* loaded) {
     assert(memcmp(loaded, &defaults, sizeof(defaults)) == 0);
 }
 
+enum { V4_CHECKSUM = 292, V4_SIZE = 296 };
 static settings_record_t v4_fixture(uint16_t minutes, uint8_t enabled) {
     // Nondefault values in every preference make accidental resets observable.
     settings_record_t record = {.magic = 0x32534c46u, .version = 4,
@@ -134,15 +135,14 @@ static settings_record_t v4_fixture(uint16_t minutes, uint8_t enabled) {
             .reserved = {0x5b}, .font_path = "/sdcard/fonts/existing-v4.ttf", .footer_hidden = 1,
             .progress_chapter = 1, .underline = 2, .underline_shade = 2,
             .auto_shutdown_enabled = enabled, .auto_shutdown_minutes = minutes}};
-    record.checksum = checksum(&record, offsetof(settings_record_t, checksum));
+    record.checksum = checksum(&record, V4_CHECKSUM);
     return record;
 }
 
 static void store_v4_fixture(const settings_record_t* record) {
-    _Static_assert(sizeof(settings_record_t) == 296 && offsetof(settings_record_t, checksum) == 292,
-                   "keep the released v4 wire layout");
-    memcpy(persisted, record, sizeof(*record));
-    persisted_size = sizeof(*record);
+    memcpy(persisted, record, V4_CHECKSUM);
+    memcpy(persisted + V4_CHECKSUM, &record->checksum, sizeof(record->checksum));
+    persisted_size = V4_SIZE;
 }
 
 static void test_v4_compatibility(void) {
@@ -155,15 +155,16 @@ static void test_v4_compatibility(void) {
             settings_record_t original = v4_fixture(durations[i].before, enabled);
             store_v4_fixture(&original);
             folio_settings_t expected = original.settings;
+            expected.tap_layout = FOLIO_TAP_NEXT_RIGHT;
             expected.auto_shutdown_minutes = durations[i].after;
             assert(folio_settings_load(&loaded));
             // Every other byte/field, including the on/off state, must survive.
             assert(memcmp(&loaded, &expected, sizeof(expected)) == 0);
-            assert(persisted_size == sizeof(original) && memcmp(persisted, &original, sizeof(original)) == 0);
+            assert(persisted_size == V4_SIZE && memcmp(persisted, &original, V4_CHECKSUM) == 0);
             assert(folio_settings_save(&loaded));
             settings_record_t saved;
             memcpy(&saved, persisted, sizeof(saved));
-            assert(persisted_size == 296 && saved.magic == original.magic && saved.version == 5);
+            assert(persisted_size == sizeof(saved) && saved.magic == original.magic && saved.version == 6);
             assert(saved.checksum == checksum(&saved, offsetof(settings_record_t, checksum)));
             assert(folio_settings_load(&loaded) && memcmp(&loaded, &expected, sizeof(expected)) == 0);
 
@@ -172,17 +173,17 @@ static void test_v4_compatibility(void) {
             store_v4_fixture(&damaged);
             assert(!folio_settings_load(&loaded));
             assert_default_settings(&loaded);
-            assert(memcmp(persisted, &damaged, sizeof(damaged)) == 0);
+            assert(memcmp(persisted, &damaged, V4_CHECKSUM) == 0);
             if (durations[i].before != durations[i].after) {
                 // This checksum matches only the normalized bytes, never the raw blob.
                 // Normalizing before verification must not rescue such corruption.
                 damaged = v4_fixture(durations[i].after, enabled);
                 damaged.settings.auto_shutdown_minutes = durations[i].before;
-                assert(damaged.checksum != checksum(&damaged, offsetof(settings_record_t, checksum)));
+                assert(damaged.checksum != checksum(&damaged, V4_CHECKSUM));
                 store_v4_fixture(&damaged);
                 assert(!folio_settings_load(&loaded));
                 assert_default_settings(&loaded);
-                assert(memcmp(persisted, &damaged, sizeof(damaged)) == 0);
+                assert(memcmp(persisted, &damaged, V4_CHECKSUM) == 0);
             }
         }
     }
@@ -193,7 +194,7 @@ static void test_v4_compatibility(void) {
             store_v4_fixture(&malformed);
             assert(!folio_settings_load(&loaded));
             assert_default_settings(&loaded);
-            assert(memcmp(persisted, &malformed, sizeof(malformed)) == 0);
+            assert(memcmp(persisted, &malformed, V4_CHECKSUM) == 0);
         }
     }
     // A recognized old duration must not sanitize unrelated invalid fields.
@@ -201,7 +202,7 @@ static void test_v4_compatibility(void) {
         settings_record_t malformed = v4_fixture(5, 1);
         if (field == 0) malformed.settings.font_size = 60;
         else malformed.settings.auto_shutdown_enabled = 2;
-        malformed.checksum = checksum(&malformed, offsetof(settings_record_t, checksum));
+        malformed.checksum = checksum(&malformed, V4_CHECKSUM);
         store_v4_fixture(&malformed);
         assert(!folio_settings_load(&loaded));
         assert_default_settings(&loaded);
@@ -245,7 +246,7 @@ static void test_idle_minutes(void) {
             settings_record_t record = v4_fixture(180, 1);
             record.version = version;
             record.settings.idle_minutes = (uint16_t)before;
-            size_t bytes = version == 2 ? SETTINGS_V2_BYTES : version == 3 ? SETTINGS_V3_BYTES : sizeof(record);
+            size_t bytes = version == 2 ? SETTINGS_V2_BYTES : version == 3 ? SETTINGS_V3_BYTES : V4_SIZE;
             size_t end = bytes - sizeof(uint32_t);
             folio_settings_t expected;
             folio_settings_defaults(&expected);
@@ -272,11 +273,11 @@ static void test_idle_minutes(void) {
     }
     settings_record_t record = v4_fixture(180, 1);
     record.settings.idle_minutes = 61;
-    record.checksum = checksum(&record, offsetof(settings_record_t, checksum));
+    record.checksum = checksum(&record, V4_CHECKSUM);
     store_v4_fixture(&record);
     assert(!folio_settings_load(&loaded)); assert_default_settings(&loaded);
     record.settings.idle_minutes = 5;
-    record.checksum = checksum(&record, offsetof(settings_record_t, checksum));
+    record.checksum = checksum(&record, V4_CHECKSUM);
     record.settings.idle_minutes = 0; // A checksum of migrated bytes must not validate the original blob.
     store_v4_fixture(&record);
     assert(!folio_settings_load(&loaded)); assert_default_settings(&loaded);
@@ -292,6 +293,7 @@ static void test_font_preferences(void) {
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         settings_record_t record = v4_fixture(180, 1);
         snprintf(record.settings.font_path, sizeof(record.settings.font_path), "%s", paths[i]);
+        record.settings.tap_layout = FOLIO_TAP_NEXT_RIGHT;
         assert(folio_settings_save(&record.settings));
         unsigned char before[sizeof(persisted)]; memcpy(before, persisted, sizeof(before));
         assert(folio_settings_load(&loaded));
@@ -315,6 +317,25 @@ static void test_font_preferences(void) {
 }
 
 int main(void) {
+    settings_record_t old = v4_fixture(180,1);
+    old.version=5;old.settings.weight_step=-2;old.checksum=checksum(&old,V4_CHECKSUM);
+    store_v4_fixture(&old);
+    folio_settings_t gestures;
+    assert(folio_settings_load(&gestures) && gestures.weight_step==-2 && gestures.tap_layout==FOLIO_TAP_NEXT_RIGHT && !gestures.shake_next);
+    old.version=6;old.settings.tap_layout=0;old.settings.shake_next=1;
+    old.checksum=checksum(&old,offsetof(settings_record_t,checksum));
+    memcpy(persisted,&old,sizeof(old));persisted_size=sizeof(old);
+    assert(folio_settings_load(&gestures) && gestures.tap_layout==FOLIO_TAP_NEXT_RIGHT && gestures.shake_next && gestures.weight_step==-2);
+    assert(!memcmp(persisted,&old,sizeof(old)));
+    for(unsigned i=FOLIO_TAP_NEXT_RIGHT;i<=FOLIO_TAP_NEXT_TOP;++i) {
+        gestures.tap_layout=i;gestures.shake_next=i%2;
+        assert(folio_settings_save(&gestures) && folio_settings_load(&gestures));
+        assert(gestures.tap_layout==i && gestures.shake_next==i%2 && gestures.weight_step==-2);
+    }
+    gestures.tap_layout=5;assert(!folio_settings_save(&gestures));
+    gestures.tap_layout=0;assert(!folio_settings_save(&gestures));
+    gestures.tap_layout=FOLIO_TAP_NEXT_RIGHT;gestures.shake_next=2;assert(!folio_settings_save(&gestures));
+    persisted_size=pending_size=0;
     test_font_preferences();
     test_idle_minutes();
     test_v2_compatibility();

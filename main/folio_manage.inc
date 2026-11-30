@@ -72,6 +72,8 @@ static void delete_selected(void) {
     if(!activity_flush() || !catalog_save()){show_error("记录未能保存，已取消删除。",VIEW_FILE_ACTION);return;}
     if(folio_main_io_cancelled()){emergency_shutdown();return;}
     bool font_changed=!folio_font_is_builtin_path(s_active_font) && deleting_path(s_active_font);
+    const char* asset=folio_font_paged_asset(s_font);
+    if(asset && deleting_path(asset))font_changed=true;
     bool choice_deleted=s_settings.font_path[0] && !folio_font_is_builtin_path(s_settings.font_path) &&
         deleting_path(s_settings.font_path);
     bool metadata_changed=deleting_path(FOLIO_SD_ROOT "/.folio") || !strncmp(s_delete_preview.path,FOLIO_SD_ROOT "/.folio/",strlen(FOLIO_SD_ROOT "/.folio/"));

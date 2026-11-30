@@ -144,6 +144,16 @@ static bool profiles_load(wifi_profiles_t* profiles) {
         if(!credentials_valid(&profiles->items[i]))return false;
         for(unsigned j=0;j<i;++j)if(!strcmp(profiles->items[i].ssid,profiles->items[j].ssid))return false;
     }
+    // Older firmware kept insertion order and stored the last selection separately.
+    if (profiles->count && profiles->active != profiles->count - 1) {
+        credentials_t selected = profiles->items[profiles->active];
+        unsigned after = profiles->count - profiles->active - 1;
+        memmove(&profiles->items[profiles->active], &profiles->items[profiles->active + 1],
+                after * sizeof(credentials_t));
+        profiles->active = profiles->count - 1;
+        profiles->items[profiles->active] = selected;
+        wipe(&selected, sizeof(selected));
+    }
     return true;
 }
 static bool profiles_save(const wifi_profiles_t* profiles) {
@@ -152,15 +162,31 @@ static bool profiles_save(const wifi_profiles_t* profiles) {
     if(result==ESP_OK)result=nvs_commit(h);
     nvs_close(h);return result==ESP_OK;
 }
+static void remove_profile(wifi_profiles_t* profiles, unsigned index) {
+    --profiles->count;
+    memmove(&profiles->items[index], &profiles->items[index + 1],
+            (profiles->count - index) * sizeof(credentials_t));
+    wipe(&profiles->items[profiles->count], sizeof(credentials_t));
+    profiles->active = profiles->count ? profiles->count - 1 : 0;
+}
 static bool credentials_save(const credentials_t* credentials) {
-    wifi_profiles_t profiles;bool okay=profiles_load(&profiles);
-    if(okay){
-        unsigned i=0;while(i<profiles.count && strcmp(profiles.items[i].ssid,credentials->ssid))++i;
-        if(i==WIFI_PROFILE_LIMIT)okay=false;
-        else if(i<profiles.count && profiles.active==i && !memcmp(&profiles.items[i],credentials,sizeof(*credentials)))okay=true;
-        else {if(i==profiles.count)++profiles.count;profiles.active=i;profiles.items[i]=*credentials;okay=profiles_save(&profiles);}
+    wifi_profiles_t profiles;
+    bool okay = profiles_load(&profiles);
+    if (okay) {
+        unsigned i = 0;
+        while (i < profiles.count && strcmp(profiles.items[i].ssid, credentials->ssid)) ++i;
+        bool unchanged = i < profiles.count && i == profiles.active &&
+                         !strcmp(profiles.items[i].password, credentials->password);
+        if (!unchanged) {
+            if (i < profiles.count) remove_profile(&profiles, i);
+            else if (profiles.count == WIFI_PROFILE_LIMIT) remove_profile(&profiles, 0);
+            profiles.active = profiles.count++;
+            profiles.items[profiles.active] = *credentials;
+            okay = profiles_save(&profiles);
+        }
     }
-    wipe(&profiles,sizeof(profiles));return okay;
+    wipe(&profiles, sizeof(profiles));
+    return okay;
 }
 static bool credentials_load(credentials_t* credentials) {
     portENTER_CRITICAL(&s_mux);bool in_ram=s_have_credentials;if(in_ram)*credentials=s_ram_credentials;portEXIT_CRITICAL(&s_mux);
@@ -183,9 +209,7 @@ bool folio_network_forget(const char* ssid,char* error,size_t cap) {
     if(!ssid || !folio_network_stop()){snprintf(error,cap,"网络正在关闭，请稍后再试。");return false;}
     wifi_profiles_t profiles;bool okay=profiles_load(&profiles);
     if(okay)for(unsigned i=0;i<profiles.count;++i)if(!strcmp(ssid,profiles.items[i].ssid)){
-        memmove(&profiles.items[i],&profiles.items[i+1],(profiles.count-i-1)*sizeof(credentials_t));
-        --profiles.count;wipe(&profiles.items[profiles.count],sizeof(credentials_t));
-        if(profiles.active>i)--profiles.active;else if(profiles.active==i)profiles.active=0;
+        remove_profile(&profiles, i);
         okay=profiles_save(&profiles);break;
     }
     wipe(&profiles,sizeof(profiles));
@@ -640,7 +664,7 @@ bool folio_network_configure(const char* ssid,const char* password,char* error,s
     }
     snprintf(c.ssid,sizeof(c.ssid),"%s",ssid);snprintf(c.password,sizeof(c.password),"%s",password);
     if(!credentials_valid(&c)){wipe(&c,sizeof(c));snprintf(error,cap,"密码为空或 8–63 个英文字符。");return false;}
-    if(!credentials_save(&c)){wipe(&c,sizeof(c));snprintf(error,cap,"密码未能保存；最多记住 8 个网络，请先忘记不用的网络再重试。");return false;}
+    if(!credentials_save(&c)){wipe(&c,sizeof(c));snprintf(error,cap,"Wi-Fi 密码未能保存，请重试。");return false;}
     folio_network_status_t state;folio_network_get_status(&state);
     if(s_station_only && s_wifi_started && !atomic_load(&s_stopping) && !state.connected && !state.connecting && !s_sta_requested){
         bool okay=station_configure(&c,false,error,cap);wipe(&c,sizeof(c));return okay;

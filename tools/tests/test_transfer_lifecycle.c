@@ -299,7 +299,35 @@ int main(void){
     assert(folio_network_forget("Home",error,sizeof(error)) && !folio_network_saved_password("Home",restored,sizeof(restored)));
     assert(folio_network_saved_password("Guest",restored,sizeof(restored)) && !strcmp(restored,"guest-pass"));
     for(unsigned i=0;i<7;++i){char name[16];snprintf(name,sizeof(name),"Saved%u",i);assert(folio_network_configure(name,"password8",error,sizeof(error)));}
-    assert(!folio_network_configure("Ninth","password8",error,sizeof(error)) && folio_network_saved_password("Guest",restored,sizeof(restored)));
+    // Old releases kept the selected network at an arbitrary array position.
+    wifi_profiles_t old_order;
+    assert(persisted_profile_size == sizeof(old_order));
+    memcpy(&old_order, persisted_profiles, sizeof(old_order));
+    assert(old_order.count == WIFI_PROFILE_LIMIT && !strcmp(old_order.items[0].ssid, "Guest"));
+    old_order.active = 0;
+    memcpy(persisted_profiles, &old_order, sizeof(old_order));
+    assert(!folio_network_configure("Ninth","short",error,sizeof(error)));
+    fail_nvs_commit=true;
+    assert(!folio_network_configure("Ninth","password8",error,sizeof(error)));
+    fail_nvs_commit=false;
+    assert(!memcmp(&old_order, persisted_profiles, sizeof(old_order)));
+    assert(folio_network_configure("Ninth","password8",error,sizeof(error)));
+    assert(!folio_network_saved_password("Saved0",NULL,0));
+    assert(folio_network_saved_password("Guest",restored,sizeof(restored)) && !strcmp(restored,"guest-pass"));
+    assert(folio_network_configure("Saved1","replaced-pass",error,sizeof(error)));
+    before=nvs_writes;
+    assert(folio_network_configure("Saved1","replaced-pass",error,sizeof(error)));
+    assert(folio_network_saved_password("Saved2",NULL,0) && nvs_writes==before);
+    assert(folio_network_configure("Tenth","password8",error,sizeof(error)));
+    assert(!folio_network_saved_password("Saved2",NULL,0));
+    assert(folio_network_saved_password("Saved1",restored,sizeof(restored)) && !strcmp(restored,"replaced-pass"));
+    wifi_profiles_t recent;
+    assert(profiles_load(&recent) && recent.count==WIFI_PROFILE_LIMIT);
+    wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;
+    credentials_t selected;
+    assert(credentials_load(&selected) && !strcmp(selected.ssid,"Tenth"));
+    assert(folio_network_forget("Tenth",error,sizeof(error)));
+    assert(credentials_load(&selected) && !strcmp(selected.ssid,"Saved1"));
     persisted_profiles[0]^=0x80;
     assert(!folio_network_saved_password("Guest",restored,sizeof(restored)) && !folio_network_configure("Guest","new-pass",error,sizeof(error)));
     persisted_profiles[0]^=0x80;

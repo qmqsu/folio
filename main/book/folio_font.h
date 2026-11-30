@@ -13,6 +13,8 @@ const char* folio_font_builtin_path(unsigned index);
 const char* folio_font_builtin_label(const char* path);
 // True when a built-in face's resource is present, without loading it.
 bool folio_font_builtin_installed(const char* path);
+// Verified card asset still needed for drawing, including a fallback face.
+const char* folio_font_paged_asset(const folio_font_t* font);
 folio_font_t* folio_font_open_builtin(int pixel_height);
 
 // Card files are paged; this limit is independent of the resident built-in TTF limit.
