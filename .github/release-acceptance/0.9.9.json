@@ -1,0 +1,1 @@
+{"app_sha256":"815374410bfc2ad675ce17e7f1563ec48600fc992843366fa595edb517ee9988","authorized_at":"2026-12-01T08:22:41Z","hardware":"RDP-G01-W","hardware_tested":false,"kind":"maintainer-waiver","layout":"folio-16m-factory-storage-ota-v2","maintainer":"qmqsu","reason":"维护者决定本版本不经实机验收直接发布。","schema":2,"source_commit":"de35cc17212e5f9b35f63b69b999dc3820058549","version":"0.9.9"}
