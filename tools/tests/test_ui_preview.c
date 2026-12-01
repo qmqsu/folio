@@ -5,6 +5,7 @@
 // simulated; test artwork and original text never enter the firmware binary.
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -761,7 +762,47 @@ static void advance_clock(unsigned seconds) {
     mock_us += (int64_t)seconds * 1000000;
     mock_utc += seconds;
 }
+
+static void shake_samples(int64_t* now, unsigned count, int x, int y, int z) {
+    mock_accel=(sc7a20h_sample_t){.x_mg=x,.y_mg=y,.z_mg=z,.status=8};
+    for (unsigned i=0;i<count;++i) refresh_shake(false,*now+=20000);
+}
+
+static void test_shake_waveforms(void) {
+    // Sample at different phases and require a signed event on the first stroke.
+    const int periods_ms[] = {180, 240, 320, 360};
+    unsigned traces = 0;
+    for (unsigned p = 0; p < sizeof(periods_ms)/sizeof(periods_ms[0]); ++p) {
+        for (int poll_ms = 20; poll_ms <= 40; poll_ms += 10) {
+            for (int phase = 0; phase < poll_ms; phase += 5) {
+                shake_gesture_t gesture = {0};
+                sc7a20h_sample_t sample = {.x_mg=120, .y_mg=-600, .z_mg=800};
+                int direction = traces % 2 ? -1 : 1;
+                int turns = 0;
+                for (int t = phase; t < 1500; t += poll_ms) {
+                    int stroke_ms = t - 500;
+                    double wave = 0;
+                    if (stroke_ms > 0 && stroke_ms < periods_ms[p])
+                        wave = sin(6.283185307179586 * stroke_ms / periods_ms[p]);
+                    double mg = direction * wave * (wave > 0 ? 320 : 480);
+                    sample.x_mg = 120 + (int16_t)lround(mg);
+                    sample.z_mg = 800 + (int16_t)lround(0.20 * mg);
+                    int event = shake_detect(&gesture, &sample, 1000000 + t * 1000);
+                    if (event) {
+                        assert(event == direction && stroke_ms > 0 && 2 * stroke_ms < periods_ms[p]);
+                        ++turns;
+                    }
+                }
+                assert(turns == 1);
+                ++traces;
+            }
+        }
+    }
+    printf("%u horizontal flicks each turned once in the correct direction before rebound\n",traces);
+}
+
 static void test_page_controls(const char* directory) {
+    test_shake_waveforms();
     uint32_t start=folio_reader_position(s_reader);
     s_hw.sensor_ready=true;
     const int next[][2]={{342,0},{341,1215},{0,608},{683,607}};
@@ -798,23 +839,58 @@ static void test_page_controls(const char* directory) {
     }
     handle_key(1,false);tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));
     tap_rect(turn_choice(0,0));tap_rect(turn_choice(1,1));tap_rect(toggle_rect(800,true));
+    save_pgm(directory,"reading-shake-directions");
     tap_rect(back_rect());tap_rect(done_rect());
     assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
     int64_t now=mock_us;
-    mock_accel=(sc7a20h_sample_t){.z_mg=1000,.status=8};
-    for(unsigned i=0;i<30;++i)refresh_shake(false,now+=20000);
+    shake_samples(&now,30,0,0,1000);
     assert(mock_sensor_on && folio_reader_position(s_reader)==start);
-    mock_accel.x_mg=1100;refresh_shake(false,now+=20000);
+    // Commit on the first fresh horizontal sample, before the wrist returns.
+    mock_accel=(sc7a20h_sample_t){.x_mg=300,.z_mg=1000,.status=0};
+    refresh_shake(false,now+=20000);
     assert(folio_reader_position(s_reader)==start);
-    mock_accel.x_mg=-1000;refresh_shake(false,now+=60000);
+    shake_samples(&now,1,260,45,1020);
     uint32_t after=folio_reader_position(s_reader);assert(after>start);
-    for(unsigned i=0;i<25;++i) {
-        mock_accel.x_mg=i%2?1100:-1100;refresh_shake(false,now+=20000);
-    }
+    for(unsigned i=0;i<80;++i) shake_samples(&now,1,i%2?1100:-1100,0,1000);
     assert(folio_reader_position(s_reader)==after);
+    shake_samples(&now,48,0,0,1000);
+    // A slow change on the horizontal axis is a change of grip.
+    for (int i=1;i<=24;++i) shake_samples(&now,1,30*i,0,1000-10*i);
+    assert(folio_reader_position(s_reader)==after);
+    shake_samples(&now,25,720,0,760);
+    for (int i=23;i>=0;--i) shake_samples(&now,1,30*i,0,1000-10*i);
+    shake_samples(&now,25,0,0,1000);
+    assert(folio_reader_position(s_reader)==after);
+    // Vertical, screen-normal and steep diagonal pulses cannot turn a page.
+    shake_samples(&now,1,120,550,1000);
+    shake_samples(&now,24,0,0,1000);
+    shake_samples(&now,1,50,0,390);
+    shake_samples(&now,24,0,0,1000);
+    shake_samples(&now,1,300,280,1000);
+    shake_samples(&now,24,0,0,1000);
+    assert(folio_reader_position(s_reader)==after);
+    mock_accel.x_mg=-320;
+    refresh_shake(true,now+=20000);
+    shake_samples(&now,1,-320,0,1000);
+    shake_samples(&now,30,0,0,1000);
+    assert(folio_reader_position(s_reader)==after);
+    // A blocked display loop can resume with the device in a different grip.
+    now+=450000;
+    shake_samples(&now,1,600,0,800);
+    shake_samples(&now,30,600,0,800);
+    assert(folio_reader_position(s_reader)==after);
+    shake_samples(&now,1,310,0,800);
+    assert(folio_reader_position(s_reader)==start);
+    // A rebound during cooldown is suppressed even after a brief quiet hold.
+    shake_samples(&now,12,600,0,800);
+    shake_samples(&now,1,1000,0,800);
+    assert(folio_reader_position(s_reader)==start);
     open_tools();refresh_shake(false,now+=20000);assert(!mock_sensor_on);
     tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
-    tap_rect(back_rect());tap_rect(done_rect());handle_key(0,false);
+    tap_rect(back_rect());tap_rect(done_rect());
+    shake_samples(&now,48,0,0,1000);
+    shake_samples(&now,1,500,0,1000);
+    assert(!mock_sensor_on);
     assert(folio_reader_position(s_reader)==start && !s_settings.shake_next);
     int64_t last=s_last_activity;
     unsigned regions=region_frames;

@@ -642,7 +642,10 @@ static void draw_settings(void) {
                 action(turn_choice(row,column),options[row][column],selected[row]==column);
         }
         label(48,740,636,26,MUTED,"轻点屏幕中央打开菜单");
-        if(s_hw.sensor_ready)toggle_row(800,"晃动翻页",s_settings.shake_next);
+        if(s_hw.sensor_ready) {
+            toggle_row(800,"晃动翻页",s_settings.shake_next);
+            label(48,952,636,26,MUTED,"向右轻甩翻下一页，向左轻甩翻上一页");
+        }
         else {
             label(72,baseline_for_center_y(30,"晃动翻页",848),332,30,INK,"晃动翻页");
             centered_in((EpdRect){344,800,292,96},26,MUTED,"运动传感器不可用");

@@ -243,45 +243,70 @@ static void scan_fonts(void) {
     closedir(dir);
 }
 
-// Estimate gravity while the reader is steady. A shake needs two opposite
-// impulses on the same axis, then a fresh period of rest before the next page.
+enum {
+    SHAKE_HORIZONTAL_MG = 210,
+    SHAKE_STEP_MG = 35,
+    SHAKE_AXIS_MARGIN_MG = 30,
+    SHAKE_QUIET_MG = 80,
+    SHAKE_QUIET_US = 120000,
+    SHAKE_MAX_GAP_US = 250000,
+    SHAKE_COOLDOWN_US = 800000,
+    SHAKE_GRAVITY_MS = 160,
+};
+
 typedef struct {
     int gravity[3];
-    int axis, sign;
-    int64_t last_sample, steady_since, peak_at;
+    int previous_x;
+    int64_t last_sample, steady_since, rearm_at;
     bool armed;
 } shake_gesture_t;
 static shake_gesture_t s_shake;
 static int64_t s_next_shake_poll;
 
-static bool shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample, int64_t now) {
-    const int mg[]={sample->x_mg,sample->y_mg,sample->z_mg};
-    if(!gesture->last_sample || now-gesture->last_sample>150000) {
-        *gesture=(shake_gesture_t){.last_sample=now,.steady_since=now};
-        memcpy(gesture->gravity,mg,sizeof(mg));
-        return false;
+// Device coordinates come from read_pico_accel_read. Positive X turns forward.
+static int shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample, int64_t now) {
+    const int mg[] = {sample->x_mg, sample->y_mg, sample->z_mg};
+    int64_t previous_sample = gesture->last_sample;
+    int64_t elapsed = now - previous_sample;
+    int step = mg[0] - gesture->previous_x;
+    gesture->previous_x = mg[0];
+    gesture->last_sample = now;
+    if (!previous_sample || elapsed <= 0 || elapsed > SHAKE_MAX_GAP_US) {
+        gesture->steady_since = now;
+        gesture->armed = false;
+        memcpy(gesture->gravity, mg, sizeof(mg));
+        return 0;
     }
-    gesture->last_sample=now;
-    int delta[3],axis=0;
-    for(int i=0;i<3;++i) {
-        delta[i]=mg[i]-gesture->gravity[i];
-        if(abs(delta[i])>abs(delta[axis]))axis=i;
+
+    int dx = mg[0] - gesture->gravity[0];
+    int horizontal = abs(dx);
+    int vertical = abs(mg[1] - gesture->gravity[1]);
+    int normal = abs(mg[2] - gesture->gravity[2]);
+    int off_axis = vertical > normal ? vertical : normal;
+    int outward_step = dx > 0 ? step : -step;
+    if (gesture->armed && horizontal >= SHAKE_HORIZONTAL_MG && outward_step >= SHAKE_STEP_MG &&
+        horizontal > off_axis * 3 / 2 + SHAKE_AXIS_MARGIN_MG) {
+        gesture->armed = false;
+        gesture->steady_since = now;
+        gesture->rearm_at = now + SHAKE_COOLDOWN_US;
+        return dx > 0 ? 1 : -1;
     }
-    if(gesture->peak_at && now-gesture->peak_at>320000)gesture->peak_at=0;
-    if(!gesture->armed || (abs(delta[axis])<220 && !gesture->peak_at)) {
-        for(int i=0;i<3;++i)gesture->gravity[i]+=delta[i]/4;
-        if(abs(delta[axis])>=220)gesture->steady_since=now;
-        else if(now-gesture->steady_since>=400000)gesture->armed=true;
+
+    bool quiet = horizontal < SHAKE_QUIET_MG && off_axis < SHAKE_QUIET_MG;
+    if (!quiet) {
+        gesture->steady_since = now;
+        if (horizontal >= SHAKE_HORIZONTAL_MG || off_axis >= SHAKE_HORIZONTAL_MG)
+            gesture->armed = false;
+    } else if (now >= gesture->rearm_at && now - gesture->steady_since >= SHAKE_QUIET_US) {
+        gesture->armed = true;
     }
-    if(!gesture->armed)return false;
-    if(gesture->peak_at) {
-        if(now-gesture->peak_at>=40000 && gesture->sign*delta[gesture->axis]<=-750) {
-            *gesture=(shake_gesture_t){0};return true;
-        }
-    } else if(abs(delta[axis])>=750) {
-        gesture->peak_at=now;gesture->axis=axis;gesture->sign=delta[axis]>0?1:-1;
+    // Follow slow changes of grip without absorbing the onset of a flick.
+    if (!gesture->armed || quiet || abs(step) < SHAKE_STEP_MG) {
+        int dt_ms = (int)(elapsed / 1000);
+        for (int i = 0; i < 3; ++i)
+            gesture->gravity[i] += (mg[i] - gesture->gravity[i]) * dt_ms / (SHAKE_GRAVITY_MS + dt_ms);
     }
-    return false;
+    return 0;
 }
 
 static void refresh_shake(bool touching, int64_t now) {
@@ -293,7 +318,7 @@ static void refresh_shake(bool touching, int64_t now) {
         s_shake=(shake_gesture_t){0};
         return;
     }
-    if(touching) {s_shake=(shake_gesture_t){0};return;}
+    if(touching) {s_shake.last_sample=0;return;}
     if(now<s_next_shake_poll)return;
     if(!sc7a20h_powered(s_hw.sensor)) {
         sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
@@ -308,10 +333,12 @@ static void refresh_shake(bool touching, int64_t now) {
     if(read_pico_accel_read(s_hw.sensor,&sample)!=ESP_OK) {
         s_shake=(shake_gesture_t){0};s_next_shake_poll=now+1000000;return;
     }
-    if((sample.status & 0x08) && shake_detect(&s_shake,&sample,now)) {
+    if (!(sample.status & 0x08)) return;
+    int direction = shake_detect(&s_shake, &sample, now);
+    if (direction) {
         s_last_activity=now;
         activity_track(true,true);
-        turn_page(true);
+        turn_page(direction > 0);
     }
 }
 
