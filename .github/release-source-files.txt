@@ -11,6 +11,7 @@
 .github/release-acceptance/0.9.7.json
 .github/release-acceptance/0.9.9.json
 .github/release-legal.json
+.github/release-notes/1.0.2.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release
@@ -337,6 +338,7 @@ main/net/folio_upload.c
 main/net/folio_upload.h
 main/net/folio_weread.cpp
 main/net/folio_weread.h
+main/net/folio_weread_images.inc
 main/net/folio_weread_time.c
 main/net/folio_weread_time.h
 main/net/weread/LICENSE.CrossMux
@@ -569,13 +571,17 @@ tools/tests/transfer_stubs/freertos/task.h
 tools/tests/transfer_stubs/nvs.h
 tools/tests/transfer_stubs/nvs_flash.h
 tools/tests/transfer_stubs/transfer_sdk.h
+tools/tests/ui_stubs/driver/gpio.h
+tools/tests/ui_stubs/driver/rtc_io.h
 tools/tests/ui_stubs/driver/usb_serial_jtag.h
 tools/tests/ui_stubs/driver/usb_serial_jtag_vfs.h
 tools/tests/ui_stubs/epdiy.h
 tools/tests/ui_stubs/esp_app_desc.h
+tools/tests/ui_stubs/esp_attr.h
 tools/tests/ui_stubs/esp_err.h
 tools/tests/ui_stubs/esp_heap_caps.h
 tools/tests/ui_stubs/esp_log.h
+tools/tests/ui_stubs/esp_sleep.h
 tools/tests/ui_stubs/esp_system.h
 tools/tests/ui_stubs/esp_timer.h
 tools/tests/ui_stubs/freertos/FreeRTOS.h

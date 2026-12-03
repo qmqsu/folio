@@ -20,6 +20,7 @@ typedef struct {
     char book_id[FOLIO_WEREAD_ID_CAP];
     char chapter_uid[FOLIO_WEREAD_ID_CAP];
     uint32_t offset_utf16, source_size;
+    uint32_t text_offset, text_size; // Chapter-local UTF-8 bytes for TOC-weighted book progress.
     uint64_t source_hash;
     folio_weread_content_kind_t kind;
 } folio_weread_position_t;
@@ -36,6 +37,12 @@ folio_weread_cache_writer_t* folio_weread_cache_begin(
     const char* book_id, const char* title, const char* author,
     const folio_weread_chapter_t* chapters, size_t count, char* error, size_t cap);
 bool folio_weread_cache_has_chapter(const folio_weread_cache_writer_t* writer, size_t index);
+typedef bool (*folio_wr_image_visitor_t)(void* context,const char* url,const char* key);
+/* Enumerate original image sources and upgrade legacy text-only chapter objects. */
+bool folio_weread_cache_images(folio_weread_cache_writer_t* writer,size_t index,
+    folio_wr_image_visitor_t visit,void* context);
+bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap);
+size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* writer);
 bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* writer, size_t index,
     const uint8_t* raw, size_t size, folio_weread_content_kind_t kind, char* error, size_t cap);
 /* Publishes all completed, nonempty chapters in TOC order, including partial
@@ -57,6 +64,8 @@ uint64_t folio_weread_cache_revision(const char* path);
 /* Chapters with text in the published cache. Reads only the manifest, unlike
  * cache_prepare() which materializes the whole book. */
 size_t folio_weread_cache_chapter_count(const char* path);
+/* Zero for a partial, reordered or unavailable book. Includes downloaded empty chapters in the TOC check. */
+uint32_t folio_weread_cache_complete_size(const char* path, const char* const* chapter_uids, size_t count);
 bool folio_weread_cache_chapter_available(const char* path, const char* chapter_uid);
 /* Fast UI hints from one checksummed manifest. Does not read/hash chapter bodies;
  * opening, downloading, exporting and sync must still use verified operations. */

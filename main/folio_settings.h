@@ -12,6 +12,7 @@
 #define FOLIO_IDLE_MINUTES_MIN 5
 #define FOLIO_IDLE_MINUTES_MAX 30
 #define FOLIO_IDLE_MINUTES_STEP 5
+#define FOLIO_READING_FONT_MAX 72
 
 typedef enum {
     FOLIO_TAP_NEXT_RIGHT = 1, // Zero was the legacy three-zone layout.

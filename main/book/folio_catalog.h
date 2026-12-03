@@ -39,7 +39,7 @@ const char* folio_catalog_error(const folio_catalog_t* catalog);
 // Records actual local discovery time/order, caches read-only EPUB metadata.
 // Does not reorder/mutate books. refresh_metadata also rechecks unchanged EPUBs.
 // Existing paths retain read/discovery history when their file contents change.
-// Sync is bounded to FOLIO_LIBRARY_LIMIT and performs no persistence writes.
+// All currently discovered books are retained. Sync performs no persistence writes.
 bool folio_catalog_sync(folio_catalog_t* catalog, const folio_book_t* books,
                         size_t count, uint32_t utc, bool refresh_metadata);
 // Call only after a successful open. Updates read status/order even with utc=0.

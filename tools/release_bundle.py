@@ -231,6 +231,9 @@ def prepare(root, build, output, version, sequence, commit):
     protocol.require(flash["extra_esptool_args"].get("chip") == "esp32s3" and flash["flash_settings"].get("flash_size") == "16MB", "Flash metadata mismatch")
     files = {protocol.PARTS[offset]: path.read_bytes() for offset, path in images.items()}
     files["legal-review.json"] = protocol.canonical(legal)
+    release_notes = snapshot.get(f".github/release-notes/{version}.md")
+    if release_notes is not None:
+        files["release-notes.md"] = release_notes
     protocol.require(protocol.app_descriptor(files["folio.bin"])["version"] == version, "App descriptor version mismatch")
     validate_esp_image(files["folio.bin"])
     validate_esp_image(files["bootloader.bin"])
@@ -335,7 +338,9 @@ def sign_candidate(candidate, output, key_path, public_path):
     protocol.require(protocol.digest(files["folio.bin"]) == provenance["app_sha256"], "Candidate application changed")
     protocol.require(protocol.digest(files["source.tar.gz"]) == provenance["source_sha256"], "Candidate source changed")
     protocol.require(protocol.app_descriptor(files["folio.bin"])["version"] == provenance["version"], "Candidate mixed version")
-    for kind, payload in zip(("ota", "usb"), protocol.payload_pair(provenance["version"], provenance["sequence"], "preview", files)):
+    release_notes = files.get("release-notes.md", b"").strip()
+    notes = release_notes.decode("utf-8") if 0 < len(release_notes) <= 512 else None
+    for kind, payload in zip(("ota", "usb"), protocol.payload_pair(provenance["version"], provenance["sequence"], "preview", files, notes)):
         files[kind + ".json"] = protocol.sign(payload, key, trusted)
     sign_materials(files, key)
     write_new(output, files)

@@ -320,7 +320,18 @@ static void refresh_library(void) {
      * streaming export on a 16 KiB task. The next refresh after the worker stops
      * picks the pending file up. */
     if(s_card_ready && !s_reader && !folio_weread_busy())folio_weread_cache_migrate();
-    s_book_count=folio_library_scan(s_books,FOLIO_LIBRARY_LIMIT);
+    s_library_incomplete=false;
+    for(;;){
+        if(s_library_capacity)s_book_count=folio_library_scan(s_books,s_library_capacity);
+        if(s_book_count<s_library_capacity)break;
+        size_t capacity=s_library_capacity?s_library_capacity*2:FOLIO_LIBRARY_INITIAL_CAPACITY;
+        if(capacity<=s_library_capacity || capacity>SIZE_MAX/sizeof(*s_books)){s_library_incomplete=true;break;}
+        folio_book_t* books=heap_caps_calloc(capacity,sizeof(*books),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        size_t* indexes=heap_caps_calloc(capacity,sizeof(*indexes),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(!books || !indexes){free(books);free(indexes);s_library_incomplete=true;break;}
+        free(s_books);free(s_shelf_indexes);
+        s_books=books;s_shelf_indexes=indexes;s_library_capacity=capacity;
+    }
     for(size_t i=0;i<s_book_count;++i){char old[256];
         if(folio_wr_identity(s_books[i].path,old,sizeof(old)) && strcmp(old,s_books[i].path)){
             (void)folio_catalog_relocate(s_catalog,old,s_books[i].path);
@@ -362,7 +373,7 @@ static void draw_library(void) {
     const char* filters[]={"全部","最近","未读"};
     char count[40]; snprintf(count,sizeof(count),"%s · %u 本%s",filters[s_catalog_options.filter],
         (unsigned)s_shelf_count,*s_search?" · 搜索中":"");
-    page_header(NULL,"书架",count);
+    page_header(NULL,"书架",s_library_incomplete?"内存不足，仅显示部分书籍":count);
     bool list=s_settings.library_list!=0;
     panel((EpdRect){348,112,288,96});
     for(unsigned i=0;i<3;++i) {
@@ -471,6 +482,16 @@ static void draw_reader_footer(void) {
     }
     right_label(652,1198,22,MUTED,page);
 }
+static void draw_reader_body(folio_reader_t* reader,const char* book) {
+    char path[FOLIO_BOOK_PATH_CAP];
+    const char* key=folio_reader_image_key(reader);
+    if(!key){folio_reader_draw(reader,fb());return;}
+    int m=s_settings.margin;EpdRect area={m,48,width()-2*m,height()-120};
+    if(folio_weread_image_file(book,key,path,sizeof(path)) && folio_cover_draw_image(path,fb(),area))return;
+    size_t size=0;uint8_t* bytes=folio_epub_illustration(book,key,&size);
+    bool drawn=folio_cover_draw_bytes(bytes,size,fb(),area);free(bytes);
+    if(!drawn)centered_in(area,28,MUTED,"插图暂不可用，可重新下载本章");
+}
 static void draw_reader(void) {
     epd_hl_set_all_white(&s_hw.hl);
     if(folio_reader_page_number(s_reader)!=1)s_reader_cover=false;
@@ -481,7 +502,7 @@ static void draw_reader(void) {
         }
         s_reader_cover=false;
     }
-    (void)folio_font_set_size(s_font,s_settings.font_size);folio_reader_draw(s_reader,fb());
+    (void)folio_font_set_size(s_font,s_settings.font_size);draw_reader_body(s_reader,s_current_book);
     draw_reader_footer();
     if(s_reader_notice){folio_gfx_fill_round_rect(fb(),(EpdRect){142,1024,400,80},UI_RADIUS,PAPER);panel((EpdRect){142,1024,400,80});centered_in((EpdRect){154,1032,376,64},28,INK,s_reader_notice);}
 }
@@ -642,14 +663,9 @@ static void draw_settings(void) {
                 action(turn_choice(row,column),options[row][column],selected[row]==column);
         }
         label(48,740,636,26,MUTED,"轻点屏幕中央打开菜单");
-        if(s_hw.sensor_ready) {
-            toggle_row(800,"晃动翻页",s_settings.shake_next);
-            label(48,952,636,26,MUTED,"向右轻甩翻下一页，向左轻甩翻上一页");
-        }
-        else {
-            label(72,baseline_for_center_y(30,"晃动翻页",848),332,30,INK,"晃动翻页");
-            centered_in((EpdRect){344,800,292,96},26,MUTED,"运动传感器不可用");
-        }
+        toggle_row(800,"晃动翻页",s_settings.shake_next);
+        label(48,952,636,26,MUTED,s_hw.sensor_ready?"向右轻甩翻下一页，向左轻甩翻上一页":
+            "传感器未就绪，开启后会在阅读时重试");
     } else {
         toggle_row(336,"底部状态",!s_settings.footer_hidden);
         const char* titles[]={"显示方式","计算范围"};
@@ -790,13 +806,13 @@ static bool draw_lock(bool shutdown) {
     bool body_drawn=false;
     if(style==1){
         (void)folio_font_set_size(s_font,s_settings.font_size);
-        if(s_reader){folio_reader_draw(s_reader,fb());body_drawn=true;}
+        if(s_reader){draw_reader_body(s_reader,path);body_drawn=true;}
         else if(path){
             folio_book_t book={0};snprintf(book.path,sizeof(book.path),"%s",path);
             snprintf(book.title,sizeof(book.title),"%s",title);
             folio_reader_options_t options=reader_options();
             folio_reader_t* preview=folio_reader_open_with_options(&book,s_font,&options);
-            if(preview){folio_reader_draw(preview,fb());folio_reader_close(preview);body_drawn=true;}
+            if(preview){draw_reader_body(preview,path);folio_reader_close(preview);body_drawn=true;}
         }
     }
     if(body_drawn){}

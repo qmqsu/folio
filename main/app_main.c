@@ -57,7 +57,8 @@ static folio_font_t* s_font;
 static folio_reader_t* s_reader;
 static folio_activity_t* s_activity;
 static folio_catalog_t* s_catalog;
-static size_t s_shelf_indexes[FOLIO_LIBRARY_LIMIT], s_shelf_count;
+static size_t *s_shelf_indexes, s_shelf_count, s_library_capacity;
+static bool s_library_incomplete;
 static char s_search[FOLIO_CATALOG_QUERY_CAP];
 static folio_catalog_options_t s_catalog_options;
 static folio_book_t* s_books;
@@ -185,7 +186,7 @@ static bool card_needs_format(void) {
 static void catalog_select(void) {
     s_catalog_options.search=s_search;
     if(s_catalog) s_shelf_count=folio_catalog_select(s_catalog,s_books,s_book_count,
-        &s_catalog_options,s_shelf_indexes,FOLIO_LIBRARY_LIMIT);
+        &s_catalog_options,s_shelf_indexes,s_library_capacity);
     else { s_shelf_count=s_book_count; for(size_t i=0;i<s_book_count;++i)s_shelf_indexes[i]=i; }
 }
 static bool catalog_save(void) {
@@ -200,14 +201,14 @@ static void activity_track(bool reading, bool interaction) {
     if(s_reader && s_current_book[0] && after>before)
         (void)folio_catalog_add_reading(s_catalog,s_current_book,after-before);
     if(s_reader && s_current_book[0] && after>before)
-        folio_weread_record(s_current_book,folio_reader_position(s_reader),folio_reader_percent(s_reader),
+        folio_weread_record(s_current_book,folio_reader_anchor(s_reader),folio_reader_percent(s_reader),
             (uint32_t)(after-before>UINT32_MAX?UINT32_MAX:after-before));
 }
 static void activity_record_book(void) {
     if (s_reader && s_current_book[0]) {
         (void)folio_activity_touch_book(s_activity, s_current_book, folio_reader_title(s_reader),
             folio_reader_percent(s_reader), folio_reader_page_number(s_reader), folio_reader_position(s_reader));
-        folio_weread_record(s_current_book,folio_reader_position(s_reader),folio_reader_percent(s_reader),0);
+        folio_weread_record(s_current_book,folio_reader_anchor(s_reader),folio_reader_percent(s_reader),0);
     }
 }
 static bool activity_flush(void) {
@@ -252,6 +253,11 @@ enum {
     SHAKE_MAX_GAP_US = 250000,
     SHAKE_COOLDOWN_US = 800000,
     SHAKE_GRAVITY_MS = 160,
+    SHAKE_WAKE_US = 300000,
+    SHAKE_POLL_US = 20000,
+    SHAKE_IO_RETRY_US = 1000000,
+    SHAKE_CONFIG_CHECK_US = 2000000,
+    SHAKE_PROBE_RETRY_US = 5000000,
 };
 
 typedef struct {
@@ -262,8 +268,10 @@ typedef struct {
 } shake_gesture_t;
 static shake_gesture_t s_shake;
 static int64_t s_next_shake_poll;
+static int64_t s_next_shake_check;
+static bool s_shake_configured;
 
-// Device coordinates come from read_pico_accel_read. Positive X turns forward.
+// CPYOS portrait uses the SC7A20H chip X axis for forward/back.
 static int shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample, int64_t now) {
     const int mg[] = {sample->x_mg, sample->y_mg, sample->z_mg};
     int64_t previous_sample = gesture->last_sample;
@@ -310,30 +318,37 @@ static int shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample
 }
 
 static void refresh_shake(bool touching, int64_t now) {
-    if(!s_hw.sensor_ready)return;
     if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending) {
-        if(sc7a20h_powered(s_hw.sensor) && now>=s_next_shake_poll) {
-            if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+1000000;
+        if(sc7a20h_powered(s_hw.sensor) && (s_shake_configured || now>=s_next_shake_poll)) {
+            if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+SHAKE_IO_RETRY_US;
         }
+        s_shake_configured=false;
         s_shake=(shake_gesture_t){0};
         return;
     }
     if(touching) {s_shake.last_sample=0;return;}
     if(now<s_next_shake_poll)return;
-    if(!sc7a20h_powered(s_hw.sensor)) {
-        sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
-        config.odr=SC7A20H_ODR_50;
-        config.fs=SC7A20H_FS_4G;
-        bool ok=sc7a20h_apply_config(s_hw.sensor,&config)==ESP_OK;
-        s_next_shake_poll=now+(ok?40000:1000000);
+    if(!s_hw.sensor_ready && read_pico_probe_sensor(&s_hw)!=ESP_OK) {
+        s_next_shake_poll=now+SHAKE_PROBE_RETRY_US;
         return;
     }
-    s_next_shake_poll=now+20000;
-    sc7a20h_sample_t sample;
-    if(read_pico_accel_read(s_hw.sensor,&sample)!=ESP_OK) {
-        s_shake=(shake_gesture_t){0};s_next_shake_poll=now+1000000;return;
+    if(s_shake_configured && now>=s_next_shake_check) {
+        s_shake_configured=sc7a20h_check_sampling(s_hw.sensor)==ESP_OK;
+        s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
     }
-    if (!(sample.status & 0x08)) return;
+    if(!s_shake_configured || !sc7a20h_powered(s_hw.sensor)) {
+        sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
+        config.odr=SC7A20H_ODR_100;
+        s_shake_configured=sc7a20h_apply_config(s_hw.sensor,&config)==ESP_OK;
+        s_shake=(shake_gesture_t){0};s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
+        s_next_shake_poll=now+(s_shake_configured?SHAKE_WAKE_US:SHAKE_IO_RETRY_US);
+        return;
+    }
+    s_next_shake_poll=now+SHAKE_POLL_US;
+    sc7a20h_sample_t sample;
+    if(sc7a20h_read_xyz(s_hw.sensor,&sample)!=ESP_OK) {
+        s_shake=(shake_gesture_t){0};s_shake_configured=false;s_next_shake_poll=now+SHAKE_IO_RETRY_US;return;
+    }
     int direction = shake_detect(&s_shake, &sample, now);
     if (direction) {
         s_last_activity=now;
@@ -416,12 +431,12 @@ static void open_book(const folio_book_t* book, bool feedback) {
     folio_reader_options_t options = reader_options();
     s_reader = folio_reader_open_with_options(book, s_font, &options);
     if (s_reader == NULL) { show_error(folio_reader_last_error(), VIEW_LIBRARY); return; }
-    uint32_t restored_position;
-    if(folio_weread_local_position(book->path,&restored_position))
-        (void)folio_reader_seek(s_reader,restored_position);
+    uint32_t restored_position=0;
+    bool restored=folio_weread_local_position(book->path,&restored_position) &&
+                  folio_reader_seek_anchor(s_reader,restored_position);
     if(s_catalog) (void)folio_catalog_touch(s_catalog,book->path,folio_power_unix_time());
     snprintf(s_current_book, sizeof(s_current_book), "%s", book->path);
-    s_reader_cover=folio_reader_page_number(s_reader)==1;s_reader_notice=NULL;
+    s_reader_cover=folio_reader_page_number(s_reader)==1 && !(restored && restored_position);s_reader_notice=NULL;
     activity_record_book(); activity_flush();
     if (!folio_session_save(s_current_book)) {
         show_error("上次阅读的书籍未能保存，当前仍可阅读。请检查 TF 卡空间。", VIEW_READING); return;
@@ -629,7 +644,7 @@ static void change_setting(int row, int direction) {
     folio_settings_t previous = s_settings;
     int value;
     switch (row) {
-        case 0: value = s_settings.font_size + direction * 2; if (value >= 24 && value <= 56) s_settings.font_size = value; break;
+        case 0: value = s_settings.font_size + direction * 2; if (value >= 24 && value <= FOLIO_READING_FONT_MAX) s_settings.font_size = value; break;
         case 1: value = s_settings.line_gap + direction * 2; if (value >= 0 && value <= 24) s_settings.line_gap = value; break;
         case 2: value = s_settings.paragraph_gap + direction * 4; if (value >= 0 && value <= 32) s_settings.paragraph_gap = value; break;
         case 3: value = s_settings.margin + direction * 8; if (value >= 24 && value <= 80) s_settings.margin = value; break;
@@ -690,7 +705,10 @@ static bool reopen_font_reader(const folio_book_t* book, uint32_t anchor, bool c
     if (!s_reader) return false;
     // Opening itself may save a reflowed page start. Seek the captured byte
     // anchor explicitly, including on rollback, rather than trusting that save.
-    if (*folio_reader_error(s_reader) || !folio_reader_seek(s_reader, anchor) || *folio_reader_error(s_reader)) {
+    char book_id[FOLIO_WEREAD_ID_CAP];
+    bool (*seek)(folio_reader_t*,uint32_t) = folio_wr_path_id(book->path,book_id,sizeof(book_id)) ?
+        folio_reader_seek_anchor : folio_reader_seek;
+    if (*folio_reader_error(s_reader) || !seek(s_reader, anchor) || *folio_reader_error(s_reader)) {
         folio_reader_close(s_reader); s_reader = NULL;
         return false;
     }
@@ -714,7 +732,7 @@ static void select_font(size_t index) {
         show_view(s_fonts_return, true); return;
     }
     bool had_reader = s_reader != NULL, previous_cover = s_reader_cover;
-    uint32_t anchor = had_reader ? folio_reader_position(s_reader) : 0;
+    uint32_t anchor = had_reader ? folio_reader_anchor(s_reader) : 0;
     folio_book_t downloaded;
     const folio_book_t* book = had_reader ? resolve_book(s_current_book, &downloaded) : NULL;
     if (had_reader && !book) {
@@ -830,6 +848,7 @@ static void suspend_device(bool shutdown) {
         uint16_t minutes=s_settings.auto_shutdown_enabled?s_settings.auto_shutdown_minutes:0;
         esp_err_t error=folio_power_lock_timed(&s_hw,
             FOLIO_LOCK_STYLE(&s_settings)==2?refresh_locked_time:NULL,NULL,minutes,&timed_out);
+        s_shake=(shake_gesture_t){0};s_shake_configured=false;s_next_shake_poll=0;
         if(folio_power_shutdown_pending()){emergency_shutdown();return;}
         s_last_activity=esp_timer_get_time();
         if(error==ESP_OK && timed_out) {
@@ -1131,7 +1150,7 @@ static void handle_tap(int x,int y) {
                 }
                 choice.tap_layout=layouts[vertical][second];
                 int shake=toggle_hit(800,x,y,choice.shake_next);
-                if(shake>=0 && s_hw.sensor_ready)choice.shake_next=shake;
+                if(shake>=0)choice.shake_next=shake;
                 if(choice.tap_layout!=s_settings.tap_layout || choice.shake_next!=s_settings.shake_next) {
                     if(!folio_settings_save(&choice))show_error("翻页设置未能保存，请重试。",VIEW_SETTINGS);
                     else {s_settings=choice;show_view(VIEW_SETTINGS,false);}
@@ -1274,9 +1293,6 @@ void app_main(void) {
         vTaskDelay(pdMS_TO_TICKS(250));
     }
     epd_poweron(); epd_clear(); epd_poweroff();
-    s_books = heap_caps_calloc(FOLIO_LIBRARY_LIMIT, sizeof(*s_books), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (s_books == NULL) s_books = calloc(FOLIO_LIBRARY_LIMIT, sizeof(*s_books));
-    if (s_books == NULL) { ESP_LOGE(TAG, "book list allocation failed"); return; }
     // load_card owns bounded, PMU-aware waiting and late probe completion.
     load_card(false, true);
     folio_debug_init();

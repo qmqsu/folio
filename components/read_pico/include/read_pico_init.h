@@ -39,6 +39,8 @@ typedef struct {
 /// Peripheral failures clear that ready flag; only EPD failure is fatal.
 esp_err_t read_pico_init(read_pico_handle_t* handle);
 void read_pico_deinit(read_pico_handle_t* handle);
+/* Retry a missing accelerometer and leave it powered down after identification. */
+esp_err_t read_pico_probe_sensor(read_pico_handle_t* handle);
 
 /// 加速度计只在 AXIS 页采样，离开后关掉 ODR。
 /// / Sample the accelerometer only on the AXIS page; drop ODR on leave.

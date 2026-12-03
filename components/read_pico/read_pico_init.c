@@ -23,6 +23,31 @@ static const char* TAG = "read_pico_init";
 #define READ_PICO_VCOM_MV 1290
 #define READ_PICO_ACCEL_INT1 GPIO_NUM_1
 
+esp_err_t read_pico_probe_sensor(read_pico_handle_t* hw) {
+    if (hw == NULL) return ESP_ERR_INVALID_ARG;
+    if (hw->sensor_ready) return ESP_OK;
+    sc7a20h_config_t acc = {
+        .i2c_addr = SC7A20H_ADDR_DEFAULT,
+        .int1_gpio = READ_PICO_ACCEL_INT1,
+        .sensor = SC7A20H_CONFIG_IDLE,
+    };
+    sc7a20h_handle_t sensor = NULL;
+    esp_err_t err = sc7a20h_init(read_pico_i2c_bus(), &acc, &sensor);
+    if (err != ESP_OK) return err;
+    sc7a20h_sample_t sample;
+    if (read_pico_accel_read(sensor, &sample) == ESP_OK)
+        ESP_LOGI(TAG, "SC7A20H: X=%dmg Y=%dmg Z=%dmg", sample.x_mg, sample.y_mg, sample.z_mg);
+    sc7a20h_version(sensor, &hw->sensor_whoami, &hw->sensor_version);
+    err = sc7a20h_power_down(sensor);
+    if (err != ESP_OK) {
+        sc7a20h_deinit(sensor);
+        return err;
+    }
+    hw->sensor = sensor;
+    hw->sensor_ready = true;
+    return ESP_OK;
+}
+
 esp_err_t read_pico_init(read_pico_handle_t* hw) {
     if (hw == NULL) return ESP_ERR_INVALID_ARG;
     *hw = (read_pico_handle_t){ 0 };
@@ -55,23 +80,7 @@ esp_err_t read_pico_init(read_pico_handle_t* hw) {
         return ESP_ERR_NO_MEM;
     }
 
-    sc7a20h_config_t acc = {
-        .i2c_addr = SC7A20H_ADDR_DEFAULT,
-        .int1_gpio = READ_PICO_ACCEL_INT1,
-        .sensor = SC7A20H_CONFIG_IDLE,
-    };
-    if (sc7a20h_init(read_pico_i2c_bus(), &acc, &hw->sensor) == ESP_OK) {
-        sc7a20h_sample_t sample;
-        if (read_pico_accel_read(hw->sensor, &sample) == ESP_OK) {
-            ESP_LOGI(
-                TAG, "SC7A20H: X=%dmg Y=%dmg Z=%dmg",
-                sample.x_mg, sample.y_mg, sample.z_mg
-            );
-        }
-        sc7a20h_version(hw->sensor, &hw->sensor_whoami, &hw->sensor_version);
-        sc7a20h_power_down(hw->sensor);
-        hw->sensor_ready = true;
-    } else {
+    if (read_pico_probe_sensor(hw) != ESP_OK) {
         ESP_LOGW(TAG, "SC7A20H not ready");
     }
 

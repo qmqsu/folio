@@ -5,6 +5,7 @@
  * SC7A20H 主机：读数、电源、拿起唤醒，以及实验室助手。
  *
  * SC7A20H host: read, power, pickup-to-wake, plus lab helpers.
+ * Folio adds a single-transaction XYZ read for timed gesture sampling.
  */
 
 #include "sc7a20h_lab.h"
@@ -189,21 +190,29 @@ const sc7a20h_sensor_config_t* sc7a20h_get_config(sc7a20h_handle_t h) {
     return h == NULL ? NULL : &h->cfg;
 }
 
+static uint8_t sampling_ctrl1(const sc7a20h_sensor_config_t* config) {
+    bool low_power = config->mode == SC7A20H_MODE_LP || config->mode == SC7A20H_MODE_ENHANCED;
+    return (uint8_t)((config->odr << 4) | (low_power ? 0x08 : 0) | (config->axis_mask & 0x07));
+}
+
+esp_err_t sc7a20h_check_sampling(sc7a20h_handle_t h) {
+    if (h == NULL || !h->powered) return ESP_ERR_INVALID_STATE;
+    uint8_t ctrl1;
+    esp_err_t err = read_regs(h, SC7A20H_REG_CTRL1, &ctrl1, 1);
+    if (err != ESP_OK) return err;
+    return ctrl1 == sampling_ctrl1(&h->cfg) ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
 esp_err_t sc7a20h_apply_config(sc7a20h_handle_t h, const sc7a20h_sensor_config_t* config) {
     if (h == NULL || h->dev == NULL) return ESP_ERR_INVALID_STATE;
     if (!cfg_ok(config)) return ESP_ERR_INVALID_ARG;
 
     const bool hr =
         config->mode == SC7A20H_MODE_HR || config->mode == SC7A20H_MODE_ENHANCED;
-    const bool lpen =
-        config->mode == SC7A20H_MODE_LP || config->mode == SC7A20H_MODE_ENHANCED;
     const uint8_t ctrl0 =
         (uint8_t)(((uint8_t)config->osr << 4) | ((config->dlpf & 2) ? 0x02 : 0x00) | (hr ? 0x01 : 0x00));
     const uint8_t ctrl4 = (uint8_t)(
         CTRL4_BDU | ((uint8_t)config->fs << 4) | ((config->dlpf & 1) << 3)
-    );
-    const uint8_t ctrl1 = (uint8_t)(
-        ((uint8_t)config->odr << 4) | (lpen ? 0x08 : 0x00) | (config->axis_mask & 0x07)
     );
     uint8_t ctrl2 = 0;
     if (config->hpf > 0) {
@@ -214,7 +223,7 @@ esp_err_t sc7a20h_apply_config(sc7a20h_handle_t h, const sc7a20h_sensor_config_t
     if ((err = write_reg(h, SC7A20H_REG_CTRL0, ctrl0)) != ESP_OK) return err;
     if ((err = write_reg(h, SC7A20H_REG_CTRL2, ctrl2)) != ESP_OK) return err;
     if ((err = write_reg(h, SC7A20H_REG_CTRL4, ctrl4)) != ESP_OK) return err;
-    if ((err = write_reg(h, SC7A20H_REG_CTRL1, ctrl1)) != ESP_OK) return err;
+    if ((err = write_reg(h, SC7A20H_REG_CTRL1, sampling_ctrl1(config))) != ESP_OK) return err;
 
     h->cfg = *config;
     h->mg_lsb = (uint8_t)(1u << (uint8_t)config->fs);
@@ -336,23 +345,29 @@ esp_err_t sc7a20h_deinit(sc7a20h_handle_t h) {
     return ESP_OK;
 }
 
-esp_err_t sc7a20h_read(sc7a20h_handle_t h, sc7a20h_sample_t* sample) {
+esp_err_t sc7a20h_read_xyz(sc7a20h_handle_t h, sc7a20h_sample_t* sample) {
     if (h == NULL || sample == NULL) return ESP_ERR_INVALID_ARG;
     if (h->dev == NULL) return ESP_ERR_INVALID_STATE;
-
-    uint8_t status = 0;
-    esp_err_t err = read_regs(h, SC7A20H_REG_STATUS, &status, 1);
-    if (err != ESP_OK) return err;
-
     uint8_t data[6];
-    err = read_regs(h, SC7A20H_REG_OUT_X_L, data, sizeof(data));
+    esp_err_t err = read_regs(h, SC7A20H_REG_OUT_X_L, data, sizeof(data));
     if (err != ESP_OK) return err;
 
     int16_t x = (int16_t)((uint16_t)data[1] << 8 | data[0]);
     int16_t y = (int16_t)((uint16_t)data[3] << 8 | data[2]);
     int16_t z = (int16_t)((uint16_t)data[5] << 8 | data[4]);
-    fill_sample(h, sample, x, y, z, status);
+    fill_sample(h, sample, x, y, z, 0);
     return ESP_OK;
+}
+
+esp_err_t sc7a20h_read(sc7a20h_handle_t h, sc7a20h_sample_t* sample) {
+    if (h == NULL || sample == NULL) return ESP_ERR_INVALID_ARG;
+    if (h->dev == NULL) return ESP_ERR_INVALID_STATE;
+    uint8_t status;
+    esp_err_t err = read_regs(h, SC7A20H_REG_STATUS, &status, 1);
+    if (err != ESP_OK) return err;
+    err = sc7a20h_read_xyz(h, sample);
+    if (err == ESP_OK) sample->status = status;
+    return err;
 }
 
 esp_err_t sc7a20h_read_new(sc7a20h_handle_t h, sc7a20h_sample_t* sample) {

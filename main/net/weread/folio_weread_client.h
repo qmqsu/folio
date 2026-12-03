@@ -35,7 +35,9 @@ struct Progress {
     uint32_t reading_seconds = 0; // Cloud book total; never a local active delta.
     int percent = 0;
     bool has_offset = false;
+    bool empty_web_record = false; // Identified book with an explicit, uninitialized Web record.
     bool has_reading_time = false; // Missing fields are not a zero-second total.
+    bool SamePosition(const Progress& other) const noexcept;
 };
 struct Book {
     std::string id, title, author, cover; // cover is a URL; never fetched with session Cookie.
@@ -49,6 +51,8 @@ class ShelfStream;
 struct Chapter {
     std::string uid, title;
     uint32_t index = 0, word_count = 0;
+    std::string resource_tar;
+    bool has_word_count = false;
 };
 struct ChapterContent {
     std::string bytes; // Decoded original UTF-8; preserve markup/entities/whitespace.
@@ -126,7 +130,7 @@ public:
     bool FetchChapter(const std::string& book_id, const Chapter&, ChapterContent*, Error*) noexcept;
     bool FetchProgress(const std::string& book_id, Progress*, Error*) noexcept;
     Submission WritePosition(const std::string& book_id, const Chapter&, uint32_t utf16_offset,
-                             int percent, Progress* readback, Error*) noexcept;
+                             int percent, Progress* readback, Error*, const Progress* expected = nullptr) noexcept;
     // One explicit upload of caller-measured foreground seconds (1..300), bound to
     // caller-confirmed book/position. This endpoint also sends that position. No auto retry.
     Submission SubmitReadingTime(const std::string& book_id, const Chapter&, uint32_t utf16_offset,

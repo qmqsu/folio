@@ -73,7 +73,7 @@ static folio_catalog_t* fresh(void) {
 static size_t select_books(const folio_catalog_t* catalog, const folio_book_t* books, size_t count,
                            folio_catalog_filter_t filter, folio_catalog_sort_t sort, const char* query, size_t* indexes) {
     folio_catalog_options_t options = {filter, sort, query};
-    return folio_catalog_select(catalog, books, count, &options, indexes, FOLIO_LIBRARY_LIMIT);
+    return folio_catalog_select(catalog, books, count, &options, indexes, FOLIO_LIBRARY_INITIAL_CAPACITY);
 }
 static void match(folio_catalog_t* catalog, folio_book_t* books, const char* query, size_t expected) {
     size_t indexes[128];
@@ -150,9 +150,9 @@ static void test_boundaries(void) {
     size_t indexes[128]; char query[FOLIO_CATALOG_QUERY_CAP + 1]; memset(query, 'a', sizeof(query)); query[sizeof(query) - 1] = 0;
     assert(select_books(catalog, &book, 1, FOLIO_CATALOG_ALL, FOLIO_CATALOG_SORT_TITLE, query, indexes) == 0);
     assert(!folio_catalog_select(catalog, &book, 1, NULL, indexes, 0));
-    assert(!folio_catalog_select(catalog, &book, FOLIO_LIBRARY_LIMIT + 1, NULL, indexes, 128));
+    assert(!folio_catalog_select(catalog, &book, SIZE_MAX, NULL, indexes, 128));
     assert(!folio_catalog_sync(catalog, NULL, 1, 123, false));
-    assert(!folio_catalog_sync(catalog, &book, FOLIO_LIBRARY_LIMIT + 1, 123, false));
+    assert(!folio_catalog_sync(catalog, &book, SIZE_MAX, 123, false));
     folio_book_t duplicate[] = {book, book}; assert(!folio_catalog_sync(catalog, duplicate, 2, 123, false));
     folio_book_t broken = book; memset(broken.title, 'x', sizeof(broken.title));
     assert(!folio_catalog_sync(catalog, &broken, 1, 123, false));
@@ -227,34 +227,44 @@ static void test_recovery(void) {
     puts("catalog recovery: interrupted write, corrupt latest/both slots, unwritable destination and retry passed");
 }
 static void test_capacity(void) {
-    folio_catalog_t* catalog = fresh(); folio_book_t books[FOLIO_LIBRARY_LIMIT];
+    folio_catalog_t* catalog = fresh(); folio_book_t books[FOLIO_LIBRARY_INITIAL_CAPACITY];
     for (unsigned batch = 0; batch < 3; ++batch) {
-        for (unsigned i = 0; i < FOLIO_LIBRARY_LIMIT; ++i) {
-            char name[32]; snprintf(name, sizeof(name), "book-%03u", batch * FOLIO_LIBRARY_LIMIT + i);
+        for (unsigned i = 0; i < FOLIO_LIBRARY_INITIAL_CAPACITY; ++i) {
+            char name[32]; snprintf(name, sizeof(name), "book-%03u", batch * FOLIO_LIBRARY_INITIAL_CAPACITY + i);
             books[i] = make_book(name, "txt");
         }
-        assert(folio_catalog_sync(catalog, books, FOLIO_LIBRARY_LIMIT, 100 + batch, false));
-        assert(catalog->count == (batch ? FOLIO_CATALOG_LIMIT : FOLIO_LIBRARY_LIMIT));
-        for (unsigned i = 0; i < FOLIO_LIBRARY_LIMIT; ++i) assert(folio_catalog_metadata(catalog, books[i].path));
+        assert(folio_catalog_sync(catalog, books, FOLIO_LIBRARY_INITIAL_CAPACITY, 100 + batch, false));
+        assert(catalog->count == (batch ? FOLIO_CATALOG_LIMIT : FOLIO_LIBRARY_INITIAL_CAPACITY));
+        for (unsigned i = 0; i < FOLIO_LIBRARY_INITIAL_CAPACITY; ++i) assert(folio_catalog_metadata(catalog, books[i].path));
     }
     assert(!folio_catalog_metadata(catalog, FOLIO_SD_ROOT "/books/book-000.txt"));
     assert(folio_catalog_metadata(catalog, FOLIO_SD_ROOT "/books/book-128.txt"));
     // Keep old entries that occur late in the supplied array while admitting
     // new books first: eviction must protect the entire current scan up front.
-    for (unsigned i = 0; i < FOLIO_LIBRARY_LIMIT; ++i) {
+    for (unsigned i = 0; i < FOLIO_LIBRARY_INITIAL_CAPACITY; ++i) {
         char name[32]; snprintf(name, sizeof(name), "book-%03u", i < 64 ? 384 + i : 128 + i - 64);
         books[i] = make_book(name, "txt");
     }
-    assert(folio_catalog_sync(catalog, books, FOLIO_LIBRARY_LIMIT, 104, false));
-    for (unsigned i = 0; i < FOLIO_LIBRARY_LIMIT; ++i) assert(folio_catalog_metadata(catalog, books[i].path));
+    assert(folio_catalog_sync(catalog, books, FOLIO_LIBRARY_INITIAL_CAPACITY, 104, false));
+    for (unsigned i = 0; i < FOLIO_LIBRARY_INITIAL_CAPACITY; ++i) assert(folio_catalog_metadata(catalog, books[i].path));
     assert(!folio_catalog_metadata(catalog, FOLIO_SD_ROOT "/books/book-192.txt"));
     assert(folio_catalog_save(catalog)); folio_catalog_free(catalog); catalog = folio_catalog_open();
     assert(catalog && !*catalog->error && catalog->count == FOLIO_CATALOG_LIMIT);
-    size_t indexes[FOLIO_LIBRARY_LIMIT];
-    assert(folio_catalog_select(catalog, books, FOLIO_LIBRARY_LIMIT, NULL, indexes, FOLIO_LIBRARY_LIMIT) == FOLIO_LIBRARY_LIMIT);
-    for (unsigned i = 0; i < FOLIO_LIBRARY_LIMIT; ++i) assert(indexes[i] == (i < 64 ? i + 64 : i - 64));
+    size_t indexes[FOLIO_LIBRARY_INITIAL_CAPACITY];
+    assert(folio_catalog_select(catalog, books, FOLIO_LIBRARY_INITIAL_CAPACITY, NULL, indexes, FOLIO_LIBRARY_INITIAL_CAPACITY) == FOLIO_LIBRARY_INITIAL_CAPACITY);
+    for (unsigned i = 0; i < FOLIO_LIBRARY_INITIAL_CAPACITY; ++i) assert(indexes[i] == (i < 64 ? i + 64 : i - 64));
+    const size_t total=301;
+    folio_book_t* large=calloc(total,sizeof(*large));size_t* order=calloc(total,sizeof(*order));assert(large && order);
+    for(unsigned i=0;i<total;++i){
+        char name[32];snprintf(name,sizeof(name),"large-%03u",(unsigned)total-1-i);large[i]=make_book(name,"txt");
+    }
+    assert(folio_catalog_sync(catalog,large,total,105,false) && folio_catalog_save(catalog));
+    folio_catalog_free(catalog);catalog=folio_catalog_open();
+    assert(catalog && !*catalog->error && folio_catalog_metadata(catalog,large[300].path));
+    assert(folio_catalog_select(catalog,large,total,NULL,order,total)==total && order[300]==0);
+    free(large);free(order);
     folio_catalog_free(catalog);
-    puts("catalog limits: 128 visible books, 256 retained records, nonactive eviction and full-index roundtrip passed");
+    puts("catalog: 301 current books, retained history, sorting, eviction and persistence passed");
 }
 static void test_corrupt_records(void) {
     folio_catalog_t* catalog = fresh(); folio_book_t book = make_book("校验", "txt");

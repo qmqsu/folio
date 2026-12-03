@@ -93,7 +93,32 @@ static void test_exact_mapping(void) {
     uint32_t out; ++pos.offset_utf16; assert(!folio_weread_cache_cloud_to_local(path, &pos, &out, error, sizeof(error)));
     pos.offset_utf16 = utf16_prefix(raw, "&amp;") + 1; assert(!folio_weread_cache_cloud_to_local(path, &pos, &out, error, sizeof(error)));
     pos.offset_utf16 = utf16_prefix(raw, "不可见"); assert(!folio_weread_cache_cloud_to_local(path, &pos, &out, error, sizeof(error)));
+    pos.offset_utf16 = 0; expect(folio_weread_cache_cloud_to_local(path, &pos, &out, error, sizeof(error))); assert(out == 0);
+    pos.offset_utf16 = 1; assert(!folio_weread_cache_cloud_to_local(path, &pos, &out, error, sizeof(error)));
     free(text); folio_weread_cache_close(w);
+}
+static void test_illustration_offsets(void) {
+    const char* raw="<body><h2>缘起</h2><p>雨</p><img src='https://img.qpic.cn/river'/><p>归途</p></body>";
+    folio_weread_cache_writer_t* w=begin("rich-offsets");write_chapter(w,0,raw,FOLIO_WEREAD_XHTML);publish(w);
+    char* text=body();char* image=strchr(text,0x1e);assert(text[0]==0x1d && image);
+    map_roundtrip((uint32_t)(image-text),utf16_prefix(raw,"<img"));
+    map_roundtrip((uint32_t)(strstr(text,"归途")-text),utf16_prefix(raw,"归途"));
+    folio_weread_position_t pos;assert(!folio_weread_cache_local_to_cloud(path,(uint32_t)(image-text)+1,&pos,error,sizeof(error)));
+    free(text);folio_weread_cache_close(w);
+}
+static void test_complete_toc(void) {
+    const char* ids[] = {"10", "20", "30"};
+    folio_weread_cache_writer_t* w = begin("complete-toc");
+    write_chapter(w, 0, "<html><body></body></html>", FOLIO_WEREAD_XHTML);
+    write_chapter(w, 1, "words", FOLIO_WEREAD_TEXT);
+    publish(w);
+    assert(!folio_weread_cache_complete_size(path, ids, 3));
+    write_chapter(w, 2, "last", FOLIO_WEREAD_TEXT);
+    publish(w);
+    assert(folio_weread_cache_complete_size(path, ids, 3) && !w->manifest.records[0].text_size);
+    const char* reordered[] = {"20", "10", "30"};
+    assert(!folio_weread_cache_complete_size(path, reordered, 3));
+    folio_weread_cache_close(w);
 }
 static void test_partial_resume_change(void) {
     folio_weread_cache_writer_t* w = begin("partial"); write_chapter(w, 2, "Tail😀", FOLIO_WEREAD_TEXT);
@@ -405,10 +430,10 @@ static void test_mapping_block_boundaries(void) {
 }
 int main(void) {
     assert(!mkdir(FOLIO_SD_ROOT, 0777));
-    test_exact_mapping(); test_partial_resume_change(); test_crash_and_corruption(); test_bounds_and_failures(); test_checkpoint_torn();
+    test_exact_mapping(); test_illustration_offsets(); test_partial_resume_change(); test_crash_and_corruption(); test_bounds_and_failures(); test_checkpoint_torn();
     test_revision_and_maximum_toc(); test_publish_reuse_integrity();
     test_paths_and_invalid_pointer(); test_converter_adversarial(); test_epub_export_recovery();test_export_markup_complete();
-    test_mapping_block_boundaries();
+    test_mapping_block_boundaries(); test_complete_toc();
     puts("WeRead cache: exact UTF16/UTF8 mapping, resume, snapshots, corruption and limits passed");
     return 0;
 }

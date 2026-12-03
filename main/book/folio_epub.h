@@ -25,6 +25,8 @@ typedef struct {
  * extracted as a filesystem path. result must be freed with folio_epub_free(). */
 bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, size_t error_cap);
 void folio_epub_free(folio_epub_t* epub);
+// Read a Folio-exported inline image from the EPUB. Caller frees the result.
+uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size);
 
 /* Extracts a declared PNG/JPEG cover without converting the book text. The
  * caller owns *data and frees it with free(). Both ZIP-compressed and image

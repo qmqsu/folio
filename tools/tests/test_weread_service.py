@@ -8,6 +8,8 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+import io
+import tarfile
 import zipfile
 import xml.etree.ElementTree as ET
 from test_weread_client import encode_shards
@@ -27,10 +29,14 @@ def main():
         binary=folder/'runner'
         subprocess.run([cc+'++',*common,'-std=c++17','-Wno-missing-field-initializers',str(ROOT/'tools/tests/weread_service_runner.cc'),str(ROOT/'main/net/weread/folio_weread_client.cc'),str(ROOT/'main/net/weread/folio_weread_crypto.cc'),str(ROOT/'main/net/weread/folio_weread_session.cc'),*objects,'-Wl,-dead_strip','-pthread','-lz','-o',str(binary)],check=True)
         for i in range(4):
-            raw=f'<html><body><p>ABCDEFGHIJKLMN Chapter {i} 中文😀 &amp; 正文</p>\n<p>第二段</p></body></html>'.encode()
+            image='<img src="https://res.weread.qq.com/wrepub/test_illustration"/>' if i==3 else ''
+            raw=f'<html><body><p>ABCDEFGHIJKLMN Chapter {i} 中文😀 &amp; 正文</p>\n{image}<p>第二段</p></body></html>'.encode()
             (folder/f'raw{i}').write_bytes(raw)
             for part, data in enumerate(encode_shards(raw,3)):(folder/f'c{i}_{part}').write_bytes(data)
-        subprocess.run([str(binary),str(folder)],check=True,timeout=60)
+        art=(ROOT/'tools/tests/fixtures/ui-cover-light.png').read_bytes()
+        with tarfile.open(folder/'images.tar','w',format=tarfile.USTAR_FORMAT) as archive:
+            item=tarfile.TarInfo('3/test_illustration');item.size=len(art);archive.addfile(item,io.BytesIO(art))
+        subprocess.run([str(binary),str(folder)],check=True,timeout=180)
         exports=list((folder/'card/books').glob('*.epub'))+[folder/'with-cover.epub']
         assert len(exports)>=2
         for epub in exports:
@@ -48,6 +54,9 @@ def main():
                 if epub.name=='with-cover.epub':
                     assert z.read('OEBPS/cover.png')==(ROOT/'tools/tests/fixtures/ui-cover-light.png').read_bytes()
                     assert opf.find('o:spine/o:itemref',ns).attrib['idref']=='cover'
+                elif 'OEBPS/c3.xhtml' in z.namelist():
+                    artref=ET.fromstring(z.read('OEBPS/c3.xhtml')).find('.//{*}img').attrib['src']
+                    assert artref in manifest.values() and z.read('OEBPS/'+artref)==art
         assert not list((folder/'card/books').glob('*.wrb*'))
         print('Independent EPUB ZIP CRC/XML/manifest/spine/embedded-cover validation passed', flush=True)
         # Reuse a real exported EPUB, but run in a new process on an empty card.

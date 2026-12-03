@@ -200,7 +200,7 @@ static void test_v4_compatibility(void) {
     // A recognized old duration must not sanitize unrelated invalid fields.
     for (unsigned field = 0; field < 2; ++field) {
         settings_record_t malformed = v4_fixture(5, 1);
-        if (field == 0) malformed.settings.font_size = 60;
+        if (field == 0) malformed.settings.font_size = FOLIO_READING_FONT_MAX+1;
         else malformed.settings.auto_shutdown_enabled = 2;
         malformed.checksum = checksum(&malformed, V4_CHECKSUM);
         store_v4_fixture(&malformed);
@@ -351,6 +351,8 @@ int main(void) {
     }
     config.keep_page_on_lock=3;assert(!folio_settings_save(&config));
     config.keep_page_on_lock=12;assert(!folio_settings_save(&config));config.keep_page_on_lock=0;
+    config.font_size=FOLIO_READING_FONT_MAX;
+    assert(folio_settings_save(&config) && folio_settings_load(&loaded) && loaded.font_size==FOLIO_READING_FONT_MAX);
     config.font_size = 42;
     assert(folio_settings_save(&config));
     assert(folio_settings_load(&loaded) && loaded.font_size == 42);
@@ -361,7 +363,7 @@ int main(void) {
     assert(folio_settings_save(&config) && folio_settings_load(&loaded));
     assert(loaded.footer_hidden && loaded.progress_chapter && loaded.underline==2 && loaded.underline_shade==2);
     config.underline=3;assert(!folio_settings_save(&config));config.underline=2;
-    config.font_size = 60;
+    config.font_size = FOLIO_READING_FONT_MAX+1;
     assert(!folio_settings_save(&config));
     assert(folio_settings_load(&loaded) && loaded.font_size == 42);
     commit_failure = 2; config.font_size = 50;

@@ -70,7 +70,7 @@ static uint32_t checksum(const void* bytes, size_t count) {
 }
 
 static bool valid_settings(const folio_settings_t* value) {
-    return value->font_size >= 24 && value->font_size <= 56 &&
+    return value->font_size >= 24 && value->font_size <= FOLIO_READING_FONT_MAX &&
            value->margin >= 24 && value->margin <= 80 &&
            value->line_gap <= 24 && value->paragraph_gap <= 32 &&
            value->refresh_every >= 1 && value->refresh_every <= 32 &&

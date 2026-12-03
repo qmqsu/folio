@@ -35,8 +35,8 @@ typedef struct {
     bool active;
 } catalog_entry_t;
 struct folio_catalog {
-    catalog_entry_t entries[FOLIO_CATALOG_LIMIT];
-    size_t count;
+    catalog_entry_t* entries;
+    size_t count, capacity;
     uint64_t order;
     uint32_t sequence;
     int active_slot;
@@ -52,6 +52,15 @@ static void* catalog_alloc(size_t size) {
 }
 static void catalog_error(folio_catalog_t* catalog, const char* message) {
     if (catalog) snprintf(catalog->error, sizeof(catalog->error), "%s", message);
+}
+static bool reserve_entries(folio_catalog_t* catalog,size_t capacity) {
+    if(capacity<=catalog->capacity)return true;
+    if(capacity>SIZE_MAX/sizeof(*catalog->entries))return false;
+    catalog_entry_t* entries=catalog_alloc(capacity*sizeof(*entries));
+    if(!entries)return false;
+    if(catalog->entries)memcpy(entries,catalog->entries,catalog->count*sizeof(*entries));
+    free(catalog->entries);catalog->entries=entries;catalog->capacity=capacity;
+    return true;
 }
 static uint32_t hash_bytes(uint32_t hash, const void* bytes, size_t size) {
     const uint8_t* p = bytes;
@@ -139,8 +148,11 @@ static catalog_slot_status_t read_catalog(unsigned slot, folio_catalog_t* catalo
         catalog->order = read64(bytes + 16);
         version=read32(bytes+4);
         if(version==1)record_size=552;
+        struct stat info;
         okay = read32(bytes) == CATALOG_MAGIC && (version>=1 && version<=CATALOG_VERSION) &&
-            catalog->count <= FOLIO_CATALOG_LIMIT;
+            fstat(fileno(file),&info)==0 && info.st_size>=0 &&
+            (uint64_t)info.st_size==CATALOG_HEADER_SIZE+4+(uint64_t)record_size*catalog->count;
+        if(okay && !reserve_entries(catalog,catalog->count)){fclose(file);return CATALOG_IO;}
     }
     for (size_t i = 0; okay && i < catalog->count; ++i) {
         memset(bytes,0,sizeof(bytes));
@@ -166,10 +178,11 @@ folio_catalog_t* folio_catalog_open(void) {
     for (unsigned slot = 0; slot < 2; ++slot) {
         memset(candidate, 0, sizeof(*candidate));
         status[slot] = read_catalog(slot, candidate);
-        if (status[slot] != CATALOG_VALID) continue;
+        if (status[slot] != CATALOG_VALID) {free(candidate->entries);continue;}
         if (catalog->active_slot < 0 || (int32_t)(candidate->sequence - catalog->sequence) > 0) {
-            *catalog = *candidate; catalog->active_slot = (int)slot;
+            free(catalog->entries);*catalog = *candidate;candidate->entries=NULL;catalog->active_slot = (int)slot;
         }
+        free(candidate->entries);candidate->entries=NULL;
     }
     free(candidate);
     if (status[0] == CATALOG_IO || status[1] == CATALOG_IO)
@@ -178,7 +191,7 @@ folio_catalog_t* folio_catalog_open(void) {
         catalog_error(catalog, catalog->active_slot < 0 ? "书库索引损坏，将重新收录当前书籍。" : "书库索引已从另一份有效记录恢复。");
     return catalog;
 }
-void folio_catalog_free(folio_catalog_t* catalog) { free(catalog); }
+void folio_catalog_free(folio_catalog_t* catalog) { if(catalog)free(catalog->entries);free(catalog); }
 bool folio_catalog_dirty(const folio_catalog_t* catalog) { return catalog && catalog->dirty; }
 const char* folio_catalog_error(const folio_catalog_t* catalog) { return catalog ? catalog->error : "书库索引内存不足。"; }
 static bool ensure_catalog_directory(void) {
@@ -214,7 +227,7 @@ bool folio_catalog_save(folio_catalog_t* catalog) {
     return true;
 }
 static bool valid_books(const folio_book_t* books, size_t count) {
-    if (count > FOLIO_LIBRARY_LIMIT || (count && !books)) return false;
+    if (count > SIZE_MAX/sizeof(*books) || count > UINT32_MAX || (count && !books)) return false;
     for (size_t i = 0; i < count; ++i) {
         if (!valid_path(books[i].path) || !memchr(books[i].title, 0, sizeof(books[i].title)) || !*books[i].title) return false;
         for (size_t j = 0; j < i; ++j) if (!strcmp(books[i].path, books[j].path)) return false;
@@ -250,6 +263,9 @@ bool folio_catalog_sync(folio_catalog_t* catalog, const folio_book_t* books,
     if (!catalog || !valid_books(books, count) || catalog->order > UINT64_MAX - count) {
         catalog_error(catalog, "书库索引参数无效。"); return false;
     }
+    if(!reserve_entries(catalog,count>FOLIO_CATALOG_LIMIT?count:FOLIO_CATALOG_LIMIT)){
+        catalog_error(catalog,"书库索引内存不足。");return false;
+    }
     for (size_t i = 0; i < catalog->count; ++i) catalog->entries[i].active = false;
     for (size_t i = 0; i < count; ++i) {
         catalog_entry_t* entry = find_entry(catalog, books[i].path);
@@ -264,7 +280,7 @@ bool folio_catalog_sync(folio_catalog_t* catalog, const folio_book_t* books,
         catalog_entry_t* entry = find_entry(catalog, book->path);
         bool fresh = !entry;
         if (!entry) {
-            if (catalog->count < FOLIO_CATALOG_LIMIT) entry = &catalog->entries[catalog->count++];
+            if (catalog->count < catalog->capacity) entry = &catalog->entries[catalog->count++];
             else {
                 for (size_t j = 0; j < catalog->count; ++j) {
                     catalog_entry_t* candidate = &catalog->entries[j];
@@ -382,9 +398,11 @@ static int compare_text(const char* a, const char* b) {
 static const char* entry_title(const catalog_entry_t* entry, const folio_book_t* book) {
     return entry && *entry->metadata.title ? entry->metadata.title : book->title;
 }
-static int compare_books(const folio_book_t* books, const catalog_entry_t* const* entries,
-                          size_t a, size_t b, folio_catalog_sort_t sort) {
-    const catalog_entry_t* left = entries[a]; const catalog_entry_t* right = entries[b];
+typedef struct {const folio_book_t* book;const catalog_entry_t* entry;size_t index;folio_catalog_sort_t sort;} catalog_row_t;
+static int compare_books(const void* av,const void* bv) {
+    const catalog_row_t *a=av,*b=bv;
+    const catalog_entry_t *left=a->entry,*right=b->entry;
+    folio_catalog_sort_t sort=a->sort;
     if (sort == FOLIO_CATALOG_SORT_RECENT || sort == FOLIO_CATALOG_SORT_ADDED) {
         uint64_t x = left ? (sort == FOLIO_CATALOG_SORT_RECENT ? left->metadata.lastread_order : left->metadata.added_order) : 0;
         uint64_t y = right ? (sort == FOLIO_CATALOG_SORT_RECENT ? right->metadata.lastread_order : right->metadata.added_order) : 0;
@@ -395,8 +413,8 @@ static int compare_books(const folio_book_t* books, const catalog_entry_t* const
         if (!*x != !*y) return *x ? -1 : 1;
         int compared = compare_text(x, y); if (compared) return compared;
     }
-    int compared = compare_text(entry_title(left, &books[a]), entry_title(right, &books[b]));
-    return compared ? compared : strcmp(books[a].path, books[b].path);
+    int compared = compare_text(entry_title(left,a->book),entry_title(right,b->book));
+    return compared ? compared : strcmp(a->book->path,b->book->path);
 }
 size_t folio_catalog_select(const folio_catalog_t* catalog, const folio_book_t* books,
                             size_t count, const folio_catalog_options_t* options,
@@ -409,27 +427,26 @@ size_t folio_catalog_select(const folio_catalog_t* catalog, const folio_book_t* 
     const char* query = options->search ? options->search : "";
     if (strnlen(query, FOLIO_CATALOG_QUERY_CAP) >= FOLIO_CATALOG_QUERY_CAP) return 0;
     char query_key[FOLIO_CATALOG_QUERY_CAP * 2 + 1]; make_key(query, query_key, sizeof(query_key), false);
-    const catalog_entry_t* entries[FOLIO_LIBRARY_LIMIT];
-    uint16_t selected[FOLIO_LIBRARY_LIMIT]; size_t matches = 0;
+    catalog_row_t* rows=catalog_alloc(count*sizeof(*rows));
+    if(!rows)return 0;
+    size_t matches=0;
     for (size_t i = 0; i < count; ++i) {
-        entries[i] = const_entry(catalog, books[i].path);
-        bool read = entries[i] && entries[i]->metadata.read;
+        const catalog_entry_t* entry=const_entry(catalog,books[i].path);
+        bool read = entry && entry->metadata.read;
         if ((options->filter == FOLIO_CATALOG_RECENT && !read) || (options->filter == FOLIO_CATALOG_UNREAD && read)) continue;
         if (*query) {
-            const char* author = entries[i] ? entries[i]->metadata.author : "";
+            const char* author = entry ? entry->metadata.author : "";
             const char* filename = strrchr(books[i].path, '/'); filename = filename ? filename + 1 : books[i].path;
-            if (!text_matches(entry_title(entries[i], &books[i]), query, query_key) &&
+            if (!text_matches(entry_title(entry, &books[i]), query, query_key) &&
                 !text_matches(author, query, query_key) && !text_matches(filename, query, query_key)) continue;
         }
-        size_t position = matches;
-        while (position && compare_books(books, entries, i, selected[position - 1], options->sort) < 0) {
-            selected[position] = selected[position - 1]; --position;
-        }
-        selected[position] = (uint16_t)i; ++matches;
+        rows[matches++]=(catalog_row_t){&books[i],entry,i,options->sort};
         if ((i & 15u) == 15u) vTaskDelay(1);
     }
     size_t written = matches < capacity ? matches : capacity;
-    for (size_t i = 0; i < written; ++i) indexes[i] = selected[i];
+    qsort(rows,matches,sizeof(*rows),compare_books);
+    for (size_t i = 0; i < written; ++i) indexes[i] = rows[i].index;
+    free(rows);
     return written;
 }
 

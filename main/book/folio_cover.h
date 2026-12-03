@@ -18,6 +18,7 @@ bool folio_cover_validate_file(const char* path);
 // Draw a validated direct PNG/JPEG at display resolution, aspect-fit on white.
 // UI task only; caller supplies a storage-validated path. No cover cache entry.
 bool folio_cover_draw_image(const char* path, uint8_t* framebuffer, EpdRect rect);
+bool folio_cover_draw_bytes(const uint8_t* bytes,size_t size,uint8_t* framebuffer,EpdRect rect);
 /* Compatibility only: original <=2 MiB/2 MP JPEG path, no expanded limits.
  * Returns an owned gray8 aspect-fit image; caller frees it with free().
  * This whole-file/stb path is NOT covered by the streaming wallpaper budget.

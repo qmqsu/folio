@@ -29,6 +29,8 @@ typedef struct {
 typedef struct {
     wr_out_t out;
     wr_zip_entry_t *entries;
+    char (*images)[25]; /* 16 hex digits and extension. */
+    size_t image_count,image_capacity,entry_capacity;
     uint8_t *copy;   /* chapter text / CRC scratch, keeps 8 KiB off the stack */
     size_t copy_cap;
     size_t count;
@@ -132,9 +134,20 @@ static void wr_xml(wr_out_t *f, const char *s) {
         }
     }
 }
+static void* wr_grow(void* old,size_t used,size_t capacity,size_t size) {
+    void* next=allocate(capacity*size);
+    if(next){if(used)memcpy(next,old,used*size);free(old);}
+    return next;
+}
 static bool wr_zip_begin(wr_zip_t *z, const char *name) {
-    if (!z->okay || cancelled() || z->count >= FOLIO_WEREAD_CHAPTER_LIMIT + 8 || strlen(name) >= 80)
+    if (!z->okay || cancelled() || z->count >= 8192 || strlen(name) >= 80)
         return z->okay = false;
+    if(z->count==z->entry_capacity){
+        size_t cap=z->entry_capacity?z->entry_capacity*2:16;
+        wr_zip_entry_t* entries=wr_grow(z->entries,z->count,cap,sizeof(*entries));
+        if(!entries)return z->okay=false;
+        z->entries=entries;z->entry_capacity=cap;
+    }
     wr_zip_entry_t *e = &z->entries[z->count];
     copy_text(e->name, sizeof(e->name), name);
     long pos = wr_tell(&z->out);
@@ -263,6 +276,25 @@ static bool wr_cover_path(const manifest_t *m, char out[PATH_CAP], const char **
     out[0] = 0;
     return false;
 }
+static void wr_image_ref(wr_zip_t* z,const manifest_t* m,const char* key) {
+    char book[PATH_CAP],file[PATH_CAP],name[25];
+    if(!book_path(book,m->book_id) || !folio_weread_image_file(book,key,file,sizeof(file))){
+        wr_fputs("<p>插图暂不可用</p>",&z->out);return;
+    }
+    snprintf(name,sizeof(name),"%s%s",key,strrchr(file,'.'));
+    size_t i=0;while(i<z->image_count && strcmp(z->images[i],name))++i;
+    if(i==z->image_count){
+        if(i==z->image_capacity){
+            size_t cap=i?i*2:16;
+            if(cap>8192){z->out.okay=false;return;}
+            char (*images)[25]=wr_grow(z->images,i,cap,sizeof(*images));
+            if(!images){z->out.okay=false;return;}
+            z->images=images;z->image_capacity=cap;
+        }
+        strcpy(z->images[z->image_count++],name);
+    }
+    wr_printf(&z->out,"<div><img src=\"img-%s\" alt=\"插图\"/></div>",name);
+}
 static bool wr_write_chapter(wr_zip_t *z, const manifest_t *m, size_t index) {
     const chapter_record_t *r = &m->records[index];
     chapter_header_t h;
@@ -283,7 +315,8 @@ static bool wr_write_chapter(wr_zip_t *z, const manifest_t *m, size_t index) {
         wr_fputs(
             "</title><link rel=\"stylesheet\" href=\"style.css\" type=\"text/css\"/></head><body>",
             &z->out);
-        bool paragraph = false;
+        bool paragraph = false, heading=false;
+        char key[17]={0};int image_digits=-1;
         uint32_t left = h.text_size;
         uint8_t *bytes = z->copy;
         size_t budget = 0;
@@ -299,18 +332,30 @@ static bool wr_write_chapter(wr_zip_t *z, const manifest_t *m, size_t index) {
             }
             for (size_t k = 0; k < n; ++k) {
                 unsigned char c = bytes[k];
+                if(image_digits>=0){
+                    if(!isxdigit(c)){okay=false;break;}
+                    key[image_digits++]=(char)c;
+                    if(image_digits==16){wr_image_ref(z,m,key);image_digits=-1;}
+                    continue;
+                }
+                if(c==0x1d && h.version==2){heading=true;continue;}
+                if(c==0x1e && h.version==2){
+                    if(paragraph){wr_fputs(heading?"</h2>":"</p>",&z->out);paragraph=false;}
+                    heading=false;
+                    image_digits=0;continue;
+                }
                 if(c<32 && c!='\t' && c!='\n' && c!='\r')continue;
                 if (c == '\r' || c == '\n') {
                     if (paragraph) {
-                        wr_fputs("</p>\n", &z->out);
+                        wr_fputs(heading?"</h2>\n":"</p>\n", &z->out);
                         paragraph = false;
                     }
-                    continue;
+                    heading=false;continue;
                 }
                 if (!paragraph && (c == ' ' || c == '\t'))
                     continue;
                 if (!paragraph) {
-                    wr_fputs("<p>", &z->out);
+                    wr_fputs(heading?"<h2 class=\"folio-heading\">":"<p>", &z->out);
                     paragraph = true;
                 }
                 if (c == '&')
@@ -325,8 +370,9 @@ static bool wr_write_chapter(wr_zip_t *z, const manifest_t *m, size_t index) {
             left -= (uint32_t)n;
             if ((budget += n) >= 64 * 1024) { budget = 0; cooperate(); }
         }
+        if(image_digits>=0)okay=false;
         if (paragraph)
-            wr_fputs("</p>", &z->out);
+            wr_fputs(heading?"</h2>":"</p>", &z->out);
         wr_fputs("</body></html>", &z->out);
     }
     if (close(source)) {
@@ -343,14 +389,8 @@ static bool wr_write_epub(int fd, const manifest_t *m, const char *cover, const 
     z.out.fd = fd;
     z.out.okay = true;
     z.okay = true;
-    z.entries = allocate((FOLIO_WEREAD_CHAPTER_LIMIT + 8) * sizeof(*z.entries));
-    if (!z.entries)
-        return false;
     uint8_t *io = allocate(WR_BUF + WR_COPY);
-    if (!io) {
-        free(z.entries);
-        return false;
-    }
+    if (!io)return false;
     z.out.buf = io;
     z.out.cap = WR_BUF;
     z.copy = io + WR_BUF;
@@ -382,8 +422,25 @@ static bool wr_write_epub(int fd, const manifest_t *m, const char *cover, const 
               &z.out);
         okay = wr_zip_end(&z);
     }
-    if (okay)
-        okay = wr_zip_begin(&z, "OEBPS/content.opf");
+    size_t written = 0;
+    for (size_t i = 0; okay && i < m->count; ++i)
+        if (m->records[i].key && m->records[i].text_size) {
+            okay = wr_write_chapter(&z, m, i);
+            if (okay) folio_weread_export_progress(++written, count);
+        }
+    for(size_t i=0;okay && i<z.image_count;++i){
+        char path[PATH_CAP],name[48];snprintf(name,sizeof(name),"img-%s",z.images[i]);
+        if(!named_path(path,m->book_id,name)){okay=false;break;}
+        int image=open(path,O_RDONLY);if(image<0){okay=false;break;}
+        snprintf(name,sizeof(name),"OEBPS/img-%s",z.images[i]);okay=wr_zip_begin(&z,name);
+        ssize_t n=0;
+        while(okay && (n=read(image,z.copy,z.copy_cap))>0){
+            wr_raw(&z.out,z.copy,(size_t)n);okay=z.out.okay && !cancelled();cooperate();
+        }
+        if(close(image) || n<0)okay=false;
+        if(okay)okay=wr_zip_end(&z);
+    }
+    if (okay) okay = wr_zip_begin(&z, "OEBPS/content.opf");
     if (okay) {
         wr_fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"2.0\" "
               "unique-identifier=\"bookid\" xmlns=\"http://www.idpf.org/2007/opf\"><metadata "
@@ -414,6 +471,9 @@ static bool wr_write_epub(int fd, const manifest_t *m, const char *cover, const 
                     &z.out,
                     "<item id=\"c%u\" href=\"c%u.xhtml\" media-type=\"application/xhtml+xml\"/>",
                     (unsigned)i, (unsigned)i);
+        for(size_t i=0;i<z.image_count;++i)
+            wr_printf(&z.out,"<item id=\"img%u\" href=\"img-%s\" media-type=\"image/%s\"/>",
+                (unsigned)i,z.images[i],strstr(z.images[i],".png")?"png":"jpeg");
         wr_fputs("</manifest><spine toc=\"ncx\">", &z.out);
         if (cover[0])
             wr_fputs("<itemref idref=\"cover\"/>", &z.out);
@@ -492,20 +552,13 @@ static bool wr_write_epub(int fd, const manifest_t *m, const char *cover, const 
             okay = wr_zip_end(&z);
         }
     }
-    size_t written = 0;
-    for (size_t i = 0; okay && i < m->count; ++i)
-        if (m->records[i].key && m->records[i].text_size) {
-            okay = wr_write_chapter(&z, m, i);
-            if (okay)
-                folio_weread_export_progress(++written, count);
-        }
     if (okay)
         okay = wr_zip_finish(&z);
     wr_flush(&z.out);
     if (!z.out.okay)
         okay = false;
     free(io);
-    free(z.entries);
+    free(z.entries);free(z.images);
     return okay;
 }
 bool folio_weread_cache_public_path(const char *path, char *out, size_t cap) {

@@ -484,6 +484,8 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
             parser->skip_depth = (int)token->depth; return true;
         }
         if (block_tag(token->name) && !newline(book)) return false;
+        if(folio_xml_name(token->name,"h2") && folio_xml_attr(token,"class",hidden,sizeof(hidden)) &&
+           !strcmp(hidden,"folio-heading") && !write_bytes(book,"\x1d",1))return false;
         char id[EPUB_FRAGMENT_CAP];
         bool has_id = folio_xml_attr(token, "id", id, sizeof(id));
         if (!has_id && folio_xml_name(token->name, "a")) has_id = folio_xml_attr(token, "name", id, sizeof(id));
@@ -500,6 +502,15 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
             parser->heading_depth = (int)token->depth;
         }
         if (folio_xml_name(token->name, "img")) {
+            char src[32];
+            if(folio_xml_attr(token,"src",src,sizeof(src)) && !strncmp(src,"img-",4) &&
+               strspn(src+4,"0123456789abcdef")==16 && (!strcmp(src+20,".png") || !strcmp(src+20,".jpg"))){
+                char member[48];snprintf(member,sizeof(member),"OEBPS/%s",src);
+                if(folio_zip_find(&book->zip,member)){
+                    if(!newline(book) || !write_bytes(book,"\x1e",1) || !write_bytes(book,src+4,16))return false;
+                    book->line_start=false;book->last_newline=false;return newline(book);
+                }
+            }
             if (!newline(book) || !write_bytes(book, "[图片]", strlen("[图片]"))) return false;
             book->line_start = false; book->last_newline = false;
             char alt[256];
@@ -968,6 +979,21 @@ cleanup:
     return okay;
 }
 
+uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size) {
+    if(!size)return NULL;
+    *size=0;
+    if(!path || !key || strlen(key)!=16 || strspn(key,"0123456789abcdef")!=16)return NULL;
+    folio_zip_t zip={0};char error[96];
+    if(!folio_zip_open_directory(path,&zip,error,sizeof(error)))return NULL;
+    uint8_t* data=NULL;const char* types[]={"png","jpg"};
+    for(size_t i=0;i<2 && !data;++i){
+        char name[48];snprintf(name,sizeof(name),"OEBPS/img-%s.%s",key,types[i]);
+        const folio_zip_entry_t* entry=folio_zip_find(&zip,name);
+        if(entry && entry->compressed<=EPUB_COVER_LIMIT && entry->size<=EPUB_COVER_LIMIT)
+            data=folio_zip_read(&zip,entry,EPUB_COVER_LIMIT,size,error,sizeof(error));
+    }
+    folio_zip_close(&zip);return data;
+}
 bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, size_t error_cap) {
     if (result == NULL || path == NULL) return false;
     memset(result, 0, sizeof(*result));

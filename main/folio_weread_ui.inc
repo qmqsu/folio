@@ -12,6 +12,10 @@ static int wr_paragraph(int x,int baseline,int right,int size,int leading,unsign
     return paragraph(x,baseline,right,size,leading,lines,color,value);
 }
 static void wr_message(int y,unsigned lines,const char* value){wr_paragraph(72,y,612,26,42,lines,MUTED,value);}
+static void wr_duration(char* out,size_t cap,const char* label_text,uint64_t seconds) {
+    if(seconds<60)snprintf(out,cap,"%s %u 秒",label_text,(unsigned)seconds);
+    else snprintf(out,cap,"%s %llu 分钟",label_text,(unsigned long long)(seconds/60));
+}
 static void draw_weread(void) {
     folio_weread_get_status(&s_wr_status);
     if (s_wr_searching && s_wr_status.state == FOLIO_WR_SHELF && !s_wr_status.busy) {
@@ -97,12 +101,13 @@ static void draw_weread(void) {
         wr_paragraph(72,354,612,30,42,2,INK,s_wr_status.local_position);
         char duration[100];
         const folio_catalog_metadata_t* metadata=folio_catalog_metadata(s_catalog,s_wr_status.local_path);
-        snprintf(duration,sizeof(duration),"本机累计 %llu 分钟",(unsigned long long)(metadata?metadata->reading_seconds/60:0));
+        if(metadata)wr_duration(duration,sizeof(duration),"本机累计",metadata->reading_seconds);
+        else snprintf(duration,sizeof(duration),"本机暂无阅读时长");
         label(72,438,612,24,MUTED,duration);
         panel((EpdRect){48,488,588,216});label(72,536,612,28,MUTED,"微信读书");
         wr_paragraph(72,590,612,30,38,2,INK,s_wr_status.cloud_position);
-        if(s_wr_status.cloud_time_available)snprintf(duration,sizeof(duration),"云端累计 %llu 分钟",(unsigned long long)(s_wr_status.cloud_total_seconds/60));
-        else if(s_wr_status.cloud_time_saved)snprintf(duration,sizeof(duration),"上次同步时长 %llu 分钟",(unsigned long long)(s_wr_status.saved_cloud_seconds/60));
+        if(s_wr_status.cloud_time_available)wr_duration(duration,sizeof(duration),"云端累计",s_wr_status.cloud_total_seconds);
+        else if(s_wr_status.cloud_time_saved)wr_duration(duration,sizeof(duration),"上次同步时长",s_wr_status.saved_cloud_seconds);
         else snprintf(duration,sizeof(duration),"云端暂未返回本书时长");
         label(72,678,612,24,MUTED,duration);
         wr_paragraph(72,746,612,24,32,2,MUTED,s_wr_status.message);
@@ -145,7 +150,7 @@ static void enter_reader_sync(void) {
         show_error("阅读记录尚未保存，请检查 TF 卡后重试同步。",VIEW_TOOLS);return;
     }
     snprintf(s_wr_reader_path,sizeof(s_wr_reader_path),"%s",s_current_book);
-    s_wr_reader_position=folio_reader_position(s_reader);s_wr_reader_cover=s_reader_cover;
+    s_wr_reader_position=folio_reader_anchor(s_reader);s_wr_reader_cover=s_reader_cover;
     enter_weread();
 }
 static void weread_finish_open(void) {
@@ -164,7 +169,7 @@ static void weread_finish_open(void) {
     if (!book) { show_error("本机未找到已下载的书籍，请检查 TF 卡。", VIEW_DEVICE); return; }
     open_book(book,true);
     if(s_reader && s_view!=VIEW_ERROR && position!=UINT32_MAX){
-        if(!folio_reader_seek(s_reader,position) || !folio_reader_save(s_reader)){show_error(folio_reader_error(s_reader),VIEW_READING);return;}
+        if(!folio_reader_seek_anchor(s_reader,position) || !folio_reader_save(s_reader)){show_error(folio_reader_error(s_reader),VIEW_READING);return;}
         s_reader_cover=restore_cover;activity_record_book();
         show_view(VIEW_READING,true);activity_flush();
     }

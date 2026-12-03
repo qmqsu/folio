@@ -13,6 +13,12 @@
 
 // Match FatFS: unlike POSIX rename, an existing destination is not replaced.
 static bool fail_publish;
+#ifdef __CYGWIN__
+static bool short_write;
+size_t folio_test_time_fwrite(const void* data,size_t size,size_t count,FILE* file) {
+    return fwrite(data,size,short_write && count>64?64:count,file);
+}
+#endif
 int folio_test_time_rename(const char* from,const char* to) {
     if(fail_publish){fail_publish=false;errno=EIO;return -1;}
     struct stat st;
@@ -98,10 +104,16 @@ static void test_crash_and_write_failures(void) {
     assert(r.generation==generation&&r.pending==300&&!r.inflight);assert(rmdir(temporary)==0);
     assert(folio_weread_time_load(path,&loaded)&&loaded.pending==300&&!loaded.uncertain);
     // A real short write/fflush failure, not a mocked return value.
+#ifdef __CYGWIN__
+    short_write=true;
+    assert(!folio_weread_time_begin(path,&r) && r.pending==300 && !r.inflight && r.generation==generation);
+    short_write=false;
+#else
     struct rlimit previous,limited;assert(getrlimit(RLIMIT_FSIZE,&previous)==0);limited=previous;limited.rlim_cur=64;
     void (*handler)(int)=signal(SIGXFSZ,SIG_IGN);assert(handler!=SIG_ERR);assert(setrlimit(RLIMIT_FSIZE,&limited)==0);
     assert(!folio_weread_time_begin(path,&r) && r.pending==300 && !r.inflight && r.generation==generation);
     assert(setrlimit(RLIMIT_FSIZE,&previous)==0);assert(signal(SIGXFSZ,handler)!=SIG_ERR);
+#endif
     assert(access(temporary,F_OK)!=0);assert(folio_weread_time_load(path,&loaded)&&loaded.pending==300);
     assert(folio_weread_time_begin(path,&r) && r.inflight==300 && !r.pending);
     // A response received after sending cannot be retried if its local save fails.

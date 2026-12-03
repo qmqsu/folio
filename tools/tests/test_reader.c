@@ -244,11 +244,16 @@ static void test_reflow_seek_epub(void) {
     folio_reader_t* reader = open_book(&book);
     assert(folio_reader_seek_percent(reader, 60));
     uint32_t position = folio_reader_position(reader);
+    uint32_t exact = position + 3;
+    assert(folio_reader_seek_anchor(reader, exact) && folio_reader_anchor(reader) == exact);
+    assert(folio_reader_position(reader) == position);
     folio_reader_options_t options = reader->options;
     options.margin = 24; options.line_gap = 4; options.justify = false;
     font.height = 24;
     assert(folio_reader_set_options(reader, &options));
-    assert(reader->page->start <= position && reader->page->end > position);
+    assert(reader->page->start <= exact && reader->page->end > exact && folio_reader_anchor(reader) == exact);
+    assert(folio_reader_next(reader) && folio_reader_anchor(reader) == folio_reader_position(reader));
+    assert(folio_reader_previous(reader) && folio_reader_anchor(reader) == folio_reader_position(reader));
     assert(folio_reader_seek_percent(reader, 100));
     assert(folio_reader_percent(reader) == 100);
     folio_reader_close(reader);
@@ -363,6 +368,8 @@ static void test_empty_frontmatter_boundary(void) {
     assert(folio_reader_page_total(reader, true) == 1);
     assert(folio_reader_next(reader));
     assert(folio_reader_current_chapter(reader) == 3);
+    assert(reader->page->lines[0].heading && !reader->page->lines[1].heading && !reader->page->title_index);
+    assert(reader->page->placements[reader->page->lines[1].first].baseline-reader->page->placements[0].baseline>folio_font_line_height(reader->font));
     assert(folio_reader_page_number(reader) == 2);
     assert(folio_reader_chapter_page_number(reader) == 1);
     assert(!folio_reader_next(reader));

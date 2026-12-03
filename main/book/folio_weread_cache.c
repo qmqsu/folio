@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef ESP_PLATFORM
@@ -316,7 +317,7 @@ static bool chapter_open(const manifest_t* m, const chapter_record_t* r, FILE** 
         !safe_file(path, sizeof(*h) + (uint64_t)r->source_size + r->text_size)) return false;
     FILE* f = fopen(path, "rb"); if (!f) return false;
     bool okay = fread(h, 1, sizeof(*h), f) == sizeof(*h) && h->magic == CHAPTER_MAGIC &&
-        h->version == FORMAT && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
+        (h->version == FORMAT || h->version == 2) && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
         h->source_hash == r->source_hash && h->text_hash == r->text_hash && h->kind == r->kind &&
         h->checksum == hash(h, offsetof(chapter_header_t, checksum));
     if (!okay) { fclose(f); return false; }
@@ -341,7 +342,7 @@ static bool chapter_open_fd(const manifest_t* m, const chapter_record_t* r, int*
         !safe_file(path, sizeof(*h) + (uint64_t)r->source_size + r->text_size)) return false;
     int fd = open(path, O_RDONLY); if (fd < 0) return false;
     bool okay = read_all(fd, h, sizeof(*h)) && h->magic == CHAPTER_MAGIC &&
-        h->version == FORMAT && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
+        (h->version == FORMAT || h->version == 2) && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
         h->source_hash == r->source_hash && h->text_hash == r->text_hash && h->kind == r->kind &&
         h->checksum == hash(h, offsetof(chapter_header_t, checksum));
     if (!okay) { close(fd); return false; }
@@ -368,6 +369,9 @@ typedef struct {
     uint32_t output_size, target, result;
     uint64_t output_hash;
     bool map, reverse, found, last_newline;
+    bool rich_text,has_markup;
+    folio_wr_image_visitor_t visit_image;
+    void* image_context;
 } sink_t;
 static bool emit(sink_t* s, uint32_t cp, uint32_t native) {
     uint8_t b[4]; size_t n;
@@ -450,6 +454,45 @@ static void convert_fail(size_t pos, size_t size, const uint8_t* raw, uint32_t k
 #else
 #define CONVERT_FAIL(n) false
 #endif
+static bool image_tag(sink_t* sink,const uint8_t* raw,size_t at,size_t end,uint32_t native) {
+    while(at<end){
+        while(at<end && isspace(raw[at]))++at;
+        size_t name=at;
+        while(at<end && (isalnum(raw[at]) || strchr("_:-",raw[at])))++at;
+        if(at==name)break;
+        size_t length=at-name;
+        while(at<end && isspace(raw[at]))++at;
+        if(at>=end || raw[at]!='=')continue;
+        ++at;while(at<end && isspace(raw[at]))++at;
+        if(at>=end || (raw[at]!='\'' && raw[at]!='"'))break;
+        uint8_t quote=raw[at++];size_t start=at;
+        while(at<end && raw[at]!=quote)++at;
+        size_t size=at-start;++at;
+        if(!((length==3 && !strncasecmp((const char*)raw+name,"src",3)) ||
+             (length==4 && !strncasecmp((const char*)raw+name,"href",4)) ||
+             (length==10 && !strncasecmp((const char*)raw+name,"xlink:href",10)) ||
+             (length==8 && !strncasecmp((const char*)raw+name,"data-src",8))))continue;
+        if(!size || size>=768)continue;
+        char url[768],key[17];size_t used=0;
+        for(size_t i=0;i<size;++i){
+            if(i+5<=size && !memcmp(raw+start+i,"&amp;",5)){url[used++]='&';i+=4;}
+            else url[used++]=(char)raw[start+i];
+        }
+        url[used]=0;
+        if(!strncmp(url,"data:",5))continue;
+        snprintf(key,sizeof(key),"%016llx",(unsigned long long)hash(url,used));
+        sink->has_markup=true;
+        if(sink->visit_image && !sink->visit_image(sink->image_context,url,key))return false;
+        if(!sink->rich_text)return true;
+        // No valid XML/plain source can contain the record separator. Only its
+        // first byte maps to the source tag; the hex ID is presentation data.
+        if(!emit(sink,0x1e,native))return false;
+        bool map=sink->map;sink->map=false;
+        for(size_t i=0;i<16;++i)if(!emit(sink,(unsigned char)key[i],native))return false;
+        sink->map=map;return true;
+    }
+    return true;
+}
 static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink) {
     size_t pos = 0, checkpoint = 0; uint32_t native = 0;
     unsigned skip_depth = 0; char skip_name[32] = {0}; bool previous_cr = false;
@@ -513,7 +556,15 @@ static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink
                     }
                 } else if (!closing && !self && skipped_tag(name)) {
                     skip_depth = 1; memcpy(skip_name, name, sizeof(name));
-                } else if (block_tag(name) && !newline(sink, start)) { return CONVERT_FAIL(10); }
+                } else if (!closing && (!strcmp(name,"img") || !strcmp(name,"image") || !strcmp(name,"svg:image"))) {
+                    if(!image_tag(sink,raw,at,end,start))return false;
+                } else if (block_tag(name)) {
+                    if(!newline(sink,start))return CONVERT_FAIL(10);
+                    if(!closing && !self && name[0]=='h' && name[1]>='1' && name[1]<='6' && !name[2]){
+                        sink->has_markup=true;
+                        if(sink->rich_text && !emit(sink,0x1d,start))return false;
+                    }
+                }
             }
             while (pos < end) {
                 if (!scalar(raw + pos, end - pos, &cp, &width)) { return CONVERT_FAIL(11); }
@@ -615,6 +666,10 @@ static bool usage(const char* id, uint64_t* out) {
 static bool quota(const char* id, uint64_t additional) {
     uint64_t total = 0;
     return usage(id, &total) && total + additional <= FOLIO_WEREAD_BOOK_BYTES;
+}
+size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* w) {
+    if(!w || !usage(w->manifest.book_id,&w->used_bytes) || w->used_bytes>=FOLIO_WEREAD_BOOK_BYTES)return 0;
+    return (size_t)(FOLIO_WEREAD_BOOK_BYTES-w->used_bytes);
 }
 static uint64_t resume_bytes(const manifest_t* m) {
     return sizeof(resume_header_t) + (uint64_t)m->count * sizeof(chapter_record_t);
@@ -744,14 +799,16 @@ bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t ind
     if (!w || index >= w->manifest.count || !raw || !size || size > FOLIO_WEREAD_CHAPTER_BYTES ||
         (kind != FOLIO_WEREAD_TEXT && kind != FOLIO_WEREAD_XHTML)) return fail(error, cap, "章节内容或大小无效。");
     LOCK(); bool okay = false; char path[PATH_CAP], part[PATH_CAP];
-    sink_t sink = {0};
+    sink_t sink = {.rich_text=true};
     if (!convert(raw, size, kind, &sink)) { fail(error, cap, "章节编码或 XHTML 不受支持，未保存。"); goto done; }
     chapter_record_t r = w->manifest.records[index];
     r.source_size = (uint32_t)size; r.text_size = sink.output_size; r.kind = (uint32_t)kind;
     r.source_hash = hash(raw, size); r.text_hash = sink.output_hash;
     if (!r.source_hash || !r.text_hash) goto io; // Zero is reserved for an absent fingerprint.
     r.key = hash_bytes(hash(r.chapter.uid, strlen(r.chapter.uid)), &r.source_hash, sizeof(r.source_hash));
-    r.key = hash_bytes(r.key, &r.kind, sizeof(r.kind)); if (!r.key) r.key = 1;
+    r.key = hash_bytes(r.key, &r.kind, sizeof(r.kind));
+    if(sink.has_markup)r.key=hash_bytes(r.key,&r.text_hash,sizeof(r.text_hash));
+    if (!r.key) r.key = 1;
     uint64_t total = 0;
     for (size_t i = 0; i < w->manifest.count; ++i) {
         const chapter_record_t* c = i == index ? &r : &w->manifest.records[i];
@@ -769,10 +826,11 @@ bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t ind
         if (w->used_bytes + bytes > FOLIO_WEREAD_BOOK_BYTES) goto io;
         if (!named_path(part, w->manifest.book_id, "chapter.part") || !writable_path(part)) goto io;
         chapter_header_t h = {0}; h.magic = CHAPTER_MAGIC; h.version = FORMAT; h.source_size = r.source_size;
+        if(sink.has_markup)h.version=2;
         h.text_size = r.text_size; h.source_hash = r.source_hash; h.text_hash = r.text_hash; h.kind = r.kind;
         h.checksum = hash(&h, offsetof(chapter_header_t, checksum));
         FILE* f = fopen(part, "wb"); if (!f) goto io;
-        sink_t output = {.write = f};
+        sink_t output = {.write = f,.rich_text=true};
         bool wrote = fwrite(&h, 1, sizeof(h), f) == sizeof(h) && memory_transfer(f, (uint8_t*)raw, size, true) &&
                      convert(raw, size, kind, &output) && output.output_size == h.text_size && output.output_hash == h.text_hash;
         if (!close_write(f, wrote) || cancelled() ||
@@ -965,6 +1023,15 @@ size_t folio_weread_cache_chapter_count(const char* path) {
         if (m->records[i].key && m->records[i].text_size) ++count;
     free(m); folio_storage_unlock(); return count;
 }
+uint32_t folio_weread_cache_complete_size(const char* path, const char* const* uids, size_t count) {
+    if (!uids || !count || count > FOLIO_WEREAD_CHAPTER_LIMIT || !folio_storage_lock(WAIT_MS)) return 0;
+    manifest_t* m = open_manifest(path, NULL, 0, false);
+    bool complete = m && m->count == count;
+    for (size_t i = 0; complete && i < count; ++i)
+        complete = m->records[i].key && uids[i] && !strcmp(m->records[i].chapter.uid, uids[i]);
+    uint32_t size = complete ? m->body_size : 0;
+    free(m); folio_storage_unlock(); return size;
+}
 bool folio_weread_cache_chapter_available(const char* path, const char* uid) {
     if (!id_valid(uid) || !folio_storage_lock(WAIT_MS)) return false;
     manifest_t* m = open_manifest(path, NULL, 0, false); bool found = false;
@@ -988,13 +1055,43 @@ bool folio_weread_cache_presence(const char* path, const char* const* uids, size
     bool okay = m != NULL;
     free(m); folio_storage_unlock(); return okay;
 }
+bool folio_weread_cache_images(folio_weread_cache_writer_t* w,size_t index,folio_wr_image_visitor_t visit,void* ctx) {
+    if(!w || index>=w->manifest.count || !folio_storage_lock(WAIT_MS))return false;
+    const chapter_record_t* r=&w->manifest.records[index];
+    bool okay=true;
+    if(r->kind==FOLIO_WEREAD_XHTML){
+        chapter_header_t h;FILE* f=NULL;uint8_t* raw=NULL;
+        okay=chapter_open(&w->manifest,r,&f,&h);
+        if(okay){raw=allocate(h.source_size);okay=raw && memory_transfer(f,raw,h.source_size,false) && hash(raw,h.source_size)==h.source_hash;}
+        if(f && fclose(f))okay=false;
+        sink_t sink={.visit_image=visit,.image_context=ctx};
+        if(okay)okay=convert(raw,h.source_size,h.kind,&sink);
+        if(okay && sink.has_markup && h.version==FORMAT)
+            okay=folio_weread_cache_write_chapter(w,index,raw,h.source_size,FOLIO_WEREAD_XHTML,NULL,0);
+        free(raw);
+    }
+    folio_storage_unlock();return okay;
+}
+bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap) {
+    if(!key || strlen(key)!=16 || strspn(key,"0123456789abcdef")!=16)return false;
+    const char* ext[]={"png","jpg"};
+    for(size_t i=0;i<2;++i){
+        char name[32];struct stat st;
+        snprintf(name,sizeof(name),"img-%s.%s",key,ext[i]);
+        if(folio_wr_aux(path,name,file,cap) && folio_storage_validate_parent(file,NULL,0) &&
+           cache_lstat(file,&st)==0 && ordinary_file(&st) && st.st_size>8 && st.st_size<=2*1024*1024)return true;
+    }
+    return false;
+}
 static bool map_chapter(const manifest_t* m, const chapter_record_t* r, uint32_t target, bool reverse, uint32_t* result) {
     chapter_header_t h; FILE* f; if (!chapter_open(m, r, &f, &h)) return false;
     uint8_t* raw = allocate(h.source_size);uint8_t* compare=allocate(4096);
     bool okay = raw != NULL && compare != NULL;
     if (okay) okay = memory_transfer(f, raw, h.source_size, false) && hash(raw, h.source_size) == h.source_hash;
     sink_t sink = {.compare = f, .compare_buffer=compare, .compare_left=h.text_size,
-                  .target = target, .map = true, .reverse = reverse};
+                  .target = target, .map = true, .reverse = reverse,
+                  /* Source offset zero denotes chapter start, including leading markup or BOM. */
+                  .found = reverse && target == 0, .result = 0, .rich_text=h.version==2};
     if (okay) okay = convert(raw, h.source_size, h.kind, &sink) && sink.found &&
                      sink.output_size == h.text_size && sink.output_hash == h.text_hash &&
                      !sink.compare_left && sink.compare_at==sink.compare_used;
@@ -1013,7 +1110,8 @@ bool folio_weread_cache_local_to_cloud(const char* path, uint32_t offset, folio_
             if (offset >= start && offset <= start + r->text_size) {
                 okay = map_chapter(m, r, offset - start, false, &position->offset_utf16);
                 if (okay) { copy_text(position->book_id, 64, m->book_id); copy_text(position->chapter_uid, 64, r->chapter.uid);
-                    position->source_size = r->source_size; position->source_hash = r->source_hash; position->kind = (folio_weread_content_kind_t)r->kind; }
+                    position->source_size = r->source_size; position->source_hash = r->source_hash; position->kind = (folio_weread_content_kind_t)r->kind;
+                    position->text_offset = offset - start; position->text_size = r->text_size; }
                 break;
             }
             start += r->text_size + 1;

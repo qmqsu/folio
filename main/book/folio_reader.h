@@ -8,7 +8,7 @@
 
 #define FOLIO_BOOK_PATH_CAP 256
 #define FOLIO_BOOK_TITLE_CAP 128
-#define FOLIO_LIBRARY_LIMIT 128
+#define FOLIO_LIBRARY_INITIAL_CAPACITY 128
 
 typedef struct {
     char path[FOLIO_BOOK_PATH_CAP];
@@ -45,6 +45,7 @@ bool folio_reader_turn(folio_reader_t* reader, bool next);
 bool folio_reader_next(folio_reader_t* reader);
 bool folio_reader_previous(folio_reader_t* reader);
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer);
+const char* folio_reader_image_key(const folio_reader_t* reader);
 const char* folio_reader_title(const folio_reader_t* reader);
 const char* folio_reader_encoding(const folio_reader_t* reader);
 uint32_t folio_reader_page_number(const folio_reader_t* reader);
@@ -58,6 +59,9 @@ bool folio_reader_paginate_step(folio_reader_t* reader, unsigned budget);
 uint32_t folio_reader_page_total(const folio_reader_t* reader, bool chapter);
 
 uint32_t folio_reader_position(const folio_reader_t* reader);
+/* Exact validated position within the displayed page, until the next navigation. */
+uint32_t folio_reader_anchor(const folio_reader_t* reader);
+bool folio_reader_seek_anchor(folio_reader_t* reader, uint32_t byte_offset);
 bool folio_reader_seek(folio_reader_t* reader, uint32_t byte_offset);
 bool folio_reader_seek_percent(folio_reader_t* reader, unsigned percent);
 

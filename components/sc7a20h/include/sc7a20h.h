@@ -164,8 +164,12 @@ const sc7a20h_sensor_config_t* sc7a20h_get_config(sc7a20h_handle_t h);
 esp_err_t sc7a20h_power_down(sc7a20h_handle_t h);
 esp_err_t sc7a20h_power_up(sc7a20h_handle_t h);
 bool sc7a20h_powered(sc7a20h_handle_t h);
+/* Read back the chip's sampling rate, mode bit and enabled axes. */
+esp_err_t sc7a20h_check_sampling(sc7a20h_handle_t h);
 
 esp_err_t sc7a20h_read(sc7a20h_handle_t h, sc7a20h_sample_t* sample);
+/// Folio: read the chip XYZ frame in one burst. The status field is zero.
+esp_err_t sc7a20h_read_xyz(sc7a20h_handle_t h, sc7a20h_sample_t* sample);
 
 /// AOI1 高事件 + HPIS1，桌上静止不会被重力误触发。
 /// / AOI1 high-event + HPIS1 so gravity does not trip a table-resting part.

@@ -187,18 +187,17 @@ std::string app_id() {
     return "wb" + prefix + "h" + std::to_string(hash);
 }
 bool clock_ready(Error* e) { return std::time(nullptr) >= 1704067200 || fail(e, ErrorCode::Clock, "请先联网校准时间"); }
-bool progress(cJSON* item, const std::string& id, Progress* out) {
+bool progress(cJSON* item, const std::string& id, bool parent_matches, Progress* out) {
     if (!cJSON_IsObject(item)) return false;
     const std::string got = string(item, "bookId", 63);
-    if (!got.empty() && got != id) return false;
+    if (field(item, "bookId") && got != id) return false;
     Progress p; p.book_id = id; p.chapter_uid = string(item, "chapterUid", 63);
-    if (!safe_id(p.chapter_uid)) return false;
-    p.has_offset = number(field(item, "chapterOffset"), &p.chapter_offset);
-    if (!p.has_offset) return false; // Never manufacture a byte/percentage approximation.
+    p.has_offset = safe_id(p.chapter_uid) && number(field(item, "chapterOffset"), &p.chapter_offset);
     number(field(item, "updateTime"), &p.update_time);
     p.has_reading_time = number(field(item, "readingTime"), &p.reading_seconds);
     if (!p.has_reading_time)
         p.has_reading_time = number(field(item, "recordReadingTime"), &p.reading_seconds);
+    if (!p.has_offset && !(p.has_reading_time && (got == id || parent_matches))) return false;
     cJSON* percent = field(item, "progress");
     if (cJSON_IsNumber(percent) && std::isfinite(percent->valuedouble) && percent->valuedouble >= 0 && percent->valuedouble <= 100)
         p.percent = static_cast<int>(percent->valuedouble);
@@ -206,6 +205,12 @@ bool progress(cJSON* item, const std::string& id, Progress* out) {
 }
 #define WR_CATCH_BOOL(e) catch (const std::bad_alloc&) { return fail(e, ErrorCode::NoMemory, "运行内存不足"); } catch (const std::length_error&) { return fail(e, ErrorCode::Limit, "响应字段超过设备限制"); } catch (...) { return fail(e, ErrorCode::Malformed, "微信读书响应无法解析"); }
 } // namespace
+
+bool Progress::SamePosition(const Progress& other) const noexcept {
+    return book_id == other.book_id && has_offset == other.has_offset && empty_web_record == other.empty_web_record &&
+        chapter_uid == other.chapter_uid && chapter_offset == other.chapter_offset &&
+        update_time == other.update_time;
+}
 
 Session::~Session(){wipe(this,sizeof(*this));}
 bool Session::Valid() const noexcept {
@@ -559,7 +564,9 @@ bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Err
     cJSON_ArrayForEach(item, list) {
         Chapter c; c.uid = string(item, "chapterUid", 63); c.title = string(item, "title", 512);
         if (!safe_id(c.uid) || !number(field(item, "chapterIdx"), &c.index)) return fail(e, ErrorCode::Malformed, "章节编号无效");
-        number(field(item, "wordCount"), &c.word_count);
+        c.has_word_count = number(field(item, "wordCount"), &c.word_count);
+        const char* tar=cJSON_GetStringValue(field(item,"tar"));
+        if(tar && strnlen(tar,1024)<1024 && !strncmp(tar,"https://res.weread.qq.com/wrco/",31))c.resource_tar=tar;
         if (std::any_of(result.begin(), result.end(), [&](const Chapter& old) { return old.uid == c.uid; })) return fail(e, ErrorCode::Malformed, "目录包含重复章节");
         result.push_back(std::move(c));
     }
@@ -669,14 +676,48 @@ bool Client::FetchProgress(const std::string& id, Progress* out, Error* e) noexc
     const std::string path = "/web/book/getProgress?bookId=" + id + "&_=" + std::to_string(static_cast<uint64_t>(std::time(nullptr)) * 1000 + random_value() % 1000);
     auto r = Request("GET", path, {}, kHost, e); if (!response_ok(r, e)) return false;
     auto j = parse(r.body); if (!j) return fail(e, ErrorCode::Malformed, "云端进度响应无效"); if (!server_ok(j.get(), e)) return false;
-    if (progress(j.get(), id, out)) return true;
+    Progress precise, time_only;
+    auto take = [&](cJSON* item, bool parent_matches = false) {
+        Progress candidate;
+        if (!progress(item, id, parent_matches, &candidate)) return false;
+        if (!candidate.has_offset) {
+            if (!time_only.has_reading_time) time_only = std::move(candidate);
+        } else if (!precise.has_offset) {
+            precise = std::move(candidate);
+        }
+        return precise.has_offset && (precise.has_reading_time || time_only.has_reading_time);
+    };
+    if (field(j.get(), "bookId") && string(j.get(), "bookId", 63) != id)
+        return fail(e, ErrorCode::Malformed, "云端返回的书籍不匹配");
+    const bool root_matches = string(j.get(), "bookId", 63) == id;
+    take(j.get());
     for (const char* name : {"book", "progress", "bookProgress", "data"}) {
         cJSON* obj = field(j.get(), name);
-        if (progress(obj, id, out)) return true;
+        if (cJSON_IsObject(obj) && field(obj, "bookId") && string(obj, "bookId", 63) != id) continue;
+        if (take(obj, root_matches)) break;
         if (cJSON_IsArray(obj)) { cJSON* item; cJSON_ArrayForEach(item, obj) {
-            if (string(item, "bookId", 63) == id && progress(item, id, out)) return true;
+            if (string(item, "bookId", 63) == id && take(item)) break;
         } }
-        if (cJSON_IsObject(obj) && progress(field(obj, "book"), id, out)) return true;
+        if (cJSON_IsObject(obj) && take(field(obj, "book"), root_matches || string(obj, "bookId", 63) == id)) break;
+    }
+    if (precise.has_offset) {
+        if (!precise.has_reading_time && time_only.has_reading_time) {
+            precise.has_reading_time = true;
+            precise.reading_seconds = time_only.reading_seconds;
+        }
+        *out = std::move(precise);
+        return true;
+    }
+    if (time_only.has_reading_time) {
+        // Web returns exactly this book object for a book never opened there.
+        // Incomplete positions and other time-only replies remain read-only.
+        cJSON* book = field(j.get(), "book");
+        uint32_t seconds;
+        time_only.empty_web_record = root_matches && cJSON_IsObject(book) && cJSON_GetArraySize(book) == 1 &&
+            number(field(book, "recordReadingTime"), &seconds) && seconds == 0 && time_only.reading_seconds == 0 &&
+            !field(j.get(), "chapterUid") && !field(j.get(), "chapterOffset") && !field(j.get(), "progress") &&
+            !field(j.get(), "data") && !field(j.get(), "bookProgress");
+        *out = std::move(time_only); return true;
     }
     return fail(e, ErrorCode::Malformed, "云端没有可精确定位的阅读位置");
 } WR_CATCH_BOOL(e) }
@@ -724,7 +765,7 @@ Submission Client::SendRead(const std::string& id, const Chapter& chapter, uint3
     return possible ? Submission::Unknown : Submission::Rejected;
 }
 Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32_t offset, int percent,
-                                 Progress* readback, Error* e) noexcept {
+                                 Progress* readback, Error* e, const Progress* expected) noexcept {
     bool started = false;
     try {
         clear(e); if (!readback) { fail(e, ErrorCode::InvalidArgument, "进度参数无效"); return Submission::Rejected; }
@@ -732,13 +773,18 @@ Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32
         if (!Ready(id, e) || !safe_id(c.uid) || percent < 0 || percent > 100) { if (!e || e->code == ErrorCode::None) fail(e, ErrorCode::InvalidArgument, "待提交的阅读位置无效"); return Submission::Rejected; }
         Progress before;
         if (!FetchProgress(id, &before, e)) return Submission::Rejected;
+        const bool initialize = expected && expected->empty_web_record && before.empty_web_record;
+        if ((!before.has_offset && !initialize) || (expected && !expected->SamePosition(before))) {
+            fail(e, ErrorCode::Conflict, "云端进度已发生变化，请重新核对后同步。");
+            return Submission::Rejected;
+        }
         if (before.chapter_uid == c.uid && before.has_offset && before.chapter_offset == offset) { *readback = std::move(before); return Submission::Confirmed; }
         // Reuse the recently validated book token. Renewal/logout and the
         // bounded token lifetime invalidate it; uploads themselves do not.
         started = true;
-        const Submission enter = SendRead(id, c, offset, percent, -1, false, e);
+        const Submission enter = SendRead(id, c, offset, percent, -1, initialize, e);
         if (enter == Submission::Rejected) return enter;
-        if (enter == Submission::Confirmed) SendRead(id, c, offset, percent, -1, true, e);
+        if (!initialize && enter == Submission::Confirmed) SendRead(id, c, offset, percent, -1, true, e);
         // Even an uncertain POST can have committed. Reconcile once with a GET, not another POST.
         if (FetchProgress(id, readback, e) && readback->has_offset && readback->chapter_uid == c.uid && readback->chapter_offset == offset) { clear(e); return Submission::Confirmed; }
         fail(e, ErrorCode::Uncertain, "云端位置尚未确认，请重新检查远端位置"); return Submission::Unknown;

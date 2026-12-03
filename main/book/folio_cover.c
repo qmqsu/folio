@@ -444,10 +444,14 @@ bool folio_cover_draw_image(const char* path,uint8_t* framebuffer,EpdRect rect) 
     if(!cover_rect_valid(path,framebuffer,rect))return false;
     const char* extension=strrchr(path,'.');
     if(!extension || (strcasecmp(extension,".png") && strcasecmp(extension,".jpg") && strcasecmp(extension,".jpeg")))return false;
-    size_t size=0;unsigned w=0,h=0;
+    size_t size=0;
     uint8_t* source=cover_read(path,&size);
-    uint8_t* pixels=source?cover_decode_target(source,size,&w,&h,(unsigned)rect.width,(unsigned)rect.height,true):NULL;
-    free(source);
+    bool drawn=folio_cover_draw_bytes(source,size,framebuffer,rect);free(source);return drawn;
+}
+bool folio_cover_draw_bytes(const uint8_t* source,size_t size,uint8_t* framebuffer,EpdRect rect) {
+    if(!source || !cover_rect_valid("image",framebuffer,rect))return false;
+    unsigned w=0,h=0;
+    uint8_t* pixels=cover_decode_target(source,size,&w,&h,(unsigned)rect.width,(unsigned)rect.height,true);
     if(!pixels)return false;
     cover_image_t image={.pixels=pixels,.width=w,.height=h};
     cover_paint(&image,framebuffer,rect,true);free(pixels);return true;

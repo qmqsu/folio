@@ -132,6 +132,24 @@ int main(int argc, char** argv) {
         m.reset({{"getProgress",body}}); assert(!c.FetchProgress("book1",&p,&e));
     }
     Chapter ch; ch.uid="c1";ch.index=1;ch.title="章节";
+    m.reset({{"getProgress",R"({"bookId":"book1","book":{"recordReadingTime":0},"canFreeRead":0})"}});
+    assert(c.FetchProgress("book1",&p,&e) && p.empty_web_record && !p.has_offset && p.has_reading_time);
+    for(const char* body : {R"({"bookId":"book1","book":{"recordReadingTime":23}})",
+                            R"({"bookId":"book1","book":{"chapterUid":3,"recordReadingTime":0}})",
+                            R"({"bookId":"book1","book":{"progress":23,"recordReadingTime":0}})"}) {
+        m.reset({{"getProgress",body}});assert(c.FetchProgress("book1",&p,&e) && !p.empty_web_record && p.has_reading_time);
+    }
+    m.reset({{"getProgress",R"({"data":{"book":{"bookId":"book1","recordReadingTime":"0"}}})"}});
+    assert(c.FetchProgress("book1",&p,&e)&&!p.has_offset&&p.has_reading_time&&p.reading_seconds==0);
+    for (const char* split : {
+        R"({"bookId":"book1","readingTime":31,"book":{"chapterUid":"c1","chapterOffset":12}})",
+        R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","readingTime":31}})"}) {
+        m.reset({{"getProgress",split}});
+        assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12&&p.reading_seconds==31);
+    }
+    for (const char* unbound : {R"({"readingTime":123})",R"({"data":{"bookId":"other","book":{"readingTime":123,"chapterUid":"c1","chapterOffset":12}}})"}) {
+        m.reset({{"getProgress",unbound}});assert(!c.FetchProgress("book1",&p,&e));
+    }
     m.reset({{"getProgress",progress0},{"/web/reader/",tokens},{"/web/book/read","{\"succ\":1}"},{"/web/book/read","{\"succ\":1}"},{"getProgress",progress12}});
     assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed && m.index==5 && m.posts.size()==2);
     for (const auto& body:m.posts) {

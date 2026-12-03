@@ -194,6 +194,8 @@ static folio_weread_action_t wr_last_action;
 static size_t wr_last_index;
 static char wr_last_value[16], mock_wr_path[256];
 static uint32_t mock_wr_position;
+static uint32_t mock_wr_saved_position;
+static bool mock_wr_saved;
 static unsigned mock_https_station_calls, mock_native_connect_calls;
 static bool mock_network_start_transport(char* error,size_t cap) {
     if(error && cap)*error=0;
@@ -239,7 +241,8 @@ bool folio_weread_command(folio_weread_action_t action,size_t index,const char* 
     snprintf(wr_last_value,sizeof(wr_last_value),"%s",value?value:"");return true;
 }
 void folio_weread_record(const char* path,uint32_t position,uint32_t percent,uint32_t seconds){
-    (void)path;(void)position;(void)percent;(void)seconds;
+    (void)percent;(void)seconds;
+    if(mock_wr_path[0] && !strcmp(path,mock_wr_path)){mock_wr_saved_position=position;mock_wr_saved=true;}
 }
 bool folio_weread_flush(void){return true;}
 bool folio_weread_io_cancelled(void){return mock_wr_cancelled;}
@@ -247,7 +250,10 @@ bool folio_weread_take_open(char* path,size_t cap,uint32_t* position){
     if(!mock_wr_handoff)return false;mock_wr_handoff=false;
     snprintf(path,cap,"%s",mock_wr_path);*position=mock_wr_position;return true;
 }
-bool folio_weread_local_position(const char* path,uint32_t* position){(void)path;(void)position;return false;}
+bool folio_weread_local_position(const char* path,uint32_t* position){
+    if(!mock_wr_saved || strcmp(path,mock_wr_path))return false;
+    *position=mock_wr_saved_position;return true;
+}
 static unsigned format_calls, restart_calls, update_calls;
 bool folio_transfer_start(const folio_transfer_config_t* config,char* error,size_t cap) {
     ++transfer_starts;assert(!mock_wr.running);
@@ -271,16 +277,58 @@ bool folio_update_install(const folio_update_info_t* info,char* error,size_t cap
 bool folio_update_confirm_boot(bool ready){return ready;}
 void esp_restart(void){++restart_calls;}
 static unsigned card_sync_calls, emergency_replies, voluntary_off_calls, power_suspend_calls;
-static bool mock_sensor_on;
-static sc7a20h_sample_t mock_accel;
-bool sc7a20h_powered(void* sensor) { (void)sensor;return mock_sensor_on; }
-esp_err_t sc7a20h_power_down(void* sensor) { (void)sensor;mock_sensor_on=false;return ESP_OK; }
-esp_err_t sc7a20h_apply_config(void* sensor,const sc7a20h_sensor_config_t* config) {
-    (void)sensor;assert(config->odr==SC7A20H_ODR_50 && config->fs==SC7A20H_FS_4G);
-    mock_sensor_on=true;return ESP_OK;
+// The real SC7A20H driver owns init, power, range, byte order and the burst address.
+static uint8_t accel_registers[128];
+static bool accel_read_error;
+static unsigned accel_status_reads;
+static unsigned accel_probes;
+
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus, const i2c_device_config_t* config,
+                                    i2c_master_dev_handle_t* dev) {
+    assert(bus == accel_registers && config->device_address == 0x19);
+    *dev = accel_registers;
+    return ESP_OK;
 }
-esp_err_t read_pico_accel_read(void* sensor,sc7a20h_sample_t* sample) {
-    (void)sensor;*sample=mock_accel;return ESP_OK;
+
+esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t dev) {
+    assert(dev == accel_registers);
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t* data, size_t len, int timeout) {
+    (void)timeout;
+    assert(dev == accel_registers && len == 2 && data[0] < sizeof(accel_registers));
+    accel_registers[data[0]] = data[1];
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_t* addr, size_t n,
+                                      uint8_t* out, size_t len, int timeout) {
+    (void)timeout;
+    assert(dev == accel_registers && n == 1);
+    uint8_t reg = *addr & 0x7f;
+    if (len == 6) {
+        assert(*addr == 0xa8);
+        if (accel_read_error) return ESP_FAIL;
+        accel_registers[0x27] = 0;
+    } else {
+        assert(len == 1 && *addr == reg);
+        if (reg == 0x27) ++accel_status_reads;
+    }
+    memcpy(out, accel_registers + reg, len);
+    return ESP_OK;
+}
+
+static void chip_sample(int x, int y, int z, uint8_t status) {
+    if(!(accel_registers[0x20] & 0xf0))return; // No new XYZ conversion with ODR off.
+    int axes[] = {x, y, z};
+    int mg_per_count = 1 << ((accel_registers[0x23] >> 4) & 3);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint16_t raw = (uint16_t)(axes[i] / mg_per_count * 16);
+        accel_registers[0x28 + 2*i] = (uint8_t)raw;
+        accel_registers[0x29 + 2*i] = (uint8_t)(raw >> 8);
+    }
+    accel_registers[0x27] = status;
 }
 static int64_t mock_us = 1000000;
 static uint32_t mock_utc = 1793021760; // 2026-10-26 21:36, Asia/Shanghai.
@@ -339,6 +387,15 @@ esp_err_t read_pico_init(read_pico_handle_t* hardware) {
     hardware->framebuffer = screen; hardware->hl.framebuffer = screen;
     hardware->touch_ready = hardware->pmu_ready = true;
     return ESP_OK;
+}
+esp_err_t read_pico_probe_sensor(read_pico_handle_t* hw) {
+    if(hw->sensor_ready)return ESP_OK;
+    ++accel_probes;
+    sc7a20h_config_t config=SC7A20H_DEVICE_CONFIG_DEFAULT();
+    esp_err_t result=sc7a20h_init(accel_registers,&config,&hw->sensor);
+    if(result!=ESP_OK)return result;
+    assert(sc7a20h_power_down(hw->sensor)==ESP_OK);
+    hw->sensor_ready=true;return ESP_OK;
 }
 esp_err_t cst836u_read(void* touch, cst836u_touch_t* sample) {
     (void)touch; memset(sample, 0, sizeof(*sample)); return ESP_OK;
@@ -475,6 +532,7 @@ bool folio_epub_metadata(const char* path,char* title,size_t title_cap,char* aut
     (void)path;if(title_cap)*title='\0';if(author_cap)*author='\0';if(error_cap)*error='\0';return true;
 }
 void folio_epub_free(folio_epub_t* epub) { free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
+uint8_t* folio_epub_illustration(const char* book,const char* key,size_t* size){(void)book;(void)key;*size=0;return NULL;}
 bool folio_epub_cover(const char* path, uint8_t** data, size_t* size, char* error, size_t capacity) {
     *data = NULL; *size = 0;
     if (capacity) error[0] = '\0';
@@ -764,8 +822,10 @@ static void advance_clock(unsigned seconds) {
 }
 
 static void shake_samples(int64_t* now, unsigned count, int x, int y, int z) {
-    mock_accel=(sc7a20h_sample_t){.x_mg=x,.y_mg=y,.z_mg=z,.status=8};
-    for (unsigned i=0;i<count;++i) refresh_shake(false,*now+=20000);
+    for (unsigned i=0;i<count;++i) {
+        chip_sample(x,y,z,8);
+        refresh_shake(false,*now+=20000);
+    }
 }
 
 static void test_shake_waveforms(void) {
@@ -804,7 +864,17 @@ static void test_shake_waveforms(void) {
 static void test_page_controls(const char* directory) {
     test_shake_waveforms();
     uint32_t start=folio_reader_position(s_reader);
-    s_hw.sensor_ready=true;
+    accel_registers[0x0f] = 0x11;
+    accel_registers[0x70] = 0x28;
+    sc7a20h_config_t config = SC7A20H_DEVICE_CONFIG_DEFAULT();
+    assert(sc7a20h_init(accel_registers,&config,&s_hw.sensor)==ESP_OK);
+    sc7a20h_sample_t probe;
+    chip_sample(-320,45,1000,0x0f);
+    assert(sc7a20h_read(s_hw.sensor,&probe)==ESP_OK && probe.status==0x0f);
+    assert(probe.x_mg==-320 && probe.y_mg==45 && probe.z_mg==1000);
+    unsigned diagnostic_reads=accel_status_reads;
+    assert(sc7a20h_deinit(s_hw.sensor)==ESP_OK);
+    s_hw.sensor=NULL;s_hw.sensor_ready=false;accel_registers[0x0f]=0;
     const int next[][2]={{342,0},{341,1215},{0,608},{683,607}};
     const int prev[][2]={{341,1215},{342,0},{683,607},{0,608}};
     const int next_edge[][2]={{456,608},{227,608},{342,810},{342,404}};
@@ -844,12 +914,22 @@ static void test_page_controls(const char* directory) {
     assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
     int64_t now=mock_us;
     shake_samples(&now,30,0,0,1000);
-    assert(mock_sensor_on && folio_reader_position(s_reader)==start);
-    // Commit on the first fresh horizontal sample, before the wrist returns.
-    mock_accel=(sc7a20h_sample_t){.x_mg=300,.z_mg=1000,.status=0};
+    assert(accel_probes==1 && !s_hw.sensor_ready && folio_reader_position(s_reader)==start);
+    accel_registers[0x0f]=0x11;
+    shake_samples(&now,250,0,0,1000);
+    assert(accel_probes==2 && s_hw.sensor_ready);
+    assert(sc7a20h_powered(s_hw.sensor) && folio_reader_position(s_reader)==start);
+    // A portrait Y-axis pulse must not turn back or forward.
+    shake_samples(&now,1,0,-480,1000);
+    assert(folio_reader_position(s_reader)==start && !s_reader_cover);
+    shake_samples(&now,30,0,0,1000);
+    assert(accel_registers[0x20]==0x5f && accel_registers[0x23]==0x80);
+    // A repeated register frame is harmless. A new conversion can arrive after STATUS.
+    chip_sample(0,0,1000,0);
     refresh_shake(false,now+=20000);
     assert(folio_reader_position(s_reader)==start);
-    shake_samples(&now,1,260,45,1020);
+    chip_sample(260,45,1020,0);
+    refresh_shake(false,now+=20000);
     uint32_t after=folio_reader_position(s_reader);assert(after>start);
     for(unsigned i=0;i<80;++i) shake_samples(&now,1,i%2?1100:-1100,0,1000);
     assert(folio_reader_position(s_reader)==after);
@@ -869,7 +949,7 @@ static void test_page_controls(const char* directory) {
     shake_samples(&now,1,300,280,1000);
     shake_samples(&now,24,0,0,1000);
     assert(folio_reader_position(s_reader)==after);
-    mock_accel.x_mg=-320;
+    chip_sample(-320,0,1000,8);
     refresh_shake(true,now+=20000);
     shake_samples(&now,1,-320,0,1000);
     shake_samples(&now,30,0,0,1000);
@@ -885,13 +965,43 @@ static void test_page_controls(const char* directory) {
     shake_samples(&now,12,600,0,800);
     shake_samples(&now,1,1000,0,800);
     assert(folio_reader_position(s_reader)==start);
-    open_tools();refresh_shake(false,now+=20000);assert(!mock_sensor_on);
+    // A failed burst must not feed a partially read frame or reuse its direction.
+    shake_samples(&now,55,600,0,800);
+    chip_sample(900,0,800,8);
+    accel_read_error=true;refresh_shake(false,now+=20000);accel_read_error=false;
+    accel_registers[0x20]=0; // Sensor lost its configuration while the bus was unavailable.
+    shake_samples(&now,80,600,0,800);
+    assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==start);
+    shake_samples(&now,1,900,0,800);
+    assert(folio_reader_position(s_reader)==after);
+    // CTRL1 can reset silently while XYZ still returns the last conversion.
+    shake_samples(&now,60,0,0,1000);
+    accel_registers[0x20]=0;shake_samples(&now,130,0,0,1000);
+    assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==after);
+    shake_samples(&now,1,-420,0,1000);assert(folio_reader_position(s_reader)==start);
+    shake_samples(&now,60,0,0,1000);
+    shake_samples(&now,1,420,0,1000);assert(folio_reader_position(s_reader)==after);
+    open_tools();refresh_shake(false,now+=20000);assert(accel_registers[0x20]==0);
+    shake_samples(&now,30,400,0,1000);assert(folio_reader_position(s_reader)==after);
+    tap_rect(done_rect());shake_samples(&now,40,0,0,1000);
+    shake_samples(&now,1,-420,0,1000);assert(folio_reader_position(s_reader)==start);
+    mock_lock_success=true;suspend_device(false);mock_lock_success=false;
+    assert(s_view==VIEW_READING && !s_shake_configured);
+    now=esp_timer_get_time();shake_samples(&now,1,420,0,1000);
+    shake_samples(&now,42,0,0,1000);assert(folio_reader_position(s_reader)==start);
+    shake_samples(&now,1,420,0,1000);assert(folio_reader_position(s_reader)==after);
+    open_tools();refresh_shake(false,now+=20000);
     tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
     tap_rect(back_rect());tap_rect(done_rect());
     shake_samples(&now,48,0,0,1000);
     shake_samples(&now,1,500,0,1000);
-    assert(!mock_sensor_on);
-    assert(folio_reader_position(s_reader)==start && !s_settings.shake_next);
+    assert(!sc7a20h_powered(s_hw.sensor));
+    assert(accel_status_reads==diagnostic_reads);
+    assert(folio_reader_position(s_reader)==after && !s_settings.shake_next);
+    assert(sc7a20h_deinit(s_hw.sensor)==ESP_OK);
+    s_hw.sensor=NULL;s_hw.sensor_ready=false;
+    puts("SC7A20H register replay: power-up, signed chip X turns, Y rejection, status race, read failure and power-down passed");
+    puts("Shake recovery: missing boot sensor, rate-limited probe, lost ODR, menu return and wake handoff passed");
     int64_t last=s_last_activity;
     unsigned regions=region_frames;
     uint32_t clock=screen_hash(reader_clock_rect);
@@ -1741,7 +1851,13 @@ static void wr_command_is(folio_weread_action_t action,unsigned previous,size_t 
     assert(wr_commands==previous+1 && wr_last_action==action && wr_last_index==index);
 }
 static void wr_refresh(void) {advance_clock(1);refresh_weread();}
-static uint32_t fixture_weread_book(void) {
+static bool preview_image(void* ctx,const char* url,const char* key) {
+    assert(!strcmp(url,"https://res.weread.qq.com/wrepub/river"));
+    char name[32],path[256];snprintf(name,sizeof(name),"img-%s.png",key);
+    assert(folio_wr_aux((const char*)ctx,name,path,sizeof(path)));
+    copy_file(FOLIO_TEST_FIXTURES "/ui-cover-mountain.png",path);return true;
+}
+static uint32_t fixture_weread_book(const char* directory) {
     const folio_weread_chapter_t chapters[]={
         {.uid="ch-01",.title="第一章 清晨的河岸"},
         {.uid="ch-02",.title="第二章 慢慢走回家"}};
@@ -1751,17 +1867,30 @@ static uint32_t fixture_weread_book(void) {
     const char* sentence="清晨沿着河岸散步，风吹过树梢。读到喜欢的文字时，我们可以慢一点，再慢一点。\n";
     char original[16000]={0};
     for(unsigned i=0;i<60;++i)strcat(original,sentence);
-    for(unsigned i=0;i<2;++i)assert(folio_weread_cache_write_chapter(writer,i,(const uint8_t*)original,strlen(original),FOLIO_WEREAD_TEXT,error,sizeof(error)));
+    assert(folio_weread_cache_write_chapter(writer,0,(const uint8_t*)original,strlen(original),FOLIO_WEREAD_TEXT,error,sizeof(error)));
+    const char* illustrated="<body><h1>第二章 慢慢走回家</h1><p>清晨沿着河岸散步，风吹过树梢。</p><img src=\"https://res.weread.qq.com/wrepub/river\"/><p>翻过插图，继续阅读。</p></body>";
+    assert(folio_weread_cache_write_chapter(writer,1,(const uint8_t*)illustrated,strlen(illustrated),FOLIO_WEREAD_XHTML,error,sizeof(error)));
     assert(folio_weread_cache_publish(writer,mock_wr_path,sizeof(mock_wr_path),error,sizeof(error)));
+    assert(folio_weread_cache_images(writer,1,preview_image,mock_wr_path));
     folio_weread_cache_close(writer);
     char exported[256];assert(folio_weread_cache_export(mock_wr_path,exported,sizeof(exported),error,sizeof(error)));
     snprintf(mock_wr_path,sizeof(mock_wr_path),"%s",exported);
     folio_book_t book={0};snprintf(book.path,sizeof(book.path),"%s",mock_wr_path);
     folio_reader_options_t options=reader_options();
     folio_reader_t* reader=folio_reader_open_with_options(&book,s_font,&options);assert(reader);
-    assert(folio_reader_next(reader));uint32_t position=folio_reader_position(reader);assert(position>0);
+    assert(folio_reader_jump_chapter(reader,1));epd_hl_set_all_white(&s_hw.hl);
+    draw_reader_body(reader,book.path);save_pgm(directory,"chapter-heading");
+    assert(folio_reader_next(reader) && folio_reader_image_key(reader));
+    epd_hl_set_all_white(&s_hw.hl);draw_reader_body(reader,book.path);save_pgm(directory,"weread-illustration");
+    unsigned dark=0;for(size_t i=0;i<sizeof(screen);++i)if(screen[i]<128)++dark;
+    assert(dark>12000 && folio_reader_next(reader) && !folio_reader_image_key(reader));
+    assert(folio_reader_previous(reader) && folio_reader_image_key(reader));
+    assert(folio_reader_seek(reader,0) && folio_reader_next(reader));uint32_t position=folio_reader_position(reader);assert(position>0);
     assert(folio_reader_seek(reader,0) && folio_reader_save(reader));folio_reader_close(reader);
     folio_weread_position_t cloud;uint32_t restored;
+    // Select the next actual character on that page, as a phone with a different layout would.
+    uint32_t page_start=position;
+    do{++position;assert(position-page_start<=4);}while(!folio_weread_cache_local_to_cloud(mock_wr_path,position,&cloud,error,sizeof(error)));
     assert(folio_weread_cache_local_to_cloud(mock_wr_path,position,&cloud,error,sizeof(error)));
     assert(folio_weread_cache_cloud_to_local(mock_wr_path,&cloud,&restored,error,sizeof(error)) && restored==position);
     return position;
@@ -1826,7 +1955,7 @@ static void test_weread(const char* directory,const char* font_path) {
     tap_rect(wr_account(0));assert(s_wr_confirm==5);save_pgm(directory,"103-weread-relogin-confirm");
     commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_RELOGIN,commands,0);
 
-    mock_wr_position=fixture_weread_book();
+    mock_wr_position=fixture_weread_book(directory);
     snprintf(mock_wr.local_path,sizeof(mock_wr.local_path),"%s",mock_wr_path);
     snprintf(mock_wr.title,sizeof(mock_wr.title),"云上阅读笔记");mock_wr.page=0;mock_wr.count=8;mock_wr.item_count=6;mock_wr.can_read=true;
     for(unsigned i=0;i<6;++i){snprintf(mock_wr.items[i].title,sizeof(mock_wr.items[i].title),"第%u章 %s",i+1,i%2?"慢慢走回家":"清晨的河岸");
@@ -1857,6 +1986,9 @@ static void test_weread(const char* directory,const char* font_path) {
     mock_wr.sync_local=mock_wr.sync_cloud=true;mock_wr.pending_seconds=128;mock_wr.uncertain_seconds=60;
     snprintf(mock_wr.local_position,sizeof(mock_wr.local_position),"第 2 章 · 第 5 页 · 37%%");
     snprintf(mock_wr.cloud_position,sizeof(mock_wr.cloud_position),"第 3 章 · 手机端更新于刚才");
+    char duration[80];
+    wr_duration(duration,sizeof(duration),"云端累计",59);assert(!strcmp(duration,"云端累计 59 秒"));
+    wr_duration(duration,sizeof(duration),"云端累计",60);assert(!strcmp(duration,"云端累计 1 分钟"));
     wr_state(FOLIO_WR_SYNC,"请核对两端位置，再选择同步方向。没有确认时不会修改云端。");assert(!wr_can_relogin());save_pgm(directory,"63-weread-sync");
     uint64_t active_before=folio_activity_total_seconds(s_activity);advance_clock(20);activity_track(false,false);
     assert(folio_activity_total_seconds(s_activity)==active_before);
@@ -1885,7 +2017,8 @@ static void test_weread(const char* directory,const char* font_path) {
     s_format_armed=true;format_card();assert(format_calls==formats && s_font==font && s_card_ready);
     assert(s_view==VIEW_WEREAD && s_wr_open_pending && s_wr_open_position==mock_wr_position);
     fail_weread_stop=false;wr_refresh();assert(s_view==VIEW_READING && s_reader && !s_wr_open_pending && !s_wr_leaving);
-    assert(!strcmp(s_current_book,mock_wr_path) && folio_reader_position(s_reader)==mock_wr_position);
+    assert(!strcmp(s_current_book,mock_wr_path) && folio_reader_position(s_reader)<mock_wr_position);
+    assert(mock_wr_saved_position==mock_wr_position && folio_reader_anchor(s_reader)==mock_wr_position);
     // A downloaded book outside the local scan window can still reopen by ID.
     size_t indexed_books=s_book_count;s_book_count=0;
     folio_book_t downloaded={0};
@@ -1901,13 +2034,14 @@ static void test_weread(const char* directory,const char* font_path) {
     fail_weread_stop=true;tap_rect(back_rect());assert(s_wr_open_pending && s_wr_leaving);
     fail_weread_stop=false;wr_refresh();assert(s_reader && s_view==VIEW_READING);
     assert(folio_reader_position(s_reader)==prior_position && s_reader_cover==prior_cover && !s_wr_reader_path[0]);
+    assert(mock_wr_saved_position==mock_wr_position && folio_reader_anchor(s_reader)==mock_wr_position);
 
     show_root(VIEW_DEVICE);enter_weread();mock_wr.can_read=true;
     snprintf(mock_wr.local_path,sizeof(mock_wr.local_path),"%s",mock_wr_path);
     wr_state(FOLIO_WR_BOOK,"已下载的章节可离线阅读。");
     fail_weread_stop=true;handle_tap(142,1032);assert(s_wr_open_pending && !s_reader && s_view==VIEW_WEREAD);
     assert(s_wr_open_position==UINT32_MAX);fail_weread_stop=false;wr_refresh();
-    assert(s_view==VIEW_READING && folio_reader_position(s_reader)==mock_wr_position);
+    assert(s_view==VIEW_READING && folio_reader_anchor(s_reader)==mock_wr_position);
 
     show_root(VIEW_DEVICE);enter_weread();mock_wr.running=true;
     wr_state(FOLIO_WR_ERROR,"网络请求未完成。已下载章节和本地阅读进度仍保留，请检查 Wi-Fi 后重试。");
@@ -2362,8 +2496,19 @@ int main(int argc, char** argv) {
     test_keyboard();
     test_weread_wrapping();
     s_card_ready = true;
-    s_books = calloc(FOLIO_LIBRARY_LIMIT, sizeof(*s_books)); assert(s_books != NULL);
+    s_library_capacity=FOLIO_LIBRARY_INITIAL_CAPACITY; s_books=calloc(s_library_capacity,sizeof(*s_books)); s_shelf_indexes=calloc(s_library_capacity,sizeof(*s_shelf_indexes)); assert(s_books && s_shelf_indexes);
     refresh_library(); assert(s_book_count == 12 && list_rows() == 7 && LIBRARY_PAGE_SIZE == 6);
+    for(unsigned i=0;i<257;++i){
+        char path[256];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/books/large-shelf-%03u.txt",i);
+        FILE* f=fopen(path,"wb");assert(f && fclose(f)==0);
+    }
+    refresh_library();assert(s_book_count==269 && s_shelf_count==269 && !s_library_incomplete);
+    s_shelf_page=(s_shelf_count-1)/LIBRARY_PAGE_SIZE;draw_library();
+    assert(s_shelf_indexes[268]<s_book_count);
+    for(unsigned i=0;i<257;++i){
+        char path[256];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/books/large-shelf-%03u.txt",i);assert(unlink(path)==0);
+    }
+    s_shelf_page=0;refresh_library();assert(s_book_count==12);
     assert(strstr(s_books[0].path, "一页微光.epub") != NULL);
     test_home(argv[2], argv[1]);
     test_home_status(argv[2]);
@@ -2533,7 +2678,7 @@ int main(int argc, char** argv) {
     show_error("暂时无法读取这本书。请检查 TF 卡是否插好，再返回书架重试。原有阅读进度已保留。", VIEW_SYSTEM);
     save_pgm(argv[2], "15-error"); tap_rect(done_rect()); assert(s_view == VIEW_SYSTEM);
     open_book_absolute(0, false); assert(s_reader != NULL);
-    s_settings.font_size = 56; s_settings.margin = 80; s_settings.line_gap = 24; s_settings.paragraph_gap = 32;
+    s_settings.font_size = FOLIO_READING_FONT_MAX; s_settings.margin = 80; s_settings.line_gap = 24; s_settings.paragraph_gap = 32;
     assert(folio_font_set_size(s_font, s_settings.font_size));
     folio_reader_options_t options = reader_options(); assert(folio_reader_set_options(s_reader, &options));
     assert_body_bounds(); show_view(VIEW_READING, true); save_pgm(argv[2], "19-large-type");
@@ -2578,7 +2723,7 @@ int main(int argc, char** argv) {
     show_view(VIEW_OFF_CONFIRM, true); fail_card_sync = false;
     tap_rect(done_rect()); assert(voluntary_off_calls == off_before_confirmation+1 && card_sync_calls == syncs_before_shutdown+2);
     assert(s_reader == NULL && s_font == NULL);
-    activity_close(); catalog_close(); folio_cover_clear_cache(); free(s_books); free(s_fonts);
+    activity_close(); catalog_close(); folio_cover_clear_cache(); free(s_books); free(s_shelf_indexes); free(s_fonts);
     assert(pixels_clipped == 0);
     printf("UI regression passed: %u presentations, no out-of-frame pixels; covers, home, library, reader, menus, WeRead login/OTP/shelf/download/sync/confirmations, real cache handoff, stop-failure guards and PMU failures verified.\n", frames);
     return 0;
