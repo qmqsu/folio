@@ -2,6 +2,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { md5 } from '@noble/hashes/legacy.js';
 import { readStubFlash, browserSupport } from '../src/installer/serial';
 import { fetchBounded } from '../src/installer/manifest';
+import { readFlashBackup } from '../src/installer/controller';
+import { FakeDevice } from './fixtures';
 
 function protocol(bytes: Uint8Array, options: { digest?: Uint8Array; split?: number; extra?: boolean; splitDigest?: boolean } = {}) {
   const frames: Uint8Array[] = [];
@@ -33,20 +35,32 @@ describe('stub serial read protocol (no actual serial port)', () => {
     expect(new DataView(p.requests[0].buffer).getUint32(8, true)).toBe(64);
     expect(p.acknowledgements).toHaveLength(64);
   });
-  it('reads the complete 16 MiB backup with all frame ACKs and its final digest', async () => {
+  it('reads 16 MiB through the backup path with per-command ACKs and verified block digests', async () => {
     const size = 0x1000000, data = new Uint8Array(size);
     for (let at = 0; at < size; at++) data[at] = (at >>> 16) ^ (at >>> 8) ^ at;
-    const digest = md5(data); let readAt = 0, ack = 0, finalDigestRead = false;
+    let start = 0, sizeInCommand = 0, readAt = 0, ack = 0, verified = 0;
     const p = protocol(new Uint8Array());
+    p.loader.checkCommand = async (_description, _op, request) => {
+      const args = new DataView(request.buffer);
+      start = args.getUint32(0, true); sizeInCommand = args.getUint32(4, true);
+      expect(start).toBe(verified); expect(sizeInCommand).toBe(65536);
+      readAt = ack = 0;
+      return 0;
+    };
     p.loader.transport.read = async () => {
-      if (readAt === size) { finalDigestRead = true; return digest; }
       if (readAt !== ack) throw new Error('Missing ACK');
-      const frame = data.subarray(readAt, readAt + 512); readAt += frame.length; return frame;
+      if (readAt === sizeInCommand) {
+        verified += sizeInCommand;
+        return md5(data.subarray(start, start + sizeInCommand));
+      }
+      const frame = data.subarray(start + readAt, start + readAt + 512); readAt += frame.length; return frame;
     };
     p.loader.transport.write = async bytes => { ack = new DataView(bytes.buffer).getUint32(0, true); };
-    const output = await readStubFlash(p.loader, 0, size, new AbortController().signal, () => {});
-    expect(ack).toBe(size); expect(finalDigestRead).toBe(true); expect(output.length).toBe(size);
-    expect(md5(output)).toEqual(digest);
+    const device = new FakeDevice();
+    device.read = (offset, length, signal, progress) => readStubFlash(p.loader, offset, length, signal, progress);
+    const output = await readFlashBackup(device, new AbortController().signal, done => expect(done).toBe(verified));
+    expect(verified).toBe(size); expect(output.length).toBe(size);
+    expect(md5(output)).toEqual(md5(data));
   });
   it('stops a stalled full backup after three empty frames without ACKs or progress', async () => {
     const p = protocol(new Uint8Array(512));

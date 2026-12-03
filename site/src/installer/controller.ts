@@ -2,7 +2,7 @@ import { md5 } from '@noble/hashes/legacy.js';
 import { assertVerified, FLASH_SIZE, hex, sha256, validateImage, fetchWithMirror, type Release, type Part } from './manifest';
 import { assessInstalledLayout, type LayoutAssessment } from './partition';
 
-export interface DeviceInfo { chip: string; flashSize: number; flashId: number; securitySafe: boolean }
+export interface DeviceInfo { chip: string; flashSize: number; flashId: number; securitySafe: boolean; deviceId: string }
 export const SUPPORTED_FLASH_ID = 0x18405e; // SPI RDID little-endian: manufacturer 0x5e, type 0x40, capacity 0x18.
 export interface SerialDevice {
   connect(signal: AbortSignal): Promise<DeviceInfo>;
@@ -11,6 +11,48 @@ export interface SerialDevice {
   reset(signal: AbortSignal): Promise<void>;
   write(part: Part, bytes: Uint8Array, signal: AbortSignal, progress: (bytes: number, total: number) => void): Promise<void>;
   close(): Promise<void>;
+}
+// Each READ_FLASH command ends with its own verified digest before this block is kept.
+const BACKUP_BLOCK_SIZE = 64 * 1024;
+export async function readFlashBackup(device: SerialDevice, signal: AbortSignal, progress: (bytes: number) => void,
+  recover?: (offset: number) => Promise<SerialDevice>): Promise<Uint8Array> {
+  const backup = new Uint8Array(FLASH_SIZE);
+  for (let offset = 0; offset < FLASH_SIZE; offset += BACKUP_BLOCK_SIZE) {
+    signal.throwIfAborted();
+    let block: Uint8Array;
+    try {
+      block = await device.read(offset, BACKUP_BLOCK_SIZE, signal, () => {});
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!recover) throw error;
+      device = await recover(offset);
+      // The old system may have booted and updated NVS before the port returned.
+      // Refresh changed blocks from the reidentified reader before resuming.
+      for (let at = 0; at < offset; at += BACKUP_BLOCK_SIZE) {
+        signal.throwIfAborted();
+        const previous = backup.subarray(at, at + BACKUP_BLOCK_SIZE);
+        if (await device.md5(at, previous.length, signal) !== hex(md5(previous))) {
+          const fresh = await device.read(at, previous.length, signal, () => {});
+          if (fresh.length !== previous.length) throw new Error('重连后备份块长度不完整。');
+          previous.set(fresh);
+        }
+      }
+      // The adapter uses smaller USB packets for sector reads. Retry only the
+      // unfinished block, never splice bytes from an incomplete READ_FLASH.
+      block = new Uint8Array(BACKUP_BLOCK_SIZE);
+      for (let n = 0; n < block.length; n += 4096) {
+        signal.throwIfAborted();
+        const sector = await device.read(offset + n, 4096, signal, () => {});
+        if (sector.length !== 4096) throw new Error('备份扇区长度不完整。');
+        block.set(sector, n);
+      }
+    }
+    signal.throwIfAborted();
+    if (block.length !== BACKUP_BLOCK_SIZE) throw new Error('备份长度不完整。');
+    backup.set(block, offset);
+    progress(offset + block.length);
+  }
+  return backup;
 }
 // Check the entire newly claimed tail, including alignment padding between OTA entries.
 const MIGRATION_END = 0xf20000; // exclusive end of ota_1
@@ -72,7 +114,7 @@ export class Installer {
       this.#layout = assessInstalledLayout(table);
       if (!this.#supportedFlash) this.#layout = { ...this.#layout, compatible: false, label: `Flash RDID 0x${info.flashId.toString(16)} 尚不支持当前 120MHz profile；仅允许备份。${this.#layout.label}` };
       this.#status('backing-up', '正在读取完整 16MiB Flash；备份可能含凭据，请妥善保管。', 0, FLASH_SIZE);
-      const backup = await this.device.read(0, FLASH_SIZE, signal, n => this.#status('backing-up', '读取完整 Flash 备份', n, FLASH_SIZE));
+      const backup = await readFlashBackup(this.device, signal, n => this.#status('backing-up', '读取完整 Flash 备份', n, FLASH_SIZE));
       if (backup.length !== FLASH_SIZE) throw new Error('备份长度不是完整 16MiB。');
       if (!table.every((b, i) => b === backup[0x8000 + i])) throw new Error('备份中的分区表与连接时读取结果不同。');
       signal.throwIfAborted();

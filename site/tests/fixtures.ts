@@ -45,14 +45,14 @@ export async function fixture() {
 }
 export class FakeDevice implements SerialDevice {
   memory: Uint8Array;
-  info: DeviceInfo = { chip: 'ESP32-S3', flashSize: FLASH_SIZE, flashId: SUPPORTED_FLASH_ID, securitySafe: true };
+  info: DeviceInfo = { chip: 'ESP32-S3', flashSize: FLASH_SIZE, flashId: SUPPORTED_FLASH_ID, securitySafe: true, deviceId: 'test-reader' };
   writes: number[] = []; closed = 0; connected = 0; resets = 0; shortBackup = false; corruptReadback = false;
   writeFailure = false; closeFailure = false; onRead?: (offset: number, size: number) => void; onMd5?: (offset: number, size: number) => void;
   constructor(official: boolean | 'spiffs' | 'thingsos' = false) { this.memory = new Uint8Array(FLASH_SIZE).fill(0xa5); this.memory.set(table(official), 0x8000); }
   async connect(signal: AbortSignal): Promise<DeviceInfo> { signal.throwIfAborted(); this.connected++; return this.info; }
   async read(offset: number, size: number, signal: AbortSignal, progress: (bytes: number) => void): Promise<Uint8Array> {
     this.onRead?.(offset, size); signal.throwIfAborted(); progress(size);
-    const output = this.memory.slice(offset, offset + size - (this.shortBackup && size === FLASH_SIZE ? 1 : 0));
+    const output = this.memory.slice(offset, offset + size - (this.shortBackup && offset === 0 ? 1 : 0));
     if (this.corruptReadback && this.writes.includes(offset)) output[0] ^= 1;
     return output;
   }

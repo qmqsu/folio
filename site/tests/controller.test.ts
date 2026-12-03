@@ -154,7 +154,7 @@ describe('destructive-operation safety state machine (simulated device only)', (
   }, 7000);
   it('cancels during backup with no writes and closes exactly once', async () => {
     const { installer, device } = await setup();
-    device.onRead = (_offset, size) => { if (size === FLASH_SIZE) void installer.cancel(); };
+    device.onRead = offset => { if (offset === 0) void installer.cancel(); };
     await installer.prepare(true); await installer.cancel();
     expect(installer.stage).toBe('cancelled'); expect(device.writes).toEqual([]); expect(device.closed).toBe(1); expect(installer.canInstall).toBe(false);
   });

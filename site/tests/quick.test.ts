@@ -105,6 +105,72 @@ describe('one-click flash (simulated device only)', () => {
     expect(flash.stage).toBe('success');
   });
 
+  it.each(['recover', 'different chip', 'different layout', 'changed prefix', 'persistent reset'])(
+    'handles a reset mid-backup before any write: %s', async mode => {
+      const { flash, device, updates } = await setup('spiffs');
+      const next = new FakeDevice(mode === 'different layout' ? true : 'spiffs');
+      const interruptedAt = 0x20000;
+      const reads: [number, number][] = [];
+      device.memory[interruptedAt - 1] = 0x39;
+      next.memory[interruptedAt - 1] = mode === 'changed prefix' ? 0x73 : 0x39;
+      if (mode === 'different chip') next.info.deviceId = 'second-reader';
+      device.onRead = (offset, size) => {
+        if (size > 64 * 1024) throw new Error('Long READ_FLASH');
+        if (offset === interruptedAt) throw new Error('No serial data received.');
+      };
+      next.onRead = (offset, size) => {
+        reads.push([offset, size]);
+        if (offset === interruptedAt && mode === 'persistent reset') throw new Error('No serial data received.');
+      };
+      const save = vi.fn(async (bytes: Uint8Array) => {
+        expect(bytes.length).toBe(FLASH_SIZE);
+        expect(bytes.every((byte, i) => byte === next.memory[i])).toBe(true);
+        expect(next.writes).toEqual([]);
+        return true;
+      });
+      const reconnect = vi.fn(() => next);
+      await flash.run(save, reconnect);
+      expect(device.writes).toEqual([]);
+      expect(device.closed).toBe(1);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      expect(updates.some(update => update.stage === 'connecting' && update.done === interruptedAt)).toBe(true);
+      expect(reads.some(([offset]) => offset === 0)).toBe(false);
+      if (mode === 'recover' || mode === 'changed prefix') {
+        if (mode === 'changed prefix') expect(reads).toContainEqual([interruptedAt - 65536, 65536]);
+        expect(reads).toContainEqual([interruptedAt, 4096]);
+        expect(flash.stage).toBe('success');
+        expect(next.writes).toEqual([0, 0x8000, 0x10000, 0x910000]);
+        expect(save).toHaveBeenCalledTimes(1);
+      } else {
+        expect(flash.stage).toBe('failed');
+        expect(next.writes).toEqual([]);
+        expect(save).not.toHaveBeenCalled();
+      }
+    });
+
+  it.each([1, 2])('identifies the device checksum stage on timeout (call %i)', async failure => {
+    const { flash, device, updates } = await setup('spiffs');
+    let checks = 0;
+    device.onMd5 = (_offset, size) => {
+      if (size === FLASH_SIZE && ++checks === failure) throw new Error('No serial data received.');
+    };
+    await flash.run(async () => true);
+    expect(updates.at(-1)?.message).toContain(failure === 1 ? '核对整片 Flash 校验值' : '复核设备内容');
+    expect(device.writes).toEqual([]);
+  });
+
+  it('can recover again after later blocks have made verified progress', async () => {
+    const { flash, device } = await setup('spiffs');
+    const offsets = new Set([0x20000, 0x50000, 0x90000]);
+    device.onRead = (offset, size) => {
+      if (size > 4096 && offsets.delete(offset)) throw new Error('Serial data stream stopped');
+    };
+    const reconnect = vi.fn(() => device);
+    await flash.run(async bytes => bytes.every((byte, i) => byte === device.memory[i]), reconnect);
+    expect(reconnect).toHaveBeenCalledTimes(3);
+    expect(flash.stage).toBe('success');
+  });
+
   it('stops when the device MD5 does not match the signed image', async () => {
     const { flash, device } = await setup();
     device.corruptReadback = true;

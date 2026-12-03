@@ -1,7 +1,7 @@
 import { md5 } from '@noble/hashes/legacy.js';
 import { FLASH_SIZE, assertVerified, fetchWithMirror, hex, validateImage, type Release } from './manifest';
 import { assessInstalledLayout, supportsReplacement } from './partition';
-import { SUPPORTED_FLASH_ID, type SerialDevice } from './controller';
+import { readFlashBackup, SUPPORTED_FLASH_ID, type SerialDevice } from './controller';
 
 export const CLOSE_TIMEOUT_MS = 2000;
 export type QuickStage = 'idle' | 'downloading' | 'connecting' | 'writing' | 'verifying' | 'success' | 'failed' | 'cancelled';
@@ -9,7 +9,7 @@ export interface QuickUpdate { stage: QuickStage; message: string; done?: number
 
 class UnsupportedDevice extends Error {}
 
-/** Signed four-segment install with on-device MD5 verification, not bulk backup. */
+/** Signed four-segment installation, with a recovery backup when replacing another layout. */
 export class QuickFlash {
   #stage: QuickStage = 'idle';
   #abort = new AbortController();
@@ -52,6 +52,7 @@ export class QuickFlash {
 
       this.#status('connecting', '连接设备，读取芯片与分区表（最多等 30 秒）');
       this.#open = true;
+      let deviceId: string | undefined;
       const inspect = async () => {
         this.#status('connecting', '识别芯片与 Flash');
         const info = await this.device.connect(signal);
@@ -59,6 +60,8 @@ export class QuickFlash {
           throw new UnsupportedDevice('芯片、Flash 容量或安全状态不匹配，已停止。');
         }
         if (info.flashId !== SUPPORTED_FLASH_ID) throw new UnsupportedDevice('这台机器的 Flash 料号还没验证过，一键刷不写。');
+        if (deviceId !== undefined && info.deviceId !== deviceId) throw new UnsupportedDevice('重新连接的设备已改变，请重新开始备份。');
+        deviceId = info.deviceId;
         this.#status('connecting', '已识别小纸，正在检查分区表');
         const tableIndex = this.release.parts.findIndex(part => part.offset === 0x8000);
         const sector = new Uint8Array(4096).fill(0xff);
@@ -66,29 +69,42 @@ export class QuickFlash {
         if (await this.device.md5(0x8000, sector.length, signal) === hex(md5(sector))) return sector;
         return this.device.read(0x8000, 4096, signal, () => {});
       };
+      const reopen = async (factory: () => SerialDevice) => {
+        await this.#close();
+        signal.throwIfAborted();
+        this.#closing = undefined;
+        this.device = factory();
+        this.#open = true;
+        return inspect();
+      };
       let table: Uint8Array;
       try {
         table = await inspect();
       } catch (error) {
         if (!reconnect || signal.aborted || error instanceof UnsupportedDevice) throw error;
-        await this.#close();
-        signal.throwIfAborted();
-        this.#closing = undefined;
-        this.device = reconnect();
-        this.#open = true;
         this.#status('connecting', '改用原生 USB 复位，重新识别设备并读取分区表');
-        table = await inspect();
+        table = await reopen(reconnect);
       }
       const layout = assessInstalledLayout(table);
       if (!layout.compatible || layout.migration) {
         if (!saveBackup || !supportsReplacement(table)) throw new Error('未能确认原系统的分区表。请在设备进入 BOOT 下载模式后重试，或使用下方备份工具。');
-        this.#status('verifying', '检测到其他系统，正在读取完整的 16 MiB 恢复备份', 0, FLASH_SIZE);
-        const backup = await this.device.read(0, FLASH_SIZE, signal,
-          n => this.#status('verifying', '读取原系统备份', n, FLASH_SIZE));
+        const reportBackup = (bytes: number) => this.#status('verifying',
+          `读取原系统备份，已校验 ${bytes / 1024} / ${FLASH_SIZE / 1024} KiB`, bytes, FLASH_SIZE);
+        reportBackup(0);
+        const backup = await readFlashBackup(this.device, signal, reportBackup, reconnect && (async offset => {
+          this.#status('connecting', `备份中断，正在重新连接；已校验 ${offset / 1024} KiB`, offset, FLASH_SIZE);
+          const current = await reopen(reconnect);
+          if (current.length !== table.length || !table.every((byte, i) => byte === current[i])) throw new Error('重连后分区表已变化，请重新备份。');
+          this.#status('verifying', `已重连，正在复核前 ${offset / 1024} KiB 备份并重读中断块`, offset, FLASH_SIZE);
+          return this.device;
+        }));
+        this.#status('verifying', '备份已读完，正在核对整片 Flash 校验值');
         const original = hex(md5(backup));
         if (backup.length !== FLASH_SIZE || !table.every((byte,i) => byte === backup[0x8000+i]) ||
             original !== await this.device.md5(0, FLASH_SIZE, signal)) throw new Error('原系统备份与设备内容不一致。');
+        this.#status('verifying', '等待保存原系统备份');
         if (!await saveBackup(backup)) throw new Error('已取消替换原系统。');
+        this.#status('verifying', '备份已保存，正在复核设备内容');
         if (await this.device.md5(0, FLASH_SIZE, signal) !== original) throw new Error('保存备份后设备内容已变化，请重新连接。');
       }
       signal.throwIfAborted();
@@ -152,9 +168,10 @@ export class QuickFlash {
 
   async #fail(error: unknown): Promise<void> {
     let message = error instanceof Error ? error.message : '未知错误';
-    if (message.includes('No serial data received') && this.#operation !== '识别芯片与 Flash') {
+    const lostResponse = /No serial data received|Serial data stream stopped/i.test(message);
+    if (lostResponse && this.#operation !== '识别芯片与 Flash') {
       message = `“${this.#operation}”时设备应答超时。请重新连接后重试。`;
-    } else if (message.includes('No serial data received')) message += '。请选择 USB JTAG_serial debug unit，关闭其他串口程序，短按电源键唤醒，或按机型说明进入 BOOT 模式后重试。';
+    } else if (lostResponse) message += '。请选择 USB JTAG_serial debug unit，关闭其他串口程序，短按电源键唤醒，或按机型说明进入 BOOT 模式后重试。';
     let closeNote = '';
     try { await this.#close(); }
     catch { closeNote = ' 串口没关掉，关掉这个页面再重连。'; }

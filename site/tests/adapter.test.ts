@@ -4,7 +4,7 @@ vi.mock('esptool-js', () => ({
   Transport: class { async disconnect() { state.closed++; } async setSignals(dtr: boolean, rts: boolean) { state.signals.push([dtr, rts]); } },
   ESPLoader: class {
     constructor(options: { serialOptions?: { bufferSize?: number } }) { state.serialOptions = options.serialOptions; }
-    chip = { CHIP_NAME: state.chip, postConnect: async () => {} };
+    chip = { CHIP_NAME: state.chip, postConnect: async () => {}, readMac: async () => '00:00:00:00:00:01' };
     IS_STUB = true;
     async detectChip(mode: string, attempts?: number) { state.resets.push(mode); state.attempts = attempts; await state.detectWait; }
     async getSecurityInfo() { return { flashCryptCnt: state.crypt, parsedFlags: { SECURE_BOOT_EN: state.secure, SECURE_DOWNLOAD_ENABLE: false } }; }
@@ -39,6 +39,21 @@ describe('esptool-js adapter contract (mock library, never a USB device)', () =>
   it('rejects a serial port that is not the reader USB-JTAG interface', async () => {
     const port = { getInfo: () => ({ usbVendorId: 0x1a86, usbProductId: 0x55d3 }) } as SerialPort;
     expect(() => new BrowserSerialDevice(port, 'default_reset')).toThrow('USB JTAG_serial debug unit');
+  });
+  it('waits for the selected USB port to return after reboot and tolerates an already closed port', async () => {
+    vi.useFakeTimers();
+    try {
+      const port = { connected: false, readable: null, writable: null };
+      const device = new BrowserSerialDevice(port as unknown as SerialPort, 'usb_reset');
+      const connecting = device.connect(signal());
+      expect(state.resets).toEqual([]);
+      port.connected = true;
+      await vi.advanceTimersByTimeAsync(200);
+      expect((await connecting).deviceId).toBe('00:00:00:00:00:01');
+      expect(state.resets).toEqual(['usb_reset']);
+      await device.close();
+      expect(state.closed).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
   it('rejects writes before connection and to NVS/resources even after connection', async () => {
     const f = await fixture(), device = new BrowserSerialDevice({} as SerialPort, 'default_reset');

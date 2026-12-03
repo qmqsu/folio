@@ -74,7 +74,7 @@ export ASTRO_TELEMETRY_DISABLED=1
 - [分区](<src/installer/partition.ts>)：Folio/固定官方布局识别、MD5 与擦除尾部。
 - [状态机](<src/installer/controller.ts>)：下载、备份、确认、写入、回读、取消和关闭。
 - [串口适配](<src/installer/serial.ts>)：固定 esptool-js，READ_FLASH 帧/ACK/尾 MD5 校验，不打印 MAC/原始 Flash。
-- [一键刷机](<src/installer/quick.ts>)、[页面接线](<src/installer/quick-ui.ts>)：签名校验、四段写入与回读、芯片/料号/布局门禁；不含备份。**首页只用这一层**。
+- 首页一键刷机在替换其他系统前按 64 KiB 分块备份。中断后重新识别同一台设备并核对分区表，再从上一个已校验块的末尾续读。整片内容核对、保存备份和用户确认均通过后才开始写入。[一键刷机](<src/installer/quick.ts>) · [页面接线](<src/installer/quick-ui.ts>)
 - [交互层](<src/installer/ui.ts>)：独立备份迁移向导的能力检测、串口手势、进度与中断提示。
 - [单元测试](<tests/>)：仅临时测试密钥、人工构造镜像/内存 Flash 和协议替身，不接触生产私钥或硬件。
 

@@ -58,7 +58,7 @@ export class BrowserSerialDevice implements SerialDevice {
   #closing?: Promise<void>;
   #connection?: Promise<DeviceInfo>;
   #writable = false;
-  constructor(port: SerialPort, private resetMode: 'default_reset' | 'usb_reset' | 'no_reset') {
+  constructor(private port: SerialPort, private resetMode: 'default_reset' | 'usb_reset' | 'no_reset') {
     const info = port.getInfo?.() ?? {};
     if ((info.usbVendorId !== undefined && info.usbVendorId !== 0x303a) || (info.usbProductId !== undefined && info.usbProductId !== 0x1001)) {
       throw new Error('选中的不是小纸的 USB JTAG_serial debug unit，请重新选择串口。');
@@ -73,6 +73,14 @@ export class BrowserSerialDevice implements SerialDevice {
   }
   async #connect(signal: AbortSignal): Promise<DeviceInfo> {
     signal.throwIfAborted();
+    if (this.resetMode === 'usb_reset') {
+      const deadline = Date.now() + 8000;
+      while (this.port.connected === false) {
+        if (Date.now() >= deadline) throw new Error('重启后原 USB 设备没有重新出现，请重新选择小纸的串口。');
+        await new Promise(resolve => setTimeout(resolve, 200));
+        signal.throwIfAborted();
+      }
+    }
     // A native USB-JTAG port does not always honour DTR/RTS, so on some macOS
     // browsers the ROM never sees the reset and the sync just waits. Extra
     // attempts are free, and a hard deadline turns a silent hang into a message
@@ -106,11 +114,13 @@ export class BrowserSerialDevice implements SerialDevice {
     signal.throwIfAborted();
     if (!this.#loader.IS_STUB) throw new Error('无法启动设备校验所需的 RAM stub。');
     const flashId = await this.#loader.readFlashId();
+    // Kept in memory only to identify the same chip after a backup interruption.
+    const deviceId = await this.#loader.chip.readMac(this.#loader);
     signal.throwIfAborted();
     // SPI RDID is returned as a little-endian register integer, not printed JEDEC order.
     const capacityCode = (flashId >>> 16) & 0xff;
     this.#writable = flashId === SUPPORTED_FLASH_ID && capacityCode === 0x18 && securitySafe;
-    return { chip, flashSize: capacityCode === 0x18 ? FLASH_SIZE : 0, flashId, securitySafe };
+    return { chip, flashSize: capacityCode === 0x18 ? FLASH_SIZE : 0, flashId, securitySafe, deviceId };
   }
   async read(offset: number, size: number, signal: AbortSignal, progress: (bytes: number) => void): Promise<Uint8Array> {
     return readStubFlash(this.#loader, offset, size, signal, progress);
@@ -154,7 +164,13 @@ export class BrowserSerialDevice implements SerialDevice {
       // before open finishes and leave a freshly opened port behind after cancel.
       await this.#connection?.catch(() => {});
       this.#writable = false;
-      await this.#transport.disconnect();
+      if (this.port.readable === null && this.port.writable === null) return;
+      try {
+        await this.#transport.disconnect();
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'InvalidStateError' &&
+          this.port.readable === null && this.port.writable === null)) throw error;
+      }
     })();
   }
 }
