@@ -130,13 +130,17 @@ def validate_acceptance(raw, provenance):
             {"version": "0.9.3", "source_commit": "706b24e0055800d38911c59a1ec1f731839419c7", "app_sha256": "44584af700ed785c9d465efb519c8003f8af28745fcee58b40e19395227683f9"},
             {"version": "0.9.7", "source_commit": "58554f3d597f795dc6d94164637301421689ec86", "app_sha256": "87e5330ba0bceae4baaa7b9822895ffce32e09d0c722529040831506758c19ad"},
             {"version": "0.9.9", "source_commit": "de35cc17212e5f9b35f63b69b999dc3820058549", "app_sha256": "815374410bfc2ad675ce17e7f1563ec48600fc992843366fa595edb517ee9988"},
+            {"version": "1.0.2", "source_commit": "dc06522dbcc346b8e81198d4412d178583358175", "app_sha256": "ce8611d37d20f376a0a4c2da79ecb5d5c6022f0d10ca647a5967ad46ac395584"},
             {"version": WAIVER_0840_VERSION, "source_commit": WAIVER_0840_COMMIT, "app_sha256": WAIVER_0840_APP_SHA256},
         ]
         identity = next((candidate for candidate in candidates if all(provenance.get(k) == v for k, v in candidate.items())), None)
         protocol.require(identity is not None, "No waiver for this candidate")
         protocol.require(re.fullmatch(r"[0-9a-f]{64}", identity["app_sha256"]), "Invalid waiver application digest")
-        expected = {**identity, "schema": 2, "kind": "maintainer-waiver", "hardware": "RDP-G01-W", "layout": protocol.LAYOUT,
-                    "maintainer": "qmqsu", "hardware_tested": False, "reason": "维护者决定本版本不经实机验收直接发布。"}
+        expected = {**identity, "hardware": "RDP-G01-W", "layout": protocol.LAYOUT, "maintainer": "qmqsu"}
+        if identity["version"] == "1.0.2":
+            expected.update(schema=3, kind="stable-release")
+        else:
+            expected.update(schema=2, kind="maintainer-waiver", hardware_tested=False, reason="维护者决定本版本不经实机验收直接发布。")
         protocol.require(set(record) == set(expected) | {"authorized_at"} and
                          all(type(record[k]) is type(v) and record[k] == v for k, v in expected.items()), "Invalid maintainer waiver")
         validate_decision_time(record["authorized_at"])

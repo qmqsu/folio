@@ -441,6 +441,19 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 bundle.validate_acceptance(raw, dict(provenance, **{key: '0' * len(provenance[key])}))
 
+    def test_102_stable_release_requires_exact_signed_candidate(self):
+        path = Path(__file__).resolve().parents[2] / '.github/release-acceptance/1.0.2.json'
+        raw = path.read_bytes()
+        record = protocol.load_json(raw)
+        identity = {k: record[k] for k in ('version', 'source_commit', 'app_sha256')}
+        self.assertEqual(bundle.validate_acceptance(raw, identity)['kind'], 'stable-release')
+        for key in identity:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bundle.validate_acceptance(raw, dict(identity, **{key: '0' * len(identity[key])}))
+        for field, value in (('schema', 2), ('maintainer', 'other'), ('approved', True), ('kind', 'other')):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bundle.validate_acceptance(protocol.canonical(dict(record, **{field: value})), identity)
+
     def test_snapshot_malicious_paths_links_and_duplicates(self):
         for name, kind in (("../escape", tarfile.REGTYPE), ("channels/a", tarfile.SYMTYPE), ("unapproved/a", tarfile.REGTYPE)):
             buffer = io.BytesIO()
