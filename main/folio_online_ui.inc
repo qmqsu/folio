@@ -20,7 +20,7 @@ static void online_publish_safety(void) {
     atomic_store(&s_online_safety,flags);
 }
 static bool online_card_ready(void* context) {
-    (void)context;return (atomic_load(&s_online_safety)&ONLINE_CARD)!=0;
+    (void)context;return (atomic_load(&s_online_safety)&ONLINE_CARD)!=0 && !read_pico_sd_media_lost();
 }
 static bool online_storage_lock(void* context,uint32_t timeout) {
     (void)context;return folio_storage_lock(timeout);
@@ -28,6 +28,7 @@ static bool online_storage_lock(void* context,uint32_t timeout) {
 static void online_storage_unlock(void* context) {(void)context;folio_storage_unlock();}
 static bool online_install_allowed(void* context,char* error,size_t cap) {
     (void)context;unsigned flags=atomic_load(&s_online_safety);
+    if(read_pico_sd_media_lost())flags&=~(unsigned)ONLINE_CARD;
     // Starting needs a current safe reading. Once the install owns the slot an
     // unreadable PMU is expected during flash erase, so only a reading that
     // actually reports an unsafe battery may stop it.
@@ -269,7 +270,7 @@ static void refresh_online(void) {
         unsigned old=s_online_snapshot.total?(unsigned)((uint64_t)s_online_snapshot.received*20/s_online_snapshot.total):0;
         unsigned progress=current.total?(unsigned)((uint64_t)current.received*20/current.total):0;
         int64_t now=esp_timer_get_time();
-        if(s_view==VIEW_UPDATE && (changed || (now-s_online_draw_at>=1000000 && old!=progress))) {
+        if(!s_online_card_lost && s_view==VIEW_UPDATE && (changed || (now-s_online_draw_at>=1000000 && old!=progress))) {
             s_online_snapshot=current;s_online_draw_at=now;show_view(VIEW_UPDATE,false);
         }
         return;
@@ -291,8 +292,10 @@ static void refresh_online(void) {
     online_restore_consumers();
     if(s_online_card_lost) {
         s_online_card_lost=false;s_online_leaving=false;
-        (void)handle_card_lost();online_error("TF 卡已移除，更新已取消。请重新插入并扫描后重试。");
-        show_view(VIEW_UPDATE,true);return;
+        bool detached=handle_card_lost();
+        online_error("TF 卡已移除，更新已取消。请重新插入并扫描后重试。");
+        if(detached)show_view(VIEW_UPDATE,true);
+        return;
     }
     if(s_online_leaving) {
         view_t target=s_online_target;s_online_leaving=false;

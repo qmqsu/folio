@@ -46,6 +46,8 @@ typedef struct {
  * Public storage I/O functions also acquire it, with a bounded timeout. */
 bool folio_storage_lock(uint32_t timeout_ms);
 void folio_storage_unlock(void);
+/* Optional progress hook, called on the task doing the file I/O. */
+void folio_storage_progress(unsigned entries, uint64_t verified_bytes);
 /* Optional application hooks: define bool folio_storage_cancelled(void) for
  * shutdown, or bool folio_io_cancelled(void) for the current upload task.
  * Long operations check these weak hooks and stop with an explicit error. */

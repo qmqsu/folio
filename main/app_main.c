@@ -71,6 +71,7 @@ static size_t s_book_count, s_font_count, s_shelf_page, s_list_page, s_pending_b
 static unsigned s_jump_percent, s_settings_tab;
 static int64_t s_last_activity;
 static bool s_first_present = true, s_card_ready, s_card_probe_pending;
+static bool s_card_detaching;
 static bool s_activity_save_failed, s_activity_load_failed;
 static uint32_t s_home_clock_minute;
 static char s_home_battery[16];
@@ -133,13 +134,38 @@ static bool s_power_initialized;
 static bool s_suspend_pending, s_suspend_power_off;
 static void turn_page(bool next);
 static void* s_ui_task;
+static _Thread_local bool s_file_worker;
+static atomic_bool s_file_cancel;
+static bool s_ignore_until_release;
+static bool s_loading_shelf_cover;
+static cst836u_touch_t s_shelf_touch;
+static esp_err_t read_ui_touch(cst836u_touch_t* touch) {
+    if(!s_shelf_touch.touched)return cst836u_read(s_hw.touch,touch);
+    *touch=s_shelf_touch;
+    s_shelf_touch=(cst836u_touch_t){0};
+    return ESP_OK;
+}
 static folio_power_event_t s_deferred_power;
 bool folio_main_io_cancelled(void) {
     static int64_t next_poll;
+    if (s_file_worker) return atomic_load(&s_file_cancel);
     if(xTaskGetCurrentTaskHandle()!=s_ui_task) {
         // Never inherit the previous WeRead worker's stopping flag.
         if(folio_online_update_is_worker())return folio_online_update_cancel_requested();
         return folio_weread_io_cancelled();
+    }
+    if(s_loading_shelf_cover) {
+        static int64_t next_touch;
+        if(s_shelf_touch.touched || read_pico_sd_media_lost())return true;
+        int64_t now=esp_timer_get_time();
+        if(s_hw.touch_ready && now>=next_touch) {
+            next_touch=now+15000;
+            cst836u_touch_t touch={0};
+            if(cst836u_read(s_hw.touch,&touch)==ESP_OK && touch.touched) {
+                s_shelf_touch=touch;
+                return true;
+            }
+        }
     }
     if(!s_power_initialized)return false;
     int64_t now=esp_timer_get_time();
@@ -151,7 +177,7 @@ bool folio_main_io_cancelled(void) {
     }
     return folio_power_shutdown_pending();
 }
-bool folio_storage_cancelled(void) {return folio_main_io_cancelled();}
+bool folio_storage_cancelled(void) {return read_pico_sd_media_lost() || folio_main_io_cancelled();}
 static void show_view(view_t view, bool full);
 static void emergency_shutdown(void);
 static bool stop_transfer(void) {
@@ -183,6 +209,12 @@ static bool card_needs_format(void) {
     read_pico_sd_info_t info={0};
     return read_pico_sd_get_info(&info) == ESP_FAIL && info.present && info.needs_format;
 }
+static const char* card_problem(esp_err_t err, const read_pico_sd_info_t* info) {
+    if(err==ESP_ERR_NOT_FINISHED)return "正在识别 TF 卡，请稍候。";
+    if(err==ESP_ERR_NOT_FOUND)return "没有检测到 TF 卡，请检查是否插好。";
+    if(info->needs_format)return "已检测到 TF 卡，挂载失败。请检查卡上的 FAT32 文件系统。";
+    return "TF 卡读取失败，请检查接触后重新扫描。";
+}
 static void catalog_select(void) {
     s_catalog_options.search=s_search;
     if(s_catalog) s_shelf_count=folio_catalog_select(s_catalog,s_books,s_book_count,
@@ -190,7 +222,8 @@ static void catalog_select(void) {
     else { s_shelf_count=s_book_count; for(size_t i=0;i<s_book_count;++i)s_shelf_indexes[i]=i; }
 }
 static bool catalog_save(void) {
-    return !s_catalog || !s_card_ready || !folio_catalog_dirty(s_catalog) || folio_catalog_save(s_catalog);
+    return !s_catalog || !s_card_ready || !folio_catalog_dirty(s_catalog) ||
+        (!read_pico_sd_media_lost() && folio_catalog_save(s_catalog));
 }
 static void catalog_close(void) { folio_catalog_free(s_catalog); s_catalog=NULL; }
 static void activity_track(bool reading, bool interaction) {
@@ -245,14 +278,8 @@ static void scan_fonts(void) {
 }
 
 enum {
-    SHAKE_HORIZONTAL_MG = 210,
-    SHAKE_STEP_MG = 35,
-    SHAKE_AXIS_MARGIN_MG = 30,
-    SHAKE_QUIET_MG = 80,
     SHAKE_QUIET_US = 120000,
-    SHAKE_MAX_GAP_US = 250000,
     SHAKE_COOLDOWN_US = 800000,
-    SHAKE_GRAVITY_MS = 160,
     SHAKE_WAKE_US = 300000,
     SHAKE_POLL_US = 20000,
     SHAKE_IO_RETRY_US = 1000000,
@@ -260,62 +287,8 @@ enum {
     SHAKE_PROBE_RETRY_US = 5000000,
 };
 
-typedef struct {
-    int gravity[3];
-    int previous_x;
-    int64_t last_sample, steady_since, rearm_at;
-    bool armed;
-} shake_gesture_t;
-static shake_gesture_t s_shake;
-static int64_t s_next_shake_poll;
-static int64_t s_next_shake_check;
-static bool s_shake_configured;
-
-// CPYOS portrait uses the SC7A20H chip X axis for forward/back.
-static int shake_detect(shake_gesture_t* gesture, const sc7a20h_sample_t* sample, int64_t now) {
-    const int mg[] = {sample->x_mg, sample->y_mg, sample->z_mg};
-    int64_t previous_sample = gesture->last_sample;
-    int64_t elapsed = now - previous_sample;
-    int step = mg[0] - gesture->previous_x;
-    gesture->previous_x = mg[0];
-    gesture->last_sample = now;
-    if (!previous_sample || elapsed <= 0 || elapsed > SHAKE_MAX_GAP_US) {
-        gesture->steady_since = now;
-        gesture->armed = false;
-        memcpy(gesture->gravity, mg, sizeof(mg));
-        return 0;
-    }
-
-    int dx = mg[0] - gesture->gravity[0];
-    int horizontal = abs(dx);
-    int vertical = abs(mg[1] - gesture->gravity[1]);
-    int normal = abs(mg[2] - gesture->gravity[2]);
-    int off_axis = vertical > normal ? vertical : normal;
-    int outward_step = dx > 0 ? step : -step;
-    if (gesture->armed && horizontal >= SHAKE_HORIZONTAL_MG && outward_step >= SHAKE_STEP_MG &&
-        horizontal > off_axis * 3 / 2 + SHAKE_AXIS_MARGIN_MG) {
-        gesture->armed = false;
-        gesture->steady_since = now;
-        gesture->rearm_at = now + SHAKE_COOLDOWN_US;
-        return dx > 0 ? 1 : -1;
-    }
-
-    bool quiet = horizontal < SHAKE_QUIET_MG && off_axis < SHAKE_QUIET_MG;
-    if (!quiet) {
-        gesture->steady_since = now;
-        if (horizontal >= SHAKE_HORIZONTAL_MG || off_axis >= SHAKE_HORIZONTAL_MG)
-            gesture->armed = false;
-    } else if (now >= gesture->rearm_at && now - gesture->steady_since >= SHAKE_QUIET_US) {
-        gesture->armed = true;
-    }
-    // Follow slow changes of grip without absorbing the onset of a flick.
-    if (!gesture->armed || quiet || abs(step) < SHAKE_STEP_MG) {
-        int dt_ms = (int)(elapsed / 1000);
-        for (int i = 0; i < 3; ++i)
-            gesture->gravity[i] += (mg[i] - gesture->gravity[i]) * dt_ms / (SHAKE_GRAVITY_MS + dt_ms);
-    }
-    return 0;
-}
+static int64_t s_next_shake_poll, s_next_shake_check, s_shake_rearm_at;
+static bool s_shake_configured, s_shake_armed;
 
 static void refresh_shake(bool touching, int64_t now) {
     if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending) {
@@ -323,10 +296,13 @@ static void refresh_shake(bool touching, int64_t now) {
             if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+SHAKE_IO_RETRY_US;
         }
         s_shake_configured=false;
-        s_shake=(shake_gesture_t){0};
+        s_shake_armed=false;
         return;
     }
-    if(touching) {s_shake.last_sample=0;return;}
+    if(touching) {
+        s_shake_armed=false;
+        if(now+SHAKE_QUIET_US>s_shake_rearm_at)s_shake_rearm_at=now+SHAKE_QUIET_US;
+    }
     if(now<s_next_shake_poll)return;
     if(!s_hw.sensor_ready && read_pico_probe_sensor(&s_hw)!=ESP_OK) {
         s_next_shake_poll=now+SHAKE_PROBE_RETRY_US;
@@ -337,20 +313,29 @@ static void refresh_shake(bool touching, int64_t now) {
         s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
     }
     if(!s_shake_configured || !sc7a20h_powered(s_hw.sensor)) {
-        sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
-        config.odr=SC7A20H_ODR_100;
-        s_shake_configured=sc7a20h_apply_config(s_hw.sensor,&config)==ESP_OK;
-        s_shake=(shake_gesture_t){0};s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
-        s_next_shake_poll=now+(s_shake_configured?SHAKE_WAKE_US:SHAKE_IO_RETRY_US);
+        s_shake_configured = sc7a20h_arm_horizontal_motion(s_hw.sensor) == ESP_OK;
+        s_shake_armed = false;
+        s_next_shake_check = now + SHAKE_CONFIG_CHECK_US;
+        s_next_shake_poll = now + (s_shake_configured ? SHAKE_WAKE_US : SHAKE_IO_RETRY_US);
+        s_shake_rearm_at = s_next_shake_poll + SHAKE_QUIET_US;
         return;
     }
-    s_next_shake_poll=now+SHAKE_POLL_US;
-    sc7a20h_sample_t sample;
-    if(sc7a20h_read_xyz(s_hw.sensor,&sample)!=ESP_OK) {
-        s_shake=(shake_gesture_t){0};s_shake_configured=false;s_next_shake_poll=now+SHAKE_IO_RETRY_US;return;
+    s_next_shake_poll = now + SHAKE_POLL_US;
+    int direction;
+    if (sc7a20h_read_horizontal_motion(s_hw.sensor, &direction) != ESP_OK) {
+        s_shake_armed = s_shake_configured = false;
+        s_next_shake_poll = now + SHAKE_IO_RETRY_US;
+        return;
     }
-    int direction = shake_detect(&s_shake, &sample, now);
-    if (direction) {
+    bool turn = direction && s_shake_armed && !touching;
+    if (direction || touching) {
+        s_shake_armed = false;
+        int64_t rearm = now + (turn ? SHAKE_COOLDOWN_US : SHAKE_QUIET_US);
+        if (rearm > s_shake_rearm_at) s_shake_rearm_at = rearm;
+    } else if (now >= s_shake_rearm_at) {
+        s_shake_armed = true;
+    }
+    if (turn) {
         s_last_activity=now;
         activity_track(true,true);
         turn_page(direction > 0);
@@ -364,6 +349,10 @@ static bool save_reader(void) {
     return false;
 }
 static void close_reader(void) {
+    if (s_card_detaching || read_pico_sd_media_lost()) {
+        folio_reader_discard(s_reader); s_reader=NULL;
+        return;
+    }
     activity_track(false, false); activity_record_book(); activity_flush();
     if (s_reader != NULL) folio_reader_close(s_reader);
     s_reader = NULL;
@@ -504,7 +493,8 @@ static void migrate_wallpaper_size(void) {
     folio_wallpaper_image_free(&image);
     folio_storage_unlock();
 }
-static void load_card(bool remount, bool resume) {
+static void load_card_to_view(bool remount, bool resume, view_t target, bool hotplug) {
+    if(s_card_detaching)return;
     if(!stop_transfer())return;
     if(folio_power_shutdown_pending()){emergency_shutdown();return;}
     folio_storage_cancel_delete();s_format_armed=false;s_update_ready=false;
@@ -536,7 +526,9 @@ static void load_card(bool remount, bool resume) {
 
     s_view = VIEW_HOME;
     if (s_font != NULL && s_card_ready) {
-        refresh_library();
+        // An automatic insertion must not synchronously re-export legacy EPUBs.
+        // Ordinary shelf navigation performs any deferred migration.
+        scan_library(!hotplug);
         ESP_LOGI(TAG,"Card state: mounted=%u books=%u reading_seconds=%llu",s_card_ready,(unsigned)s_book_count,
             (unsigned long long)folio_activity_total_seconds(s_activity));
         char last_book[256] = {0};
@@ -567,16 +559,41 @@ static void load_card(bool remount, bool resume) {
             }
         }
     }
-    show_view(VIEW_HOME, true);
+    show_view(target, true);
+}
+static void load_card(bool remount, bool resume) {
+    load_card_to_view(remount, resume, VIEW_HOME, false);
 }
 static void refresh_card_probe(void) {
-    if(!s_card_probe_pending)return;
-    read_pico_sd_info_t info={0};esp_err_t error=read_pico_sd_get_info(&info);
-    if(error==ESP_ERR_NOT_FINISHED || info.error==ESP_ERR_NOT_FINISHED)return;
-    if(error==ESP_OK && info.mounted)load_card(false,false);
-    else s_card_probe_pending=false;
+    static int64_t next_attempt;
+    if (s_card_detaching || s_card_ready || online_active() || s_suspend_pending) return;
+    // Rebuild card users only on idle navigation pages and preserve the current page.
+    if (s_view != VIEW_HOME && s_view != VIEW_LIBRARY && s_view != VIEW_DEVICE &&
+        s_view != VIEW_SYSTEM && s_view != VIEW_SETTINGS) return;
+    folio_network_status_t network;
+    folio_network_get_status(&network);
+    if (network.running || folio_weread_busy()) return;
+    read_pico_sd_info_t info = {0};
+    esp_err_t err = read_pico_sd_get_info(&info);
+    if (err == ESP_ERR_NOT_FINISHED || info.error == ESP_ERR_NOT_FINISHED) {
+        s_card_probe_pending = true;
+        return;
+    }
+    s_card_probe_pending = false;
+    if (!info.present) { next_attempt = 0; return; }
+    if (err == ESP_OK && info.mounted) {
+        if(s_font)show_busy_hint("已识别 TF 卡","正在读取书架和阅读记录");
+        load_card_to_view(false, false, s_view, true);
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (info.needs_format || now < next_attempt) return;
+    next_attempt = now + 10000000;
+    s_card_probe_pending = read_pico_sd_remount() == ESP_ERR_NOT_FINISHED;
 }
 static bool handle_card_lost(void) {
+    s_card_detaching=true;
+    s_card_ready=false;
     if(online_active()) {
         s_online_card_lost=true;
         atomic_fetch_and(&s_online_safety,~(unsigned)ONLINE_CARD);
@@ -584,27 +601,48 @@ static bool handle_card_lost(void) {
         return false;
     }
     s_online_card_lost=false;s_online_wifi_setup=false;
-    if (!stop_transfer() || !folio_weread_stop()) return false;
+    if (!folio_weread_stop() || !folio_transfer_stop()) return false;
     ESP_LOGW(TAG, "Card lost: closing reader and returning to HOME");
     folio_storage_cancel_delete(); s_format_armed = false; s_update_ready = false;
-    s_card_ready = false;
-    close_reader(); catalog_close(); activity_close(); folio_cover_clear_cache();
+    folio_reader_discard(s_reader); s_reader=NULL;
+    folio_weread_forget_card();
+    s_wr_leaving=s_wr_open_pending=s_wr_network_setup=false;
+    s_wr_reader_path[0]=s_wr_open_path[0]=s_current_book[0]=0;
+    s_reader_save_due=0; s_reflow_pending=false;
+    catalog_close(); activity_close(); folio_cover_clear_cache();
     // A resident native font remains usable even when its resource later becomes
     // unavailable. Do not replace it with Songti merely because the card vanished.
     if (!s_font || folio_font_paged_asset(s_font) || !folio_font_is_builtin_path(s_active_font) || !folio_font_builtin_label(s_active_font)) {
-        folio_font_close(s_font); s_font = NULL;
-        load_system_font();
+        folio_font_close(s_font); s_font=NULL; s_active_font[0]=0;
     }
-    s_book_count = s_shelf_count = 0;
+    if (read_pico_sd_sync()!=ESP_OK) return false;
+    if (!s_font) {
+        s_font=folio_font_open_builtin(s_settings.font_size);
+        if (s_font) {
+            folio_font_set_weight(s_font,s_settings.weight_step);
+            snprintf(s_active_font,sizeof(s_active_font),"%s",FOLIO_FONT_BUILTIN_PATH);
+        }
+    }
+    s_book_count=s_shelf_count=s_shelf_page=0; s_library_fresh=false;
+    s_card_detaching=false; s_ignore_until_release=true;
     show_view(VIEW_HOME, true);
     return true;
 }
 static bool rescan_library(void) {
+    view_t origin=s_view;
     if(!s_card_ready)load_card(true,false);
     else {folio_cover_clear_cache();refresh_library();}
+    if(!s_card_ready && s_view!=VIEW_ERROR && !folio_power_shutdown_pending()){
+        read_pico_sd_info_t info={0};
+        esp_err_t err=read_pico_sd_get_info(&info);
+        show_error(card_problem(err,&info),origin);
+    }
     return s_card_ready && !folio_power_shutdown_pending();
 }
 static void turn_page(bool next) {
+    s_shake_armed = false;
+    int64_t rearm = esp_timer_get_time() + SHAKE_COOLDOWN_US;
+    if (rearm > s_shake_rearm_at) s_shake_rearm_at = rearm;
     activity_track(false, false);
     (void)folio_font_set_size(s_font, s_settings.font_size);
     s_reader_notice=NULL;
@@ -800,7 +838,7 @@ static void emergency_shutdown(void) {
         // PMU shutdown has a deadline. A failed write must not wait for a modal
         // acknowledgement, redraw the display, or prevent the readiness reply.
         activity_track(false, false);
-        if (s_reader != NULL && !folio_reader_save(s_reader))
+        if (s_reader != NULL && !s_card_detaching && !read_pico_sd_media_lost() && !folio_reader_save(s_reader))
             ESP_LOGE(TAG, "emergency progress save failed: %s", folio_reader_error(s_reader));
         close_reader(); (void)catalog_save(); catalog_close(); activity_close(); folio_cover_clear_cache(); folio_font_close(s_font); s_font = NULL;
         esp_err_t error = read_pico_sd_sync();
@@ -810,11 +848,12 @@ static void emergency_shutdown(void) {
 }
 static void refresh_locked_time(void* context) {
     (void)context;
-    if(!s_font || folio_power_shutdown_pending())return;
+    if(!s_font || folio_power_shutdown_pending() || (s_card_ready && !read_pico_sd_check_retained()))return;
     int64_t idle=s_last_activity;
     draw_lock(false);present(false);s_last_activity=idle;
 }
 static void suspend_device(bool shutdown) {
+    if(s_card_detaching || (s_card_ready && read_pico_sd_media_lost())){(void)handle_card_lost();return;}
     if(!stop_transfer()){s_suspend_pending=true;s_suspend_power_off=shutdown;return;}
     s_suspend_pending=false;s_online_wifi_setup=false;
     view_t wake_view=s_view;
@@ -848,9 +887,14 @@ static void suspend_device(bool shutdown) {
         uint16_t minutes=s_settings.auto_shutdown_enabled?s_settings.auto_shutdown_minutes:0;
         esp_err_t error=folio_power_lock_timed(&s_hw,
             FOLIO_LOCK_STYLE(&s_settings)==2?refresh_locked_time:NULL,NULL,minutes,&timed_out);
-        s_shake=(shake_gesture_t){0};s_shake_configured=false;s_next_shake_poll=0;
+        s_shake_armed=false;s_shake_configured=false;s_next_shake_poll=0;
         if(folio_power_shutdown_pending()){emergency_shutdown();return;}
         s_last_activity=esp_timer_get_time();
+        if(s_card_ready && !read_pico_sd_check_retained()){
+            (void)handle_card_lost();
+            if(error==ESP_OK && timed_out && !s_card_detaching)suspend_device(true);
+            return;
+        }
         if(error==ESP_OK && timed_out) {
             ESP_LOGI(TAG,"Light lock: auto shutdown after %u minutes",(unsigned)minutes);
             // Reuse the saved, rendered, unmounted shutdown path, never cut power here.
@@ -1317,6 +1361,13 @@ void app_main(void) {
             handle_power_event(event);
             if(event==FOLIO_POWER_SHUTDOWN_NOW || folio_power_shutdown_pending())continue;
         }
+        if(s_card_detaching || (s_card_ready && read_pico_sd_media_lost())) {
+            pressed=false;
+            if(!handle_card_lost() && online_active())refresh_online();
+            read_pico_epd_service();
+            vTaskDelay(pdMS_TO_TICKS(25));
+            continue;
+        }
         refresh_online();
         if(s_suspend_pending)suspend_device(s_suspend_power_off);
         folio_debug_poll();
@@ -1326,8 +1377,11 @@ void app_main(void) {
         if (pressed && now - press_time > 8000000) pressed = false;
         if (s_hw.touch_ready) {
             cst836u_touch_t touch = {0};
-            if (cst836u_read(s_hw.touch, &touch) == ESP_OK) {
-                if (touch.touched) {
+            if (read_ui_touch(&touch) == ESP_OK) {
+                if (s_ignore_until_release) {
+                    pressed = false;
+                    if (!touch.touched) s_ignore_until_release = false;
+                } else if (touch.touched) {
                     s_last_activity = now;
                     if (!pressed) { activity_track(s_view==VIEW_READING,true); start_x = touch.x; start_y = touch.y; press_time = now; cancelled = touch.count != 1; }
                     pressed = true;
@@ -1355,7 +1409,7 @@ void app_main(void) {
         if (folio_power_shutdown_pending()) continue;
         if (now >= next_card_poll) {
             next_card_poll = now + 2000000;
-            if(s_card_probe_pending && !online_active())refresh_card_probe();
+            if(!s_card_ready)refresh_card_probe();
             read_pico_sd_info_t info;
             if (s_card_ready && (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted)) {
                 // Stop volume-owning workers before releasing reader/card state.
@@ -1370,6 +1424,7 @@ void app_main(void) {
         uint32_t browser_utc;
         if(folio_network_take_utc(&browser_utc)) {bool saved=folio_power_set_time(browser_utc);setup_time_received(saved);if(!saved)ESP_LOGW(TAG,"PMU time could not be saved");}
         if(!pressed){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
+        if(!pressed && !s_ignore_until_release)refresh_library_covers();
         if (idle_lock_due(pressed)) suspend_device(false);
         read_pico_epd_service();
         // Short taps must be sampled down and up; slower polling loses them.

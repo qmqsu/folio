@@ -52,11 +52,17 @@ static void test_cache_and_layout(void) {
     path_for("embedded.epub",path);touch_book("embedded.epub");
     unsigned before=epub_calls;
     assert(folio_cover_draw(path,framebuffer,rect)); assert(folio_cover_draw(path,framebuffer,rect)); assert(epub_calls==before+1);
+    assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_DRAWN && epub_calls==before+1);
+    folio_cover_begin_shelf();
+    assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_UNCHECKED);
     touch_book("embedded.epub"); assert(folio_cover_draw(path,framebuffer,rect)); assert(epub_calls==before+2);
     path_for("duplicate.epub",path);touch_book("duplicate.epub");assert(folio_cover_draw(path,framebuffer,rect));
     unsigned images=0;for(unsigned i=0;i<COVER_IMAGES;++i)images+=s_images[i].pixels!=NULL;assert(images==1);
     path_for("absent.epub",path);touch_book("absent.epub");before=epub_calls;
     assert(!folio_cover_draw(path,framebuffer,rect));assert(!folio_cover_draw(path,framebuffer,rect));assert(epub_calls==before+1);
+    assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_ABSENT && epub_calls==before+1);
+    folio_cover_begin_shelf();
+    assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_UNCHECKED);
     copy_fixture("wide.png","absent.png");assert(folio_cover_draw(path,framebuffer,rect));assert(epub_calls==before+2);
     path_for("wide.txt",path);touch_book("wide.txt");
     memset(framebuffer,33,sizeof(framebuffer));assert(folio_cover_draw(path,framebuffer,rect));
@@ -71,6 +77,26 @@ static void test_cache_and_layout(void) {
     // A different book must not receive the prior book's cover or negative cache.
     path_for("unrelated.txt",path);touch_book("unrelated.txt");assert(!folio_cover_draw(path,framebuffer,rect));
     folio_cover_clear_cache();assert(!clipped && s_work_live==0);
+}
+static void test_scale_coordinates(void) {
+    uint8_t pixels[9*13];
+    for(size_t i=0;i<sizeof(pixels);++i)pixels[i]=(uint8_t)((i%16)*17);
+    cover_image_t image={.pixels=pixels,.width=9,.height=13};
+    const EpdRect rects[]={{19,21,48,72},{3,17,51,12},{7,5,12,51},{3,6,1,1},{0,0,160,240}};
+    for(unsigned k=0;k<sizeof(rects)/sizeof(rects[0]);++k)for(unsigned fill=0;fill<2;++fill) {
+        EpdRect r=rects[k];
+        int w=r.width,h=image.height*w/image.width;
+        if(fill?h<r.height:h>r.height){h=r.height;w=image.width*h/image.height;}
+        if(!w)w=1;if(!h)h=1;
+        int left=r.x+(r.width-w)/2,top=r.y+(r.height-h)/2;
+        cover_paint(&image,framebuffer,r,fill);
+        for(int y=r.y;y<r.y+r.height;++y)for(int x=r.x;x<r.x+r.width;++x) {
+            uint8_t expected=255;
+            if(x>=left && x<left+w && y>=top && y<top+h)
+                expected=pixels[((y-top)*image.height/h)*image.width+(x-left)*image.width/w];
+            assert(framebuffer[y*684+x]==expected);
+        }
+    }
 }
 static void test_wallpaper(void) {
     char path[1024];path_for("wallpaper.png",path);
@@ -113,6 +139,7 @@ int main(int argc,char**argv) {
     fail_allocations=1;assert(!cover_decode(bytes,size,&w,&h));fail_allocations=0;free(bytes);assert(s_work_live==0);
     assert(!cover_work_alloc(COVER_WORK_MAX+1));
     test_cache_and_layout();
+    test_scale_coordinates();
     test_wallpaper();
     // Deterministic corruption of the original PNG and JPEG under ASan/UBSan.
     const char* names[]={"rgba.png","large.jpg"};uint32_t random=0x12345678;

@@ -85,6 +85,7 @@ esp_err_t read_pico_get_ioe_status(read_pico_status_t* status);
 esp_err_t read_pico_get_ioe_status_full(read_pico_status_t* status);
 int read_pico_ioe_int_level(void);
 bool read_pico_sd_present(void);
+esp_err_t read_pico_sd_detect(bool* present);
 bool read_pico_rails_on(void);
 /// Drop the panel PMIC enable once the deferred power-off hold elapsed.
 void read_pico_epd_service(void);

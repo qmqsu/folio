@@ -15,6 +15,7 @@ static bool complete=true, fail_open=false, fail_write=false, fail_headers=false
 static int header_waits,header_calls,body_waits,body_wait_after,tls_error,tls_result,tls_flags;
 static int64_t open_delay;
 static std::vector<std::string> cookies;
+static std::string retry_after;
 int64_t esp_timer_get_time(){ return ticks; }
 int esp_crt_bundle_attach(void*) {return 0;}
 static int expected_connect_timeout=10000;
@@ -37,6 +38,10 @@ int esp_http_client_write(esp_http_client_handle_t,const char*,int n){return fai
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h){
  assert(h->config.timeout_ms>0&&h->config.timeout_ms<=3000);++header_calls;if(fail_headers)return -1;
  if(header_waits-- >0){ticks+=h->config.timeout_ms*1000LL;return -ESP_ERR_HTTP_EAGAIN;}
+ if(!retry_after.empty()){
+  esp_http_client_event_t e{HTTP_EVENT_ON_HEADER,h->config.user_data,"Retry-After",retry_after.c_str()};
+  assert(h->config.event_handler(&e)==0);
+ }
  for(const auto& cookie:cookies){esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,h->config.user_data,"Set-Cookie",cookie.c_str()}; if(h->config.event_handler(&event)!=0)return -1;}
  return known_length>=0?known_length:0;
 }
@@ -48,7 +53,7 @@ int esp_http_client_read(esp_http_client_handle_t h,char* p,int n){
  std::memcpy(p,payload.data()+h->cursor,take);h->cursor+=take;return static_cast<int>(take);
 }
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t h){return complete&&h->cursor==payload.size();}
-static void reset(){EspTransportDisconnect();fail_write=fail_headers=fail_read=fail_open_once=false;body_waits=body_wait_after=tls_error=tls_result=tls_flags=0;open_delay=0;header_waits=header_calls=0;payload="{\"ok\":true}";sent_cookie.clear();status=200;init_count=close_count=clean_count=read_count=opens=0;known_length=-1;ticks=read_delay=0;complete=true;fail_open=false;cookies.clear();}
+static void reset(){EspTransportDisconnect();fail_write=fail_headers=fail_read=fail_open_once=false;body_waits=body_wait_after=tls_error=tls_result=tls_flags=0;open_delay=0;header_waits=header_calls=0;payload="{\"ok\":true}";sent_cookie.clear();status=200;init_count=close_count=clean_count=read_count=opens=0;known_length=-1;ticks=read_delay=0;complete=true;fail_open=false;cookies.clear();retry_after.clear();}
 int main(){
  HttpRequest q;q.url="https://weread.qq.com/web/shelf/sync";q.method="GET";q.cookie="wr_vid=123; wr_skey=FIXTURE";
  reset();{HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::None&&r.body==payload&&r.sent&&clean_count==0&&close_count==0&&sent_cookie==q.cookie);}
@@ -83,12 +88,8 @@ int main(){
  // A fully consumed response reuses its handle, with missing cookies removed.
  reset();{HttpResponse first;EspTransport(q,&first,{},nullptr);assert(first.failure==ErrorCode::None);}
  q.cookie.clear();{HttpResponse next;EspTransport(q,&next,{},nullptr);assert(next.failure==ErrorCode::None&&init_count==1&&opens==2&&sent_cookie.empty());}
- // A stale GET reconnects once, while a possibly applied reading-time POST never does.
- fail_open_once=true;{HttpResponse next;EspTransport(q,&next,{},nullptr);assert(next.failure==ErrorCode::None&&init_count==2&&opens==4);}
- // Reconnection shares the original 15 s budget, including bounded final I/O.
- reset();{HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::None);}
- open_delay=9000000;fail_open_once=true;
- {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::Timeout&&ticks==15000000&&opens==3&&clean_count==2);}
+ // Even a stale read connection returns control without replaying the GET.
+ fail_open_once=true;{HttpResponse next;EspTransport(q,&next,{},nullptr);assert(next.failure!=ErrorCode::None&&init_count==1&&opens==3&&clean_count==1);}
  reset();open_delay=9500000;header_waits=3;
  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::Timeout&&ticks==15000000&&header_calls==2);}
  for(int phase=0;phase<5;++phase){
@@ -112,7 +113,10 @@ int main(){
  payload="\"psvts\":\"p_test\"";complete=false;
  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::Transport&&clean_count==1);}
  reset();status=401;payload="\"psvts\":\"p_test\",\"pclts\":\"pc_test\",\"token\":\"t_test\""+std::string(1000,'x');
- {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.status==401&&r.received_bytes==payload.size());}
+ {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.status==401&&r.received_bytes==0&&opens==1);}
+ reset();status=429;retry_after="Mon, 07 Dec 2026 14:01:59 GMT";
+ {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.status==429 && r.retry_after_utc==1796652119 && r.received_bytes==0 && opens==1);}
+ assert(RetryAfterUtc("90",1800000000)==1800000090 && RetryAfterUtc("bogus",1800000000)==0);
  reset();expected_connect_timeout=10000;
  Session session;strcpy(session.vid,"123");strcpy(session.skey,"fixture");
  Client client;assert(client.RestoreSession(session));

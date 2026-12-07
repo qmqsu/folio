@@ -32,6 +32,7 @@ static sdmmc_card_t* card;
 static int probe_state;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool media_invalidated;
+static unsigned media_epoch;
 static read_pico_sd_info_t cached_info;
 
 // 失效只影响快照，消费者释放句柄前不得卸载卡。/ Invalidation changes snapshots only; consumers must close handles before unmount.
@@ -45,18 +46,43 @@ static void observe_media_locked(bool present) {
     }
 }
 
+bool read_pico_sd_media_lost(void) {
+    portENTER_CRITICAL(&state_lock);
+    bool lost = media_invalidated;
+    portEXIT_CRITICAL(&state_lock);
+    return lost;
+}
+
+// CD is on the IO expander, so the SDMMC controller always sees a card.
+// Reject commands from old FAT handles until every owner has released them.
+static esp_err_t card_transaction(int slot, sdmmc_command_t* command) {
+    if (read_pico_sd_media_lost()) return ESP_ERR_NOT_FOUND;
+    esp_err_t err = sdmmc_host_do_transaction(slot, command);
+    esp_err_t status = err == ESP_OK ? command->error : err;
+    if (status == ESP_ERR_TIMEOUT || status == ESP_ERR_NOT_FOUND) {
+        portENTER_CRITICAL(&state_lock);
+        if (cached_info.mounted && probe_state == 2) {
+            media_invalidated = true;
+            observe_media_locked(cached_info.present);
+        }
+        portEXIT_CRITICAL(&state_lock);
+    }
+    return read_pico_sd_media_lost() ? ESP_ERR_NOT_FOUND : err;
+}
+
 static void publish_info(const read_pico_sd_info_t* info) {
-    bool present = read_pico_sd_present();
+    bool present;
+    bool detected = read_pico_sd_detect(&present) == ESP_OK;
     portENTER_CRITICAL(&state_lock);
     cached_info = *info;
-    observe_media_locked(present);
+    observe_media_locked(detected ? present : info->present);
     probe_state = 2;
     portEXIT_CRITICAL(&state_lock);
 }
 
 static void fill_info(read_pico_sd_info_t* info, esp_err_t mount_err) {
     memset(info, 0, sizeof(*info));
-    info->present = read_pico_sd_present();
+    info->present = true;  // Mount was attempted after a positive detect.
     info->error = mount_err;
     info->needs_format = info->present && mount_err == ESP_FAIL;
     if (mount_err != ESP_OK || card == NULL) return;
@@ -91,6 +117,7 @@ static esp_err_t mount_card(bool format_if_failed) {
     // / 1-bit only buys bandwidth by raising the clock. 20 MHz is too slow for
     // random small reads; 40 MHz holds on most cards.
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    host.do_transaction = card_transaction;
 
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 1;
@@ -113,14 +140,15 @@ static esp_err_t mount_card(bool format_if_failed) {
     esp_err_t err = esp_vfs_fat_sdmmc_mount(
         SD_MOUNT_POINT, &host, &slot, &mount_config, &card
     );
-    // 上电后首次时钟协商常超时，等卡就绪再挂一次。
-    // / First clock negotiate after power-up often times out; wait and remount.
-    if (err == ESP_ERR_TIMEOUT) {
+    // Retry marginal cards at standard speed; an automatic probe never formats.
+    if (!format_if_failed && (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_CRC ||
+                              err == ESP_ERR_INVALID_RESPONSE || err == ESP_FAIL)) {
         card = NULL;
         vTaskDelay(pdMS_TO_TICKS(200));
-        err = esp_vfs_fat_sdmmc_mount(
-            SD_MOUNT_POINT, &host, &slot, &mount_config, &card
-        );
+        if (!read_pico_sd_media_lost() && read_pico_sd_present()) {
+            host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+            err = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot, &mount_config, &card);
+        }
     }
     if (err != ESP_OK) {
         card = NULL;
@@ -142,9 +170,9 @@ static void close_card(void) {
 static void probe_task(void* arg) {
     (void)arg;
     read_pico_sd_info_t info = { 0 };
-    info.present = read_pico_sd_present();
-    if (!info.present) {
-        info.error = ESP_ERR_NOT_FOUND;
+    esp_err_t detect = read_pico_sd_detect(&info.present);
+    if (detect != ESP_OK || !info.present) {
+        info.error = detect == ESP_OK ? ESP_ERR_NOT_FOUND : detect;
         publish_info(&info);
         ESP_LOGI(TAG, "SD_CD absent, skip mount");
         vTaskDelete(NULL);
@@ -170,7 +198,9 @@ static void probe_task(void* arg) {
 }
 
 esp_err_t read_pico_sd_start_probe(void) {
-    bool present = read_pico_sd_present();
+    bool present;
+    esp_err_t detect = read_pico_sd_detect(&present);
+    if (detect != ESP_OK) return detect;
     portENTER_CRITICAL(&state_lock);
     observe_media_locked(present);
     esp_err_t err = ESP_OK;
@@ -185,6 +215,7 @@ esp_err_t read_pico_sd_start_probe(void) {
         memset(&cached_info, 0, sizeof(cached_info));
         cached_info.present = true;
         cached_info.error = ESP_ERR_NOT_FINISHED;
+        ++media_epoch;
         probe_state = 1;
     }
     bool start = err == ESP_OK && probe_state == 1;
@@ -205,34 +236,71 @@ esp_err_t read_pico_sd_start_probe(void) {
 
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info) {
     if (info == NULL) return ESP_ERR_INVALID_ARG;
-    bool present = read_pico_sd_present();
-    if (!present) {
+    portENTER_CRITICAL(&state_lock);
+    unsigned epoch = media_epoch;
+    bool debounce = cached_info.mounted || probe_state == 1;
+    portEXIT_CRITICAL(&state_lock);
+    bool present = false;
+    esp_err_t detect = read_pico_sd_detect(&present);
+    if (detect == ESP_OK && !present) {
         /* Card detect is an I2C read through the IO expander. One failed read
          * must not look like a removed card: re-probe before invalidating a
          * mounted card, which otherwise empties the shelf and jumps to HOME. */
-        portENTER_CRITICAL(&state_lock);
-        bool mounted = cached_info.mounted || probe_state == 2;
-        portEXIT_CRITICAL(&state_lock);
-        for (int attempt = 0; mounted && !present && attempt < 2; ++attempt) {
+        for (int attempt = 0; debounce && !present && detect == ESP_OK && attempt < 2; ++attempt) {
             vTaskDelay(pdMS_TO_TICKS(15));
-            present = read_pico_sd_present();
+            detect = read_pico_sd_detect(&present);
         }
     }
     portENTER_CRITICAL(&state_lock);
-    observe_media_locked(present);
+    if (epoch != media_epoch) {
+        present = cached_info.present;
+        detect = ESP_OK;
+    } else if (detect == ESP_OK) observe_media_locked(present);
+    else present = cached_info.present;
     *info = cached_info;
-    esp_err_t err = !present || media_invalidated ? info->error :
+    esp_err_t err = detect != ESP_OK && !info->mounted && probe_state != 1 ? detect :
+        !present || media_invalidated ? info->error :
         probe_state == 0 ? ESP_ERR_INVALID_STATE :
         probe_state == 1 ? ESP_ERR_NOT_FINISHED : info->error;
     portEXIT_CRITICAL(&state_lock);
     return err;
 }
 
+static void detect_task(void* arg) {
+    (void)arg;
+    for (;;) {
+        portENTER_CRITICAL(&state_lock);
+        bool watching = !media_invalidated && (cached_info.mounted || probe_state == 1);
+        portEXIT_CRITICAL(&state_lock);
+        if (watching) {
+            read_pico_sd_info_t info;
+            (void)read_pico_sd_get_info(&info);
+        }
+        vTaskDelay(pdMS_TO_TICKS(watching ? 50 : 200));
+    }
+}
+
+esp_err_t read_pico_sd_start_monitor(void) {
+    return xTaskCreate(detect_task, "sd_detect", 3072, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+bool read_pico_sd_check_retained(void) {
+    // Called by the UI with network workers stopped, before reusing any handles.
+    read_pico_sd_info_t info;
+    if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted || !card) return false;
+    if (sdmmc_get_status(card) == ESP_OK && !read_pico_sd_media_lost()) return true;
+    portENTER_CRITICAL(&state_lock);
+    media_invalidated = true;
+    observe_media_locked(cached_info.present);
+    portEXIT_CRITICAL(&state_lock);
+    return false;
+}
+
 // 驱动操作期间占用忙状态，不在临界区执行 I/O。/ Reserve busy state across driver I/O outside the critical section.
 static bool begin_operation(void) {
     portENTER_CRITICAL(&state_lock);
     bool ready = probe_state != 1;
-    if (ready) probe_state = 1;
+    if (ready) { ++media_epoch; probe_state = 1; }
     portEXIT_CRITICAL(&state_lock);
     return ready;
 }
@@ -243,6 +311,7 @@ esp_err_t read_pico_sd_remount(void) {
     portENTER_CRITICAL(&state_lock);
     memset(&cached_info, 0, sizeof(cached_info));
     media_invalidated = false;
+    ++media_epoch;
     probe_state = 0;
     portEXIT_CRITICAL(&state_lock);
     return read_pico_sd_start_probe();
@@ -251,8 +320,12 @@ esp_err_t read_pico_sd_remount(void) {
 esp_err_t read_pico_sd_sync(void) {
     if (!begin_operation()) return ESP_ERR_NOT_FINISHED;
     close_card();
-    read_pico_sd_info_t info = { .error = ESP_ERR_INVALID_STATE };
-    publish_info(&info);
+    portENTER_CRITICAL(&state_lock);
+    ++media_epoch;
+    media_invalidated = false;
+    cached_info = (read_pico_sd_info_t){ .error = ESP_ERR_INVALID_STATE };
+    probe_state = 2;
+    portEXIT_CRITICAL(&state_lock);
     return ESP_OK;
 }
 
@@ -262,11 +335,19 @@ esp_err_t read_pico_sd_format(void) {
     portENTER_CRITICAL(&state_lock);
     bool invalid = media_invalidated;
     bool busy = probe_state == 1;
-    if (!invalid && !busy) probe_state = 1;
+    if (!invalid && !busy) { ++media_epoch; probe_state = 1; }
     portEXIT_CRITICAL(&state_lock);
     if (invalid) return current.present ? ESP_ERR_INVALID_STATE : ESP_ERR_NOT_FOUND;
     if (busy) return ESP_ERR_NOT_FINISHED;
-    if (!read_pico_sd_present()) {
+    bool present;
+    esp_err_t detect = read_pico_sd_detect(&present);
+    if (detect != ESP_OK) {
+        portENTER_CRITICAL(&state_lock);
+        probe_state = 2;
+        portEXIT_CRITICAL(&state_lock);
+        return detect;
+    }
+    if (!present) {
         read_pico_sd_info_t info = { .error = ESP_ERR_NOT_FOUND };
         publish_info(&info);
         return ESP_ERR_NOT_FOUND;

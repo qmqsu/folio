@@ -1,4 +1,5 @@
 #include "folio_jpeg.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef ESP_PLATFORM
@@ -35,6 +36,8 @@ static size_t input(JDEC *decoder, uint8_t *out, size_t size) {
 
 static int output(JDEC *decoder, void *block, JRECT *rect) {
     fit_t *f = decoder->device;
+    extern bool folio_io_cancelled(void);
+    if(rect->left==0 && folio_io_cancelled())return 0;
 #ifdef ESP_PLATFORM
     if (xTaskGetTickCount() - f->last_yield >= pdMS_TO_TICKS(80)) {
         vTaskDelay(1);

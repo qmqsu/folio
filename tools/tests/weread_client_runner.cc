@@ -3,6 +3,7 @@
 #include "vendor/cjson/cJSON.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -143,15 +144,17 @@ int main(int argc, char** argv) {
     assert(c.FetchProgress("book1",&p,&e)&&!p.has_offset&&p.has_reading_time&&p.reading_seconds==0);
     for (const char* split : {
         R"({"bookId":"book1","readingTime":31,"book":{"chapterUid":"c1","chapterOffset":12}})",
-        R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","readingTime":31}})"}) {
+        R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","readingTime":31}})",
+        R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","recordReadingTime":31}})"}) {
         m.reset({{"getProgress",split}});
         assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12&&p.reading_seconds==31);
+        assert(p.time_from_record==(std::strstr(split,"recordReadingTime")!=nullptr));
     }
     for (const char* unbound : {R"({"readingTime":123})",R"({"data":{"bookId":"other","book":{"readingTime":123,"chapterUid":"c1","chapterOffset":12}}})"}) {
         m.reset({{"getProgress",unbound}});assert(!c.FetchProgress("book1",&p,&e));
     }
-    m.reset({{"getProgress",progress0},{"/web/reader/",tokens},{"/web/book/read","{\"succ\":1}"},{"/web/book/read","{\"succ\":1}"},{"getProgress",progress12}});
-    assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed && m.index==5 && m.posts.size()==2);
+    m.reset({{"getProgress",progress0},{"/web/reader/",tokens},{"/web/book/read","{\"succ\":1}"},{"getProgress",progress12}});
+    assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed && m.index==4 && m.posts.size()==1);
     for (const auto& body:m.posts) {
         assert(body.find("\"rt\"")==std::string::npos);
         cJSON* j=cJSON_Parse(body.c_str()); assert(j); std::vector<std::pair<std::string,std::string>> params;
@@ -161,6 +164,12 @@ int main(int argc, char** argv) {
     m.reset({{"getProgress",progress12}}); assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed&&m.posts.empty());
     c.Disconnect();m.reset({{"getProgress",progress0},{"/web/reader/",tokens},{"/web/book/read","",200,ErrorCode::Timeout,true},{"getProgress",progress12}});
     assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed&&m.posts.size()==1);
+    for (int status : {401,403,429}) {
+        m.reset({{"getProgress",progress0},{"/web/book/read","",status}});
+        assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Rejected && e.http_status==status && m.index==2);
+        m.reset({{"getProgress",progress0},{"/web/book/read","{\"succ\":1}"},{"getProgress","",status}});
+        assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Unknown && e.http_status==status && m.posts.size()==1);
+    }
     // Position validation already fetched this book's tokens. A time upload
     // reuses them and performs exactly one POST, without another reader GET.
     m.reset({{"/web/book/read","{\"succ\":1}"}});
@@ -186,15 +195,12 @@ int main(int argc, char** argv) {
         assert(content.xhtml==!txt && content.bytes==load(dir+(txt?"/plain":"/xhtml")));
     }
     for(auto failure:{ErrorCode::Connection,ErrorCode::NameResolution,ErrorCode::Timeout,ErrorCode::Transport}) {
-        c.Disconnect();m.reset({{"/web/reader/","",0,failure},{"/web/reader/",tokens},{"/e_0",load(dir+"/x0")},{"/e_1",load(dir+"/x1")},{"/e_3",load(dir+"/x2")}});
-        assert(c.FetchChapter("book1",ch,&content,&e)&&m.index==5&&e.code==ErrorCode::None);
-        c.Disconnect();m.reset({{"/web/reader/","",0,failure},{"/web/reader/","",0,failure}});
-        assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==2&&e.code==failure);
+        c.Disconnect();m.reset({{"/web/reader/","",0,failure}});
+        assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==1&&e.code==failure);
     }
     c.Disconnect();m.reset({{"/web/reader/","",0,ErrorCode::Certificate}});
     assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==1&&e.code==ErrorCode::Certificate);
-    // The token GET and its retry share one minute; never start a new request
-    // after the operation budget expired, even if the caller allows retries.
+    // A token lookup has one deadline and generates a single request.
     c.Disconnect();m.reset({{"/web/reader/","",0,ErrorCode::Timeout,true,{},60000}});
     assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==1&&e.code==ErrorCode::Timeout);
     // Completed shards retain their bytes, but the entire chapter is bounded.
@@ -204,8 +210,8 @@ int main(int argc, char** argv) {
         {"/e_3",load(dir+"/x2"),200,ErrorCode::None,true,{},20000}});
     assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==4&&e.code==ErrorCode::Timeout&&content.bytes.empty());
     assert(mock_milliseconds==120000 && m.timeouts==std::vector<uint32_t>({60000,60000,40000,10000}));
-    c.Disconnect();m.reset({{"/web/reader/",tokens},{"/e_0","",0,ErrorCode::Timeout},{"/e_0","",0,ErrorCode::Timeout}});
-    assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==3&&e.code==ErrorCode::Timeout);
+    c.Disconnect();m.reset({{"/web/reader/",tokens},{"/e_0","",0,ErrorCode::Timeout}});
+    assert(!c.FetchChapter("book1",ch,&content,&e)&&m.index==2&&e.code==ErrorCode::Timeout);
     c.Disconnect(); m.reset({{"/web/reader/",tokens},{"/e_0",std::string("PK\003\004",4)}}); assert(!c.FetchChapter("book1",ch,&content,&e)&&e.code==ErrorCode::Unsupported);
     c.Disconnect(); m.reset({{"/web/reader/",tokens},{"/e_0","{\"errcode\":-2012}"}}); assert(!c.FetchChapter("book1",ch,&content,&e)&&e.code==ErrorCode::SessionExpired);
     std::vector<std::string> broken={load(dir+"/x0"),load(dir+"/x1"),load(dir+"/x2")}; broken[1][33]^=1;

@@ -64,7 +64,7 @@ static void test_online_install_faults_isolated(void) {
             tap_rect(done_rect());assert(s_online_confirm);tap_rect(done_rect());
             assert(!mock_online.busy && !s_online_install_owned && !s_online_confirm);
             assert(online_installs==installs+(mode==0?1:0));
-            assert(card_sync_calls==syncs && restart_calls==restarts);
+            assert(card_sync_calls==syncs+(mode==2) && restart_calls==restarts);
             if(mode==0 || mode>=4)assert(s_font && s_activity && s_catalog);
             if(mode==2)assert(!s_card_ready && !s_activity && !s_catalog);
             if(mode==3)assert(s_reader && s_view==VIEW_ERROR);
@@ -275,10 +275,14 @@ static void test_online_update_ui(const char* directory,const char* font_path) {
     assert(s_view==VIEW_OFF_CONFIRM && mock_online_cancel && !s_suspend_pending);
     online_mock_finish(FOLIO_ONLINE_CANCELLED,"检查已取消。");assert(s_view==VIEW_OFF_CONFIRM && voluntary_off_calls==off);
     go_back();assert(s_view==VIEW_UPDATE && voluntary_off_calls==off);
-    online_mock_check();fallback=s_font;assert(!handle_card_lost());
-    assert(s_online_card_lost && mock_online.busy && s_font==fallback && !online_card_ready(NULL));
+    online_mock_check();fallback=s_font;syncs=card_sync_calls;
+    mock_media_lost=true;
+    assert(!online_card_ready(NULL));
+    assert(!handle_card_lost());
+    assert(s_online_card_lost && mock_online.busy && s_font==fallback && !online_card_ready(NULL) && card_sync_calls==syncs);
     online_mock_finish(FOLIO_ONLINE_CANCELLED,"TF 卡不可用。");
-    assert(!s_card_ready && !s_online_card_lost && s_view==VIEW_UPDATE && !online_active());
+    assert(!s_card_ready && !s_online_card_lost && s_view==VIEW_UPDATE && !online_active() && card_sync_calls==syncs+1);
+    mock_media_lost=false;
     save_pgm(directory,"205-online-card-lost-ui-mock");
     load_card(false,false);assert(s_card_ready && s_font);
     // Successful OTA is mocked, but actual UI close/sync/reboot ordering is tested.

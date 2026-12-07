@@ -1,6 +1,7 @@
 // Protocol portions adapted from danleegle/wxBook, MIT (LICENSE.wxBook).
-// Position enter/report sequencing independently follows CrossMux author docs/source.
+// Position reporting is followed by one independent readback.
 #include "folio_weread_client.h"
+#include "../../folio_clock.h"
 #include "folio_weread_crypto.h"
 #include "vendor/cjson/cJSON.h"
 #include <algorithm>
@@ -22,6 +23,29 @@ namespace folio::weread {
 #ifdef FOLIO_WEREAD_TEST_CLOCK
 uint64_t TestMonotonicMilliseconds();
 #endif
+// Retry-After accepts delay-seconds or a GMT HTTP-date.
+uint32_t RetryAfterUtc(const char* value, int64_t now) noexcept {
+    if (!value || !*value || strnlen(value, 64) >= 64) return 0;
+    if (std::strspn(value, "0123456789") == std::strlen(value)) {
+        uint64_t end = std::max<int64_t>(0, now);
+        uint64_t delay = 0;
+        for (const char* p = value; *p; ++p)
+            delay = std::min<uint64_t>(UINT32_MAX, delay * 10 + (*p - '0'));
+        return static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, end + delay));
+    }
+    std::tm date{};
+    char month[4]{};
+    int year = 0, consumed = 0;
+    if (std::sscanf(value, "%*3[A-Za-z], %2d %3[A-Za-z] %4d %2d:%2d:%2d GMT%n",
+            &date.tm_mday, month, &year, &date.tm_hour, &date.tm_min, &date.tm_sec, &consumed) != 6 ||
+        !consumed || value[consumed] || date.tm_sec < 0 || date.tm_sec > 59) return 0;
+    constexpr const char* months[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    while (date.tm_mon < 12 && std::strcmp(months[date.tm_mon], month)) ++date.tm_mon;
+    date.tm_year = year - 1900;
+    uint32_t utc = 0;
+    if (!folio_clock_to_utc(&date, 0, &utc)) return 0;
+    return utc + static_cast<uint32_t>(date.tm_sec);
+}
 namespace {
 constexpr char kHost[] = "https://weread.qq.com";
 constexpr char kUa[] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -123,6 +147,12 @@ bool server_ok(cJSON* j, Error* e) {
                 code == -2012 ? "登录已过期，请重新扫码" : "服务端拒绝访问，可能需要购买或授权", 0, code);
 }
 bool response_ok(const HttpResponse& r, Error* e) {
+    if (r.status == 401) return fail(e, ErrorCode::SessionExpired, "登录已过期，请重新扫码", r.status);
+    if (r.status == 403 || r.status == 429) {
+        fail(e, ErrorCode::Permission, r.status == 429 ? "微信读书已限制请求频率" : "微信读书已拒绝访问", r.status);
+        if (e) e->retry_after_utc = r.retry_after_utc;
+        return false;
+    }
     if (r.failure != ErrorCode::None) {
         if(r.failure==ErrorCode::Transport || r.failure==ErrorCode::Timeout){
             const char* phase=r.phase==RequestPhase::Connect?"安全连接未完成":
@@ -148,8 +178,6 @@ bool response_ok(const HttpResponse& r, Error* e) {
         return fail(e, r.failure, msg, r.status);
     }
     if (r.status >= 200 && r.status < 300) return true;
-    if (r.status == 401) return fail(e, ErrorCode::SessionExpired, "登录已过期，请重新扫码", r.status);
-    if (r.status == 403) return fail(e, ErrorCode::Permission, "无权读取，请检查书籍授权", r.status);
     if (r.status >= 300 && r.status < 400) return fail(e, ErrorCode::Http, "服务器要求跳转，已停止请求", r.status);
     return fail(e, ErrorCode::Http, "微信读书请求失败", r.status);
 }
@@ -195,8 +223,10 @@ bool progress(cJSON* item, const std::string& id, bool parent_matches, Progress*
     p.has_offset = safe_id(p.chapter_uid) && number(field(item, "chapterOffset"), &p.chapter_offset);
     number(field(item, "updateTime"), &p.update_time);
     p.has_reading_time = number(field(item, "readingTime"), &p.reading_seconds);
-    if (!p.has_reading_time)
-        p.has_reading_time = number(field(item, "recordReadingTime"), &p.reading_seconds);
+    if (!p.has_reading_time) {
+        p.time_from_record = number(field(item, "recordReadingTime"), &p.reading_seconds);
+        p.has_reading_time = p.time_from_record;
+    }
     if (!p.has_offset && !(p.has_reading_time && (got == id || parent_matches))) return false;
     cJSON* percent = field(item, "progress");
     if (cJSON_IsNumber(percent) && std::isfinite(percent->valuedouble) && percent->valuedouble >= 0 && percent->valuedouble <= 100)
@@ -471,7 +501,7 @@ bool Client::FetchShelf(ShelfSink& sink, std::vector<uint16_t>* order, Error* e)
     if (!LoggedIn()) return fail(e, ErrorCode::NotLoggedIn, "请先扫码登录微信读书");
     ShelfStream stream(sink);
     auto r = Request("GET", "/web/shelf/sync", {}, kHost, e, false, 180000, &stream);
-    if (r.failure == ErrorCode::Limit) return fail(e, r.failure, "书架超过容量（1 万本、32 MiB 或单项 64 KiB）");
+    if (r.status < 400 && r.failure == ErrorCode::Limit) return fail(e, r.failure, "书架超过容量（1 万本、32 MiB 或单项 64 KiB）");
     if (!response_ok(r, e)) return false;
     return stream.finish(order, e);
 } WR_CATCH_BOOL(e) }
@@ -533,17 +563,8 @@ bool Client::PollQrLogin(const QrSession& qr, const std::string& otp, QrState* s
     if (logic == "NEED_OTP") *state = QrState::NeedOtp;
     else if (logic == "OTP_NOT_MATCH") *state = QrState::OtpMismatch;
     else if (logic == "LOGIN_TIMEOUT" || logic == "OTP_EXPIRED") { *state = QrState::Expired; Logout(); }
-    else if (!logic.empty()) return fail(e, ErrorCode::Permission, "扫码登录被拒绝，请重新获取二维码");
+    else if (!logic.empty()) return fail(e, ErrorCode::AccessDenied, "扫码登录被拒绝，请先核查账号");
     return true;
-} WR_CATCH_BOOL(e) }
-bool Client::RenewSession(Error* e) noexcept { try {
-    clear(e); if (!LoggedIn()) return fail(e, ErrorCode::NotLoggedIn, "请先扫码登录微信读书");
-    auto r = Request("POST", "/web/login/renewal", "{\"rq\":\"%2Fweb%2Fbook%2Fread\",\"ql\":false}", std::string(kHost) + "/web/", e);
-    if (!response_ok(r, e)) return false;
-    auto j = parse(r.body); if (!j || !server_ok(j.get(), e)) return j ? false : fail(e, ErrorCode::Malformed, "登录续期响应无效");
-    uint32_t succ = 0; number(field(j.get(), "succ"), &succ);
-    if (succ != 1) return fail(e, ErrorCode::SessionExpired, "登录续期失败，请重新扫码");
-    Disconnect(); return true;
 } WR_CATCH_BOOL(e) }
 bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Error* e) noexcept { try {
     clear(e); if (!out) return fail(e, ErrorCode::InvalidArgument, "目录参数无效"); out->clear(); if (!Ready(id, e)) return false;
@@ -581,12 +602,6 @@ bool Client::ReaderTokens(const std::string& id, const std::string& chapter, std
     wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
     RequestBudget budget(std::min<uint32_t>(budget_ms,60000));
     auto r = Request("GET", referer->substr(sizeof(kHost) - 1), {}, *referer, e, true,budget.remaining());
-    // The reader-page GET retries once; read/time writes are never replayed.
-    if (!response_ok(r,e) && !cancelled_() &&
-        (r.failure==ErrorCode::Connection || r.failure==ErrorCode::NameResolution ||
-         r.failure==ErrorCode::Timeout || r.failure==ErrorCode::Transport)) {
-        clear(e);r=Request("GET",referer->substr(sizeof(kHost)-1),{},*referer,e,true,budget.remaining());
-    }
     if (!response_ok(r, e)) return false;
     if (!ExtractReaderField(r.body, "psvts", &psvts_)) return fail(e, ErrorCode::Permission, "阅读令牌缺失，请检查登录和书籍授权");
     ExtractReaderField(r.body, "pclts", &pclts_);
@@ -626,20 +641,12 @@ bool Client::FetchChapter(const std::string& id, const Chapter& chapter, Chapter
     clear(e); if (!out) return fail(e, ErrorCode::InvalidArgument, "章节参数无效"); *out = {};
     if (!Ready(id, e) || !clock_ready(e)) return false;
     if (!safe_id(chapter.uid)) return fail(e, ErrorCode::InvalidArgument, "章节编号无效");
-    // One chapter has a single budget across token acquisition, shards and retries.
+    // One chapter has a single budget across token acquisition and shards.
     RequestBudget budget(120000);
     std::string referer; if (!ReaderTokens(id, chapter.uid, &referer, e,budget.remaining())) return false;
     auto fetch = [&](const char* endpoint) {
         auto params = crypto::ContentParams(id, chapter.uid, psvts_, static_cast<uint32_t>(std::time(nullptr)), random_value());
-        auto response=Request("POST", endpoint, params_json(params), referer, e,false,budget.remaining());
-        // These four chapter endpoints only retrieve content. Retry the failed
-        // shard once, retaining earlier shards; never replay read/time writes.
-        if(!cancelled_() && (response.failure==ErrorCode::Transport || response.failure==ErrorCode::Timeout ||
-            response.failure==ErrorCode::Connection || response.failure==ErrorCode::NameResolution)){
-            clear(e);params=crypto::ContentParams(id,chapter.uid,psvts_,static_cast<uint32_t>(std::time(nullptr)),random_value());
-            response=Request("POST",endpoint,params_json(params),referer,e,false,budget.remaining());
-        }
-        return response;
+        return Request("POST", endpoint, params_json(params), referer, e, false, budget.remaining());
     };
     auto first = fetch("/web/book/chapter/e_0");
     if (!response_ok(first, e)) return false;
@@ -704,6 +711,7 @@ bool Client::FetchProgress(const std::string& id, Progress* out, Error* e) noexc
         if (!precise.has_reading_time && time_only.has_reading_time) {
             precise.has_reading_time = true;
             precise.reading_seconds = time_only.reading_seconds;
+            precise.time_from_record = time_only.time_from_record;
         }
         *out = std::move(precise);
         return true;
@@ -747,7 +755,7 @@ Submission Client::SendRead(const std::string& id, const Chapter& chapter, uint3
         possible = true;
         auto r = Request("POST", "/web/book/read", body, referer, e);
         if (!response_ok(r, e)) {
-            if (!r.sent || (r.failure == ErrorCode::None && r.status >= 400 && r.status < 500)) return Submission::Rejected;
+            if (!r.sent || (r.status >= 400 && r.status < 500)) return Submission::Rejected;
             fail(e, ErrorCode::Uncertain, "提交结果未知，请勿重复上传时长", r.status); return Submission::Unknown;
         }
         auto j = parse(r.body);
@@ -779,14 +787,16 @@ Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32
             return Submission::Rejected;
         }
         if (before.chapter_uid == c.uid && before.has_offset && before.chapter_offset == offset) { *readback = std::move(before); return Submission::Confirmed; }
-        // Reuse the recently validated book token. Renewal/logout and the
+        // Reuse the recently validated book token. Logout and the
         // bounded token lifetime invalidate it; uploads themselves do not.
         started = true;
-        const Submission enter = SendRead(id, c, offset, percent, -1, initialize, e);
-        if (enter == Submission::Rejected) return enter;
-        if (!initialize && enter == Submission::Confirmed) SendRead(id, c, offset, percent, -1, true, e);
-        // Even an uncertain POST can have committed. Reconcile once with a GET, not another POST.
-        if (FetchProgress(id, readback, e) && readback->has_offset && readback->chapter_uid == c.uid && readback->chapter_offset == offset) { clear(e); return Submission::Confirmed; }
+        const Submission write = SendRead(id, c, offset, percent, -1, true, e);
+        if (write == Submission::Rejected) return write;
+        // One readback can reconcile a lost acknowledgement without replaying a write.
+        if (!FetchProgress(id, readback, e)) return Submission::Unknown;
+        if (readback->has_offset && readback->chapter_uid == c.uid && readback->chapter_offset == offset) {
+            clear(e); return Submission::Confirmed;
+        }
         fail(e, ErrorCode::Uncertain, "云端位置尚未确认，请重新检查远端位置"); return Submission::Unknown;
     } catch (const std::bad_alloc&) { fail(e, started ? ErrorCode::Uncertain : ErrorCode::NoMemory, started ? "内存不足，位置提交结果未知" : "运行内存不足"); }
     catch (...) { fail(e, started ? ErrorCode::Uncertain : ErrorCode::Malformed, "位置同步未完成"); }

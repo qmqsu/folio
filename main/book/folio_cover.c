@@ -37,7 +37,11 @@ static bool cover_cancelled(void) {
 }
 static void cover_yield(void) {
 #ifdef ESP_PLATFORM
-    vTaskDelay(1);
+    static _Thread_local TickType_t last;
+    if ((TickType_t)(xTaskGetTickCount() - last) >= pdMS_TO_TICKS(16)) {
+        vTaskDelay(1);
+        last = xTaskGetTickCount();
+    }
 #endif
 }
 static bool cover_jpeg_cancelled(void) {
@@ -153,7 +157,7 @@ typedef struct {
     char path[COVER_PATH];
     uint64_t stamp, age;
     cover_image_t* image;
-    bool used;
+    bool used, shelf_checked;
 } cover_book_t;
 static cover_book_t s_books[COVER_BOOKS];
 static cover_image_t s_images[COVER_IMAGES];
@@ -424,7 +428,7 @@ static cover_image_t* cover_load(const char* path) {
         free(source);
     }
     const char* extensions[] = {".jpg", ".jpeg", ".png"}; char sidecar[COVER_PATH];
-    for (unsigned i = 0; !pixels && i < 3; ++i) if (cover_sidecar(path, extensions[i], sidecar)) {
+    for (unsigned i = 0; !pixels && i < 3 && !cover_cancelled(); ++i) if (cover_sidecar(path, extensions[i], sidecar)) {
         source = cover_read(sidecar, &size);
         if (source) pixels = cover_decode(source, size, &w, &h);
         free(source);
@@ -456,27 +460,46 @@ bool folio_cover_draw_bytes(const uint8_t* source,size_t size,uint8_t* framebuff
     cover_image_t image={.pixels=pixels,.width=w,.height=h};
     cover_paint(&image,framebuffer,rect,true);free(pixels);return true;
 }
-bool folio_cover_draw(const char* path, uint8_t* framebuffer, EpdRect rect) {
-    if(!cover_rect_valid(path,framebuffer,rect))return false;
-    uint64_t stamp = cover_stamp(path);
-    cover_book_t* book = NULL; cover_book_t* oldest = &s_books[0];
+static cover_book_t* cover_slot(const char* path) {
+    cover_book_t* oldest = &s_books[0];
     for (unsigned i = 0; i < COVER_BOOKS; ++i) {
         cover_book_t* candidate = &s_books[i];
-        if (candidate->used && !strcmp(candidate->path, path)) { book = candidate; break; }
+        if (candidate->used && !strcmp(candidate->path, path)) return candidate;
         if (!candidate->used || (oldest->used && candidate->age < oldest->age)) oldest = candidate;
     }
-    if (!book || book->stamp != stamp) {
-        if (!book) book = oldest;
+    return oldest;
+}
+void folio_cover_begin_shelf(void) {
+    for (unsigned i=0; i<COVER_BOOKS; ++i) s_books[i].shelf_checked=false;
+}
+bool folio_cover_prepare(const char* path) {
+    if (!path || !*path || strlen(path)>=COVER_PATH || cover_cancelled()) return false;
+    uint64_t stamp = cover_stamp(path);
+    cover_book_t* book = cover_slot(path);
+    if (!book->used || strcmp(book->path,path) || book->stamp != stamp) {
         cover_image_t* image = cover_load(path);
+        if (!image && cover_cancelled()) return false;
         *book = (cover_book_t){.stamp = stamp, .image = image, .used = true};
         memcpy(book->path, path, strlen(path) + 1);
     }
+    book->shelf_checked=true;
     book->age = ++s_age;
-    cover_image_t* image = book->image;
-    if (!image) return false;
-    image->age = s_age;
-    cover_paint(image,framebuffer,rect,false);
-    return true;
+    if (book->image) book->image->age=s_age;
+    return book->image!=NULL;
+}
+folio_cover_result_t folio_cover_draw_cached(const char* path,uint8_t* framebuffer,EpdRect rect) {
+    if (!cover_rect_valid(path,framebuffer,rect)) return FOLIO_COVER_ABSENT;
+    cover_book_t* book=cover_slot(path);
+    if (!book->used || !book->shelf_checked || strcmp(book->path,path)) return FOLIO_COVER_UNCHECKED;
+    book->age=++s_age;
+    if (!book->image) return FOLIO_COVER_ABSENT;
+    book->image->age=s_age;
+    cover_paint(book->image,framebuffer,rect,false);
+    return FOLIO_COVER_DRAWN;
+}
+bool folio_cover_draw(const char* path, uint8_t* framebuffer, EpdRect rect) {
+    return cover_rect_valid(path,framebuffer,rect) && folio_cover_prepare(path) &&
+        folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_DRAWN;
 }
 static void cover_paint(const cover_image_t* image,uint8_t* framebuffer,EpdRect rect,bool fill) {
     unsigned w = (unsigned)rect.width, h = (unsigned)((uint64_t)image->height * w / image->width);
@@ -485,17 +508,25 @@ static void cover_paint(const cover_image_t* image,uint8_t* framebuffer,EpdRect 
     if (!h) h = 1;
     int left = rect.x + (rect.width - (int)w) / 2, top = rect.y + (rect.height - (int)h) / 2;
     static const uint8_t bayer[4][4] = {{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
-    for (int y = rect.y; y < rect.y + rect.height; ++y) for (int x = rect.x; x < rect.x + rect.width; ++x) {
-        unsigned gray = 255;
-        if (x >= left && x < left + (int)w && y >= top && y < top + (int)h) {
-            unsigned sx = (unsigned)((uint64_t)(x - left) * image->width / w);
-            unsigned sy = (unsigned)((uint64_t)(y - top) * image->height / h);
-            gray = image->pixels[(size_t)sy * image->width + sx];
-            unsigned level = gray / 17, remainder = gray % 17;
-            if (level < 15 && remainder * 16 > (unsigned)bayer[y & 3][x & 3] * 17 + 8) ++level;
-            gray = level * 17;
+    uint64_t offset = rect.x > left ? (uint64_t)(rect.x-left)*image->width : 0;
+    unsigned first = offset/w, phase = offset%w, step = image->width/w, extra = image->width%w;
+    for (int y = rect.y; y < rect.y + rect.height; ++y) {
+        const uint8_t* row = NULL;
+        if (y >= top && y < top+(int)h)
+            row = image->pixels + (size_t)((uint64_t)(y-top)*image->height/h)*image->width;
+        unsigned sx=first, fraction=phase;
+        for (int x = rect.x; x < rect.x + rect.width; ++x) {
+            unsigned gray = 255;
+            if (row && x >= left && x < left+(int)w) {
+                gray = row[sx];
+                unsigned level=gray/17, remainder=gray%17;
+                if(level<15 && remainder*16>(unsigned)bayer[y&3][x&3]*17+8)++level;
+                gray=level*17;
+                sx+=step; fraction+=extra;
+                if(fraction>=w){fraction-=w;++sx;}
+            }
+            epd_draw_pixel(x,y,(uint8_t)gray,framebuffer);
         }
-        epd_draw_pixel(x, y, (uint8_t)gray, framebuffer);
     }
 }
 

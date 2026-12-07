@@ -8,6 +8,8 @@ typedef struct {
     esp_err_t error;
 } read_pico_sd_info_t;
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info);
+bool read_pico_sd_media_lost(void);
+bool read_pico_sd_check_retained(void);
 esp_err_t read_pico_sd_remount(void);
 esp_err_t read_pico_sd_sync(void);
 esp_err_t read_pico_sd_format(void);

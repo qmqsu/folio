@@ -252,7 +252,7 @@ static void pager(size_t page,size_t count,size_t per_page) {
     char value[40]; snprintf(value,sizeof(value),"%u / %u",(unsigned)page+1,(unsigned)pages);
     centered_in((EpdRect){208,1096,268,96},26,MUTED,value);
 }
-static void present_frame(bool full, bool clear_panel) {
+static void present_frame_area(bool full, bool clear_panel, const EpdRect* area) {
     static unsigned partial_updates;
     unsigned refresh_every=s_settings.refresh_every ? s_settings.refresh_every : 8;
     if(!full && partial_updates+1>=refresh_every)full=true;
@@ -261,12 +261,14 @@ static void present_frame(bool full, bool clear_panel) {
     if(clear_panel) epd_clear();
     if(clear_panel || s_first_present) error=epd_hl_update_screen_from_white(&s_hw.hl,MODE_GC16,temperature);
     else if(full) error=epd_hl_update_screen_full(&s_hw.hl,MODE_GC16,temperature);
+    else if(area) error=epd_hl_update_area(&s_hw.hl,MODE_GL16,temperature,*area);
     else error=epd_hl_update_screen(&s_hw.hl,MODE_GL16,temperature);
     epd_poweroff(); s_first_present=error!=EPD_DRAW_SUCCESS;
     partial_updates=clean || s_first_present ? 0 : partial_updates+1;
     if(error!=EPD_DRAW_SUCCESS) ESP_LOGW(TAG,"display update: 0x%x",error);
     s_last_activity=esp_timer_get_time();
 }
+static void present_frame(bool full, bool clear_panel) { present_frame_area(full,clear_panel,NULL); }
 static void present(bool full) { present_frame(full, false); }
 static void present_region(EpdRect area) {
     if (s_first_present) { present(true); return; }
@@ -311,7 +313,8 @@ static void refresh_library_if_stale(void) {
     if(!s_library_fresh || !s_card_ready){refresh_library();return;}
     catalog_select();
 }
-static void refresh_library(void) {
+static void scan_library(bool migrate) {
+    folio_cover_begin_shelf();
     s_library_fresh=false;
     if(!s_card_ready){s_book_count=s_shelf_count=0;return;}
     /* Migration re-exports every pending .wrb on this (the main) task and takes
@@ -319,7 +322,7 @@ static void refresh_library(void) {
      * is downloading or exporting: it would fight for the lock and stack another
      * streaming export on a 16 KiB task. The next refresh after the worker stops
      * picks the pending file up. */
-    if(s_card_ready && !s_reader && !folio_weread_busy())folio_weread_cache_migrate();
+    if(migrate && !s_reader && !folio_weread_busy())folio_weread_cache_migrate();
     s_library_incomplete=false;
     for(;;){
         if(s_library_capacity)s_book_count=folio_library_scan(s_books,s_library_capacity);
@@ -346,30 +349,35 @@ static void refresh_library(void) {
     size_t pages=(s_shelf_count+LIBRARY_PAGE_SIZE-1)/LIBRARY_PAGE_SIZE;
     if(!pages)pages=1;
     if(s_shelf_page>=pages)s_shelf_page=pages-1;
-    s_library_fresh=true;
+    s_library_fresh=migrate;
 }
+static void refresh_library(void) { scan_library(true); }
 static const char* book_format(const folio_book_t* book) {
     const char* ext=strrchr(book->path,'.'); return ext && !strcasecmp(ext,".pdf") ? "PDF" : ext && strcasecmp(ext,".epub")==0 ? "EPUB" : "TXT";
 }
+static void cover_placeholder(EpdRect r,const char* title,const char* format,bool missing_label) {
+    epd_fill_rect(r,PAPER,fb());
+    if(r.width>=100) {
+        folio_gfx_outline(fb(),r,RULE);
+        int size=r.width>=160?30:22;
+        label(r.x+12,r.y+30,r.x+r.width-12,20,MUTED,format);
+        paragraph(r.x+12,r.y+r.height/2-12,r.x+r.width-12,size,size+8,2,INK,title);
+        if(missing_label)label(r.x+12,r.y+r.height-16,r.x+r.width-12,20,MUTED,"暂无封面");
+    } else icon((EpdRect){r.x+(r.width-28)/2,r.y+(r.height-32)/2,28,32},FOLIO_ICON_BOOK,MUTED);
+}
 static void cover(EpdRect r,const char* path,const char* title,const char* format,bool current) {
-    (void)current; // Reading state is text beside the cover, never an image overlay.
-    bool image=folio_cover_draw(path,fb(),r);
-    if(!image) {
-        epd_fill_rect(r,PAPER,fb());
-        if(r.width>=100) {
-            // A missing image still has a page-sized placeholder; this is the
-            // cover boundary, not another frame around the whole shelf item.
-            folio_gfx_outline(fb(),r,RULE);
-            int size=r.width>=160?30:22;
-            label(r.x+12,r.y+30,r.x+r.width-12,20,MUTED,format);
-            paragraph(r.x+12,r.y+r.height/2-12,r.x+r.width-12,size,size+8,2,INK,title);
-            label(r.x+12,r.y+r.height-16,r.x+r.width-12,20,MUTED,"暂无封面");
-        } else icon((EpdRect){r.x+(r.width-28)/2,r.y+(r.height-32)/2,28,32},FOLIO_ICON_BOOK,MUTED);
-    }
+    (void)current;
+    if(!folio_cover_draw(path,fb(),r))cover_placeholder(r,title,format,true);
 }
 static void settings_tabs(void);
 #include "folio_home.inc"
-static void draw_library(void) {
+static unsigned s_shelf_pending_covers, s_shelf_loaded_covers;
+static EpdRect shelf_thumbnail_rect(unsigned row) {
+    EpdRect r=library_item(row);
+    return s_settings.library_list ? (EpdRect){r.x,r.y+12,48,72} : (EpdRect){r.x+6,r.y,160,240};
+}
+static void draw_library(bool paging) {
+    s_shelf_pending_covers=s_shelf_loaded_covers=0;
     const char* filters[]={"全部","最近","未读"};
     char count[40]; snprintf(count,sizeof(count),"%s · %u 本%s",filters[s_catalog_options.filter],
         (unsigned)s_shelf_count,*s_search?" · 搜索中":"");
@@ -392,13 +400,19 @@ static void draw_library(void) {
         char meta[56]; snprintf(meta,sizeof(meta),"%s  ·  %lu KB",book_format(book),(unsigned long)((book->size+1023)/1024));
         const char* byline=metadata && metadata->author[0] ? metadata->author : NULL;
         const char* detail=byline ? byline : current ? "上次阅读" : meta;
+        EpdRect thumb=shelf_thumbnail_rect(row);
+        bool drawn;
+        if(paging) {
+            folio_cover_result_t cached=folio_cover_draw_cached(book->path,fb(),thumb);
+            if(cached==FOLIO_COVER_UNCHECKED)s_shelf_pending_covers|=1u<<row;
+            drawn=cached==FOLIO_COVER_DRAWN;
+        } else drawn=folio_cover_draw(book->path,fb(),thumb);
+        if(!drawn)cover_placeholder(thumb,title,book_format(book),false);
         if(list) {
-            cover((EpdRect){r.x,r.y+12,48,72},book->path,title,book_format(book),current);
             label(r.x+72,baseline_for_center_y(32,title,r.y+32),r.x+r.width-16,32,INK,title);
             label(r.x+72,baseline_for_center_y(22,detail,r.y+72),r.x+r.width-16,22,current?INK:MUTED,detail);
             if(row+1<LIBRARY_PAGE_SIZE && i+1<s_shelf_count)rule_at(r.x+72,r.y+103,r.width-72,RULE);
         } else {
-            cover((EpdRect){r.x+6,r.y,160,240},book->path,title,book_format(book),current);
             centered_in((EpdRect){r.x+6,r.y+256,160,40},28,INK,title);
             centered_in((EpdRect){r.x+6,r.y+304,160,30},22,current?INK:MUTED,byline ? byline : current ? "上次阅读" : book_format(book));
         }
@@ -416,6 +430,38 @@ static void draw_library(void) {
     char page[32]; snprintf(page,sizeof(page),"%u / %u",(unsigned)s_shelf_page+1,(unsigned)pages);
     centered_in((EpdRect){208,1016,268,72},26,MUTED,page);
     draw_root_nav(VIEW_LIBRARY);
+}
+static void refresh_library_covers(void) {
+    if(s_view!=VIEW_LIBRARY || !s_shelf_pending_covers || !s_card_ready || s_card_detaching ||
+       read_pico_sd_media_lost() || esp_timer_get_time()-s_last_activity<200000)return;
+    unsigned row=0;
+    while(!(s_shelf_pending_covers & (1u<<row)))++row;
+    size_t start=s_shelf_page*LIBRARY_PAGE_SIZE;
+    s_loading_shelf_cover=true;
+    bool loaded=start+row<s_shelf_count && folio_cover_prepare(s_books[s_shelf_indexes[start+row]].path);
+    s_loading_shelf_cover=false;
+    if(s_shelf_touch.touched || read_pico_sd_media_lost() || folio_power_shutdown_pending())return;
+    s_shelf_pending_covers &= ~(1u<<row);
+    if(loaded)s_shelf_loaded_covers |= 1u<<row;
+    if(s_shelf_pending_covers || !s_shelf_loaded_covers || read_pico_sd_media_lost() || folio_power_shutdown_pending())return;
+
+    // Publish completed thumbnails in one refresh.
+    int left=684,top=1216,right=0,bottom=0;
+    for(row=0;row<LIBRARY_PAGE_SIZE && start+row<s_shelf_count;++row) {
+        if(!(s_shelf_loaded_covers & (1u<<row)))continue;
+        EpdRect r=shelf_thumbnail_rect(row);
+        if(folio_cover_draw_cached(s_books[s_shelf_indexes[start+row]].path,fb(),r)!=FOLIO_COVER_DRAWN)continue;
+        if(r.x<left)left=r.x;
+        if(r.y<top)top=r.y;
+        if(r.x+r.width>right)right=r.x+r.width;
+        if(r.y+r.height>bottom)bottom=r.y+r.height;
+    }
+    s_shelf_loaded_covers=0;
+    if(right>left) {
+        int64_t activity=s_last_activity;
+        present_frame_area(false,false,&(EpdRect){left,top,right-left,bottom-top});
+        s_last_activity=activity;
+    }
 }
 static void ui_clock(char* out,size_t cap) {
     struct tm t;
@@ -884,6 +930,12 @@ static void show_view(view_t view,bool full) {
     if(!s_reader && (view==VIEW_READING || view==VIEW_TOOLS || view==VIEW_TOC || view==VIEW_BOOKMARKS || view==VIEW_JUMP || view==VIEW_BOOKMARK_DELETE)) view=VIEW_LIBRARY;
     if(view==VIEW_OFF_CONFIRM && s_view!=VIEW_OFF_CONFIRM)s_power_return=s_view;
     if((s_view==VIEW_TOC || s_view==VIEW_JUMP || s_view==VIEW_BOOKMARKS) && view==VIEW_READING)s_reader_cover=false;
+    bool paging=view==VIEW_LIBRARY && s_view==VIEW_LIBRARY && !full;
+    if(view!=VIEW_LIBRARY && s_shelf_touch.touched) {
+        s_shelf_touch=(cst836u_touch_t){0};
+        s_ignore_until_release=true;
+    }
+    if(view==VIEW_LIBRARY && s_view!=view)folio_cover_begin_shelf();
     s_view=view;
     if(!s_font && view==VIEW_OFF_CONFIRM) {
         epd_hl_set_all_white(&s_hw.hl); folio_gfx_text(fb(),48,156,3,"POWER OFF?",INK);
@@ -900,7 +952,7 @@ static void show_view(view_t view,bool full) {
     else if(!s_font) draw_missing_font();
     else switch(view) {
         case VIEW_HOME:draw_home();break; case VIEW_HOME_SETTINGS:draw_home_settings();break;
-        case VIEW_LIBRARY:draw_library();break; case VIEW_READING:draw_reader();break;
+        case VIEW_LIBRARY:draw_library(paging);break; case VIEW_READING:draw_reader();break;
         case VIEW_LOCK_PREVIEW:s_lock_preview_minute=folio_power_unix_time()/60;draw_lock(s_lock_preview_off);break;
         case VIEW_WALLPAPERS:draw_wallpapers();break;
         case VIEW_TOOLS:draw_tools();break; case VIEW_TOC:draw_contents(false);break;

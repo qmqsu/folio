@@ -13,6 +13,7 @@
 .github/release-acceptance/1.0.2.json
 .github/release-legal.json
 .github/release-notes/1.0.2.md
+.github/release-notes/1.0.6.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release

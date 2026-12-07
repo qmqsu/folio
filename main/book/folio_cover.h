@@ -11,6 +11,11 @@
  * Single UI task only. Positive/negative results are cached; source stat changes
  * invalidate a cache entry. Call clear after card reload/rescan and at shutdown. */
 bool folio_cover_draw(const char* book_path, uint8_t* framebuffer, EpdRect rect);
+typedef enum { FOLIO_COVER_UNCHECKED, FOLIO_COVER_ABSENT, FOLIO_COVER_DRAWN } folio_cover_result_t;
+// Only reuse entries validated during this shelf visit. Never touches the card.
+void folio_cover_begin_shelf(void);
+folio_cover_result_t folio_cover_draw_cached(const char* path, uint8_t* framebuffer, EpdRect rect);
+bool folio_cover_prepare(const char* path);
 void folio_cover_clear_cache(void);
 // Fully decodes a bounded PNG/JPEG file without changing the cover cache.
 // Serialize with cover drawing (the transfer task holds the storage lock).

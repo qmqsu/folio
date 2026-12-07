@@ -166,6 +166,9 @@ esp_err_t sc7a20h_power_up(sc7a20h_handle_t h);
 bool sc7a20h_powered(sc7a20h_handle_t h);
 /* Read back the chip's sampling rate, mode bit and enabled axes. */
 esp_err_t sc7a20h_check_sampling(sc7a20h_handle_t h);
+/* Latch a signed horizontal impulse until the application reads it. */
+esp_err_t sc7a20h_arm_horizontal_motion(sc7a20h_handle_t h);
+esp_err_t sc7a20h_read_horizontal_motion(sc7a20h_handle_t h, int* direction);
 
 esp_err_t sc7a20h_read(sc7a20h_handle_t h, sc7a20h_sample_t* sample);
 /// Folio: read the chip XYZ frame in one burst. The status field is zero.

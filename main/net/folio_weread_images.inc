@@ -13,10 +13,14 @@ static bool remember_image(void* context,const char* url,const char* key) {
 static bool media_path(const char* name,char (&path)[256]) {
     return folio_wr_aux(book_path,name,path,sizeof(path)) && folio_storage_validate_parent(path,nullptr,0);
 }
+struct ImageHeaders { char location[2048]; uint32_t retry_after; };
 static esp_err_t image_header(esp_http_client_event_t* ev) {
-    if(ev->event_id==HTTP_EVENT_ON_HEADER && ev->header_key && ev->header_value &&
-       !strcasecmp(ev->header_key,"Location")){
-        auto* location=static_cast<char*>(ev->user_data);
+    if(ev->event_id!=HTTP_EVENT_ON_HEADER || !ev->header_key || !ev->header_value)return ESP_OK;
+    auto* headers=static_cast<ImageHeaders*>(ev->user_data);
+    if(!strcasecmp(ev->header_key,"Retry-After")){
+        headers->retry_after=std::max(headers->retry_after,RetryAfterUtc(ev->header_value,std::time(nullptr)));
+    }else if(!strcasecmp(ev->header_key,"Location")){
+        auto* location=headers->location;
         size_t n=strnlen(ev->header_value,2048);
         if(n<2048)memcpy(location,ev->header_value,n+1);
     }
@@ -25,13 +29,13 @@ static esp_err_t image_header(esp_http_client_event_t* ev) {
 static bool fetch_media(std::string url,const Chapter& chapter,const char* target,size_t limit) {
     if(!limit)return false;
     std::string referer="https://weread.qq.com/web/reader/"+crypto::EncodeId(active_book.id)+"k"+crypto::EncodeId(chapter.uid);
-    auto location=std::make_unique<char[]>(2048);
+    auto response=std::make_unique<ImageHeaders>();
     int64_t deadline=esp_timer_get_time()+INT64_C(45000000);
     for(unsigned hop=0;hop<4 && !cancelled(nullptr) && esp_timer_get_time()<deadline;++hop){
         if(!cover_host(url) || url.find_first_of("\r\n\\ \t")!=std::string::npos)return false;
         esp_http_client_config_t cfg{};cfg.url=url.c_str();cfg.timeout_ms=5000;cfg.crt_bundle_attach=esp_crt_bundle_attach;
-        cfg.disable_auto_redirect=true;cfg.event_handler=image_header;cfg.user_data=location.get();
-        cfg.buffer_size=2048;cfg.buffer_size_tx=3072;location[0]=0;
+        cfg.disable_auto_redirect=true;cfg.event_handler=image_header;cfg.user_data=response.get();
+        cfg.buffer_size=2048;cfg.buffer_size_tx=3072;response->location[0]=0;response->retry_after=0;
         HttpRequest headers;
         if(hop==0 && (url.rfind("https://res.weread.qq.com/wrco/",0)==0 || url.rfind("https://res.weread.qq.com/wrepub/",0)==0)){
             Session saved;if(!client.ExportSession(&saved))return false;
@@ -48,8 +52,12 @@ static bool fetch_media(std::string url,const Chapter& chapter,const char* targe
             length=esp_http_client_fetch_headers(http);if(length!=-ESP_ERR_HTTP_EAGAIN)break;
         }
         int code=esp_http_client_get_status_code(http);
-        if(okay && code>=300 && code<400 && location[0]){
-            esp_http_client_close(http);esp_http_client_cleanup(http);url=location.get();continue;
+        if (okay && (code==429 || (!headers.cookie.empty() && (code==401 || code==403)))) {
+            esp_http_client_close(http);esp_http_client_cleanup(http);
+            Error error;error.http_status=code;error.retry_after_utc=response->retry_after;fail(error);return false;
+        }
+        if(okay && code>=300 && code<400 && response->location[0]){
+            esp_http_client_close(http);esp_http_client_cleanup(http);url=response->location;continue;
         }
         okay=okay && code==200 && length>=0 && (uint64_t)length<=limit;
         FILE* file=okay?fopen(target,"wb"):nullptr;okay=file!=nullptr;
@@ -140,7 +148,7 @@ static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
     bool okay=true;
     for(auto& image:images){
         if(image.saved)continue;
-        if(cancelled(nullptr))return false;
+        if(access_pause!=AccessPause::None || cancelled(nullptr))return false;
         std::string url=image.url;
         if(url.rfind("//",0)==0)url="https:"+url;
         else if(url.rfind("https://",0)!=0 && url.find(':')==std::string::npos){

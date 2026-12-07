@@ -11,7 +11,7 @@ extern "C" {
 typedef enum {
     FOLIO_WR_OFF, FOLIO_WR_CONNECTING, FOLIO_WR_LOGIN, FOLIO_WR_OTP,
     FOLIO_WR_SHELF, FOLIO_WR_BOOK, FOLIO_WR_WORK, FOLIO_WR_SYNC,
-    FOLIO_WR_ERROR, FOLIO_WR_DOWNLOAD_ERROR
+    FOLIO_WR_ERROR, FOLIO_WR_DOWNLOAD_ERROR, FOLIO_WR_PAUSED
 } folio_weread_state_t;
 typedef struct {
     char title[128], subtitle[128];
@@ -38,7 +38,7 @@ typedef enum {
     FOLIO_WR_UPLOAD_POSITION, FOLIO_WR_ENABLE_TIME, FOLIO_WR_DISABLE_TIME,
     FOLIO_WR_UPLOAD_TIME, FOLIO_WR_LOGOUT, FOLIO_WR_CANCEL,
     FOLIO_WR_RETRY_DOWNLOAD, FOLIO_WR_RETURN_TOC, FOLIO_WR_RELOGIN, FOLIO_WR_UPLOAD_SYNC,
-    FOLIO_WR_RETRY, FOLIO_WR_RETURN_SHELF, FOLIO_WR_SEARCH
+    FOLIO_WR_RETRY, FOLIO_WR_RETURN_SHELF, FOLIO_WR_SEARCH, FOLIO_WR_RESUME
 } folio_weread_action_t;
 
 // UI-thread lifecycle. Async worker owns the protocol client and SD mutations.
@@ -59,6 +59,8 @@ bool folio_weread_command(folio_weread_action_t action, size_t index, const char
 void folio_weread_record(const char* path, uint32_t byte_position, uint32_t percent,
                          uint32_t active_seconds);
 bool folio_weread_flush(void);
+// Called by the UI after all workers stop and their volume has been lost.
+void folio_weread_forget_card(void);
 bool folio_weread_io_cancelled(void);
 // A confirmed cloud-to-local action requests an ordinary local reader seek.
 bool folio_weread_take_open(char* path, size_t capacity, uint32_t* position);

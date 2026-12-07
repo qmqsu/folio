@@ -47,4 +47,25 @@ bool EraseSession(){
     if(e==ESP_ERR_NVS_NOT_FOUND)return true;
     return e==ESP_OK&&nvs_commit(h.h)==ESP_OK;
 }
+
+struct PauseRecord { uint32_t reason, retry_after; };
+bool LoadAccessPause(AccessPause* out, uint32_t* retry_after) {
+    Handle h;
+    esp_err_t err = h.open(NVS_READONLY);
+    PauseRecord saved{};
+    size_t size = sizeof(saved);
+    if (err == ESP_OK) err = nvs_get_blob(h.h, "access_pause", &saved, &size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) { *out = AccessPause::None; *retry_after = 0; return true; }
+    if (err != ESP_OK || size != sizeof(saved) || saved.reason > static_cast<uint32_t>(AccessPause::RateLimited)) return false;
+    *out = static_cast<AccessPause>(saved.reason);
+    *retry_after = saved.retry_after;
+    return true;
+}
+bool SaveAccessPause(AccessPause pause, uint32_t retry_after) {
+    const PauseRecord saved{static_cast<uint32_t>(pause), retry_after};
+    Handle h;
+    return h.open(NVS_READWRITE) == ESP_OK &&
+        nvs_set_blob(h.h, "access_pause", &saved, sizeof(saved)) == ESP_OK &&
+        nvs_commit(h.h) == ESP_OK;
+}
 }

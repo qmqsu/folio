@@ -1011,6 +1011,10 @@ folio_reader_t* folio_reader_open(const folio_book_t* book, folio_font_t* font) 
 void folio_reader_close(folio_reader_t* reader) {
     if (reader == NULL) return;
     if (reader->ready) (void)folio_reader_save(reader);
+    folio_reader_discard(reader);
+}
+void folio_reader_discard(folio_reader_t* reader) {
+    if (reader == NULL) return;
     if (reader->file != NULL) fclose(reader->file);
     free(reader->io_buffer);
     folio_epub_free(&reader->epub);

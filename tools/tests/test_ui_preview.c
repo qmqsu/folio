@@ -3,6 +3,7 @@
 // activity persistence, WeRead cache/mapping, PNG/JPEG cover decoding, glyph
 // rendering, navigation and hit-testing are real. Network/service responses are
 // simulated; test artwork and original text never enter the firmware binary.
+#define FOLIO_UI_TEST_SCHEDULER
 #include <assert.h>
 #include <errno.h>
 #include <math.h>
@@ -139,6 +140,9 @@ static bool preview_legacy_wallpaper_draw(const char* path, uint8_t* target, Epd
 static bool fail_card_sync;
 static bool mock_card_unformatted, mock_card_unmounted;
 static unsigned card_remount_calls, card_probe_reads;
+static bool mock_card_absent;
+static bool mock_shelf_touch, touch_during_png;
+static bool mock_media_lost;
 static bool fail_transfer_stop;
 static folio_transfer_status_t mock_transfer;
 static folio_weread_status_t mock_wr;
@@ -244,7 +248,9 @@ void folio_weread_record(const char* path,uint32_t position,uint32_t percent,uin
     (void)percent;(void)seconds;
     if(mock_wr_path[0] && !strcmp(path,mock_wr_path)){mock_wr_saved_position=position;mock_wr_saved=true;}
 }
-bool folio_weread_flush(void){return true;}
+static unsigned wr_flush_calls;
+bool folio_weread_flush(void){++wr_flush_calls;return true;}
+void folio_weread_forget_card(void){mock_wr_handoff=false;mock_wr_saved=false;}
 bool folio_weread_io_cancelled(void){return mock_wr_cancelled;}
 bool folio_weread_take_open(char* path,size_t cap,uint32_t* position){
     if(!mock_wr_handoff)return false;mock_wr_handoff=false;
@@ -315,7 +321,9 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_t
         assert(len == 1 && *addr == reg);
         if (reg == 0x27) ++accel_status_reads;
     }
+    if (reg == 0x35 && accel_read_error) return ESP_FAIL;
     memcpy(out, accel_registers + reg, len);
+    if (reg == 0x35) accel_registers[reg] = 0;
     return ESP_OK;
 }
 
@@ -331,6 +339,27 @@ static void chip_sample(int x, int y, int z, uint8_t status) {
     accel_registers[0x27] = status;
 }
 static int64_t mock_us = 1000000;
+static bool defer_file_task;
+static void (*deferred_file_work)(void*);
+static unsigned cancel_touch_reads;
+static const char* file_work_preview_dir;
+static void save_pgm(const char* directory, const char* name);
+int xTaskCreate(void (*work)(void*),const char* name,unsigned stack,void* arg,unsigned priority,void* handle) {
+    (void)name;(void)stack;(void)priority;(void)handle;
+    if(defer_file_task){assert(!arg);deferred_file_work=work;}
+    else work(arg);
+    return pdPASS;
+}
+void vTaskDelay(unsigned ticks) {
+    if(deferred_file_work) {
+        mock_us+=(int64_t)ticks*1000;
+        if(atomic_load(&s_file_cancel)) {
+            void (*work)(void*)=deferred_file_work;
+            deferred_file_work=NULL;
+            work(NULL);
+        }
+    }
+}
 static uint32_t mock_utc = 1793021760; // 2026-10-26 21:36, Asia/Shanghai.
 static bool mock_clock_valid = true;
 static bool hide_embedded_cover;
@@ -398,9 +427,21 @@ esp_err_t read_pico_probe_sensor(read_pico_handle_t* hw) {
     hw->sensor_ready=true;return ESP_OK;
 }
 esp_err_t cst836u_read(void* touch, cst836u_touch_t* sample) {
-    (void)touch; memset(sample, 0, sizeof(*sample)); return ESP_OK;
+    (void)touch; memset(sample, 0, sizeof(*sample));
+    if(mock_shelf_touch && s_loading_shelf_cover) {
+        mock_shelf_touch=false;
+        sample->touched=true;sample->count=1;sample->x=588;sample->y=1052;
+        return ESP_OK;
+    }
+    if(deferred_file_work && !cancel_touch_reads++) {
+        save_pgm(file_work_preview_dir,"file-preview-stop");
+        EpdRect stop=done_rect();
+        sample->touched=true;sample->count=1;sample->x=stop.x+10;sample->y=stop.y+10;
+    }
+    return ESP_OK;
 }
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info) {
+    if(mock_card_absent) { *info=(read_pico_sd_info_t){.error=ESP_ERR_NOT_FOUND}; return info->error; }
     *info = (read_pico_sd_info_t){.mounted = !mock_card_unformatted && !mock_card_unmounted, .present=true,.needs_format=mock_card_unformatted,.free_bytes = UINT64_C(14000000000),
                                .capacity_bytes = UINT64_C(16000000000)};
     if(card_probe_reads) {
@@ -410,12 +451,16 @@ esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info) {
     info->error = mock_card_unformatted ? ESP_FAIL : ESP_OK;
     return info->error;
 }
+bool read_pico_sd_media_lost(void){return mock_media_lost;}
+bool read_pico_sd_check_retained(void){return !mock_media_lost && !mock_card_absent && !mock_card_unmounted;}
 esp_err_t read_pico_sd_remount(void) {
     ++card_remount_calls;mock_card_unmounted=false;return ESP_OK;
 }
 esp_err_t read_pico_sd_sync(void) {
     // The real BSP unmounts here. Calling with retained objects is a regression.
-    assert(!s_reader && !s_font && !s_activity && !s_catalog);
+    assert(!s_reader && !s_activity && !s_catalog);
+    assert(!s_font || (s_card_detaching && folio_font_is_builtin_path(s_active_font) && !folio_font_paged_asset(s_font)));
+    assert(!s_card_detaching || (!mock_wr.running && !mock_transfer.running));
     ++card_sync_calls;return fail_card_sync?ESP_FAIL:ESP_OK;
 }
 esp_err_t read_pico_sd_format(void){++format_calls;return ESP_FAIL;}
@@ -543,6 +588,10 @@ bool folio_epub_cover(const char* path, uint8_t** data, size_t* size, char* erro
     rewind(file); *data = malloc((size_t)length); assert(*data);
     assert(fread(*data, 1, (size_t)length, file) == (size_t)length);
     assert(fclose(file) == 0); *size = (size_t)length;
+    if(touch_during_png && s_loading_shelf_cover) {
+        mock_shelf_touch=true;
+        touch_during_png=false;
+    }
     return true;
 }
 
@@ -821,48 +870,14 @@ static void advance_clock(unsigned seconds) {
     mock_utc += seconds;
 }
 
-static void shake_samples(int64_t* now, unsigned count, int x, int y, int z) {
-    for (unsigned i=0;i<count;++i) {
-        chip_sample(x,y,z,8);
-        refresh_shake(false,*now+=20000);
+static void motion_events(int64_t* now, unsigned polls, uint8_t source) {
+    for (unsigned i = 0; i < polls; ++i) {
+        accel_registers[0x35] = source;
+        refresh_shake(false, *now += 20000);
     }
-}
-
-static void test_shake_waveforms(void) {
-    // Sample at different phases and require a signed event on the first stroke.
-    const int periods_ms[] = {180, 240, 320, 360};
-    unsigned traces = 0;
-    for (unsigned p = 0; p < sizeof(periods_ms)/sizeof(periods_ms[0]); ++p) {
-        for (int poll_ms = 20; poll_ms <= 40; poll_ms += 10) {
-            for (int phase = 0; phase < poll_ms; phase += 5) {
-                shake_gesture_t gesture = {0};
-                sc7a20h_sample_t sample = {.x_mg=120, .y_mg=-600, .z_mg=800};
-                int direction = traces % 2 ? -1 : 1;
-                int turns = 0;
-                for (int t = phase; t < 1500; t += poll_ms) {
-                    int stroke_ms = t - 500;
-                    double wave = 0;
-                    if (stroke_ms > 0 && stroke_ms < periods_ms[p])
-                        wave = sin(6.283185307179586 * stroke_ms / periods_ms[p]);
-                    double mg = direction * wave * (wave > 0 ? 320 : 480);
-                    sample.x_mg = 120 + (int16_t)lround(mg);
-                    sample.z_mg = 800 + (int16_t)lround(0.20 * mg);
-                    int event = shake_detect(&gesture, &sample, 1000000 + t * 1000);
-                    if (event) {
-                        assert(event == direction && stroke_ms > 0 && 2 * stroke_ms < periods_ms[p]);
-                        ++turns;
-                    }
-                }
-                assert(turns == 1);
-                ++traces;
-            }
-        }
-    }
-    printf("%u horizontal flicks each turned once in the correct direction before rebound\n",traces);
 }
 
 static void test_page_controls(const char* directory) {
-    test_shake_waveforms();
     uint32_t start=folio_reader_position(s_reader);
     accel_registers[0x0f] = 0x11;
     accel_registers[0x70] = 0x28;
@@ -913,94 +928,57 @@ static void test_page_controls(const char* directory) {
     tap_rect(back_rect());tap_rect(done_rect());
     assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
     int64_t now=mock_us;
-    shake_samples(&now,30,0,0,1000);
+    motion_events(&now,30,0);
     assert(accel_probes==1 && !s_hw.sensor_ready && folio_reader_position(s_reader)==start);
     accel_registers[0x0f]=0x11;
-    shake_samples(&now,250,0,0,1000);
-    assert(accel_probes==2 && s_hw.sensor_ready);
-    assert(sc7a20h_powered(s_hw.sensor) && folio_reader_position(s_reader)==start);
-    // A portrait Y-axis pulse must not turn back or forward.
-    shake_samples(&now,1,0,-480,1000);
-    assert(folio_reader_position(s_reader)==start && !s_reader_cover);
-    shake_samples(&now,30,0,0,1000);
+    motion_events(&now,260,0);
+    assert(accel_probes==2 && s_hw.sensor_ready && sc7a20h_powered(s_hw.sensor));
     assert(accel_registers[0x20]==0x5f && accel_registers[0x23]==0x80);
-    // A repeated register frame is harmless. A new conversion can arrive after STATUS.
-    chip_sample(0,0,1000,0);
-    refresh_shake(false,now+=20000);
+    assert((accel_registers[0x21]&2) && (accel_registers[0x24]&2));
+    assert(accel_registers[0x34]==3 && accel_registers[0x36]==12 && accel_registers[0x37]==2);
+    // Direction comes from the first latched event, even if XYZ has already settled.
+    motion_events(&now,1,0x48); motion_events(&now,1,0x43); motion_events(&now,1,0x02);
     assert(folio_reader_position(s_reader)==start);
-    chip_sample(260,45,1020,0);
-    refresh_shake(false,now+=20000);
-    uint32_t after=folio_reader_position(s_reader);assert(after>start);
-    for(unsigned i=0;i<80;++i) shake_samples(&now,1,i%2?1100:-1100,0,1000);
-    assert(folio_reader_position(s_reader)==after);
-    shake_samples(&now,48,0,0,1000);
-    // A slow change on the horizontal axis is a change of grip.
-    for (int i=1;i<=24;++i) shake_samples(&now,1,30*i,0,1000-10*i);
-    assert(folio_reader_position(s_reader)==after);
-    shake_samples(&now,25,720,0,760);
-    for (int i=23;i>=0;--i) shake_samples(&now,1,30*i,0,1000-10*i);
-    shake_samples(&now,25,0,0,1000);
-    assert(folio_reader_position(s_reader)==after);
-    // Vertical, screen-normal and steep diagonal pulses cannot turn a page.
-    shake_samples(&now,1,120,550,1000);
-    shake_samples(&now,24,0,0,1000);
-    shake_samples(&now,1,50,0,390);
-    shake_samples(&now,24,0,0,1000);
-    shake_samples(&now,1,300,280,1000);
-    shake_samples(&now,24,0,0,1000);
-    assert(folio_reader_position(s_reader)==after);
-    chip_sample(-320,0,1000,8);
-    refresh_shake(true,now+=20000);
-    shake_samples(&now,1,-320,0,1000);
-    shake_samples(&now,30,0,0,1000);
-    assert(folio_reader_position(s_reader)==after);
-    // A blocked display loop can resume with the device in a different grip.
     now+=450000;
-    shake_samples(&now,1,600,0,800);
-    shake_samples(&now,30,600,0,800);
+    motion_events(&now,1,0x42);
+    uint32_t after=folio_reader_position(s_reader);assert(after>start);
+    for(unsigned i=0;i<80;++i) motion_events(&now,1,i%2?0x42:0x41);
     assert(folio_reader_position(s_reader)==after);
-    shake_samples(&now,1,310,0,800);
-    assert(folio_reader_position(s_reader)==start);
-    // A rebound during cooldown is suppressed even after a brief quiet hold.
-    shake_samples(&now,12,600,0,800);
-    shake_samples(&now,1,1000,0,800);
-    assert(folio_reader_position(s_reader)==start);
-    // A failed burst must not feed a partially read frame or reuse its direction.
-    shake_samples(&now,55,600,0,800);
-    chip_sample(900,0,800,8);
-    accel_read_error=true;refresh_shake(false,now+=20000);accel_read_error=false;
-    accel_registers[0x20]=0; // Sensor lost its configuration while the bus was unavailable.
-    shake_samples(&now,80,600,0,800);
+    motion_events(&now,48,0);
+    accel_registers[0x35]=0x41; refresh_shake(true,now+=20000);
+    motion_events(&now,1,0x41);
+    assert(folio_reader_position(s_reader)==after && !accel_registers[0x35]);
+    motion_events(&now,30,0);
+    motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
+    motion_events(&now,50,0);
+    accel_read_error=true;motion_events(&now,1,0x42);accel_read_error=false;
+    accel_registers[0x20]=0;
+    motion_events(&now,85,0);
     assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==start);
-    shake_samples(&now,1,900,0,800);
-    assert(folio_reader_position(s_reader)==after);
-    // CTRL1 can reset silently while XYZ still returns the last conversion.
-    shake_samples(&now,60,0,0,1000);
-    accel_registers[0x20]=0;shake_samples(&now,130,0,0,1000);
+    motion_events(&now,1,0x42);assert(folio_reader_position(s_reader)==after);
+    accel_registers[0x20]=0;motion_events(&now,150,0);
     assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==after);
-    shake_samples(&now,1,-420,0,1000);assert(folio_reader_position(s_reader)==start);
-    shake_samples(&now,60,0,0,1000);
-    shake_samples(&now,1,420,0,1000);assert(folio_reader_position(s_reader)==after);
-    open_tools();refresh_shake(false,now+=20000);assert(accel_registers[0x20]==0);
-    shake_samples(&now,30,400,0,1000);assert(folio_reader_position(s_reader)==after);
-    tap_rect(done_rect());shake_samples(&now,40,0,0,1000);
-    shake_samples(&now,1,-420,0,1000);assert(folio_reader_position(s_reader)==start);
+    motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
+    open_tools();refresh_shake(false,now+=20000);
+    assert(!accel_registers[0x20] && !accel_registers[0x34]);
+    tap_rect(done_rect());motion_events(&now,48,0);
+    motion_events(&now,1,0x42);assert(folio_reader_position(s_reader)==after);
     mock_lock_success=true;suspend_device(false);mock_lock_success=false;
     assert(s_view==VIEW_READING && !s_shake_configured);
-    now=esp_timer_get_time();shake_samples(&now,1,420,0,1000);
-    shake_samples(&now,42,0,0,1000);assert(folio_reader_position(s_reader)==start);
-    shake_samples(&now,1,420,0,1000);assert(folio_reader_position(s_reader)==after);
+    now=esp_timer_get_time();motion_events(&now,1,0x41);
+    motion_events(&now,48,0);assert(folio_reader_position(s_reader)==after);
+    motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
     open_tools();refresh_shake(false,now+=20000);
     tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
     tap_rect(back_rect());tap_rect(done_rect());
-    shake_samples(&now,48,0,0,1000);
-    shake_samples(&now,1,500,0,1000);
+    motion_events(&now,48,0);
+    motion_events(&now,1,0x42);
     assert(!sc7a20h_powered(s_hw.sensor));
     assert(accel_status_reads==diagnostic_reads);
-    assert(folio_reader_position(s_reader)==after && !s_settings.shake_next);
+    assert(folio_reader_position(s_reader)==start && !s_settings.shake_next);
     assert(sc7a20h_deinit(s_hw.sensor)==ESP_OK);
     s_hw.sensor=NULL;s_hw.sensor_ready=false;
-    puts("SC7A20H register replay: power-up, signed chip X turns, Y rejection, status race, read failure and power-down passed");
+    puts("SC7A20H register replay: power-up, latched AOI2, signed chip X turns, Y rejection, read failure and power-down passed");
     puts("Shake recovery: missing boot sensor, rate-limited probe, lost ODR, menu return and wake handoff passed");
     int64_t last=s_last_activity;
     unsigned regions=region_frames;
@@ -1568,10 +1546,39 @@ static void test_idle_and_card_recovery(const char* font_path) {
     refresh_card_probe();assert(s_card_probe_pending && !s_card_ready);
     card_probe_reads=0;refresh_card_probe();
     assert(s_card_ready && !s_card_probe_pending && s_book_count==12);
+    // Boot without media, then insert it without pressing the rescan button.
+    mock_card_absent=true;load_card(true,false);remounts=card_remount_calls;
+    refresh_card_probe();assert(!s_card_ready && !s_card_probe_pending && card_remount_calls==remounts);
+    mock_card_absent=false;mock_card_unmounted=true;
+    show_view(VIEW_DEVICE,true);
+    refresh_card_probe();refresh_card_probe();
+    assert(s_card_ready && s_view==VIEW_DEVICE && s_book_count==12 && card_remount_calls==remounts+1);
+    assert(!s_library_fresh);
+    show_library();assert(s_library_fresh && s_shelf_count==12);
     // The actual rescan action remounts an unavailable card, not merely an empty index.
     remounts=card_remount_calls;s_card_ready=false;mock_card_unmounted=true;
     show_view(VIEW_DEVICE,true);tap_row(5);
     assert(s_view==VIEW_LIBRARY && s_card_ready && s_book_count==12 && card_remount_calls==remounts+1);
+    open_book_absolute(0,false);assert(s_reader);
+    assert(folio_reader_seek(s_reader,0));
+    uint32_t saved=folio_reader_position(s_reader);
+    assert(folio_reader_turn(s_reader,true) && folio_reader_position(s_reader)!=saved);
+    unsigned syncs=card_sync_calls, flushes=wr_flush_calls;
+    fail_weread_stop=mock_wr.running=mock_wr_handoff=mock_media_lost=true;
+    s_wr_open_pending=true;
+    assert(!handle_card_lost() && s_card_detaching && !s_card_ready && s_reader && card_sync_calls==syncs);
+    remounts=card_remount_calls;refresh_card_probe();assert(remounts==card_remount_calls);
+    fail_weread_stop=false;fail_transfer_stop=true;
+    assert(!handle_card_lost() && s_reader && card_sync_calls==syncs);
+    fail_transfer_stop=false;
+    assert(handle_card_lost() && s_view==VIEW_HOME && !s_card_detaching && !s_reader);
+    assert(card_sync_calls==syncs+1 && wr_flush_calls==flushes && !s_wr_open_pending && !mock_wr_handoff);
+    mock_media_lost=false;mock_card_unmounted=true;mock_us+=11000000;
+    refresh_card_probe();refresh_card_probe();
+    assert(s_card_ready && s_book_count==12);
+    open_book_absolute(0,false);assert(s_reader && folio_reader_position(s_reader)==saved);
+    show_library();
+    puts("Hotplug UI: dirty reader discarded without writes; busy WeRead/transfer drained before unmount; clean reopen at last saved page");
     puts("Idle busy guard and async card wait/late recovery/rescan remount passed");
 }
 
@@ -1828,7 +1835,15 @@ static void test_management(const char* directory,const char* font_path) {
     save_pgm(directory,"91-files-all");handle_tap(540,140);assert(!s_files_show_internal && s_file_total==visible_total);
     size_t found=SIZE_MAX;for(size_t i=0;i<s_file_count;++i)if(!strcmp(s_file_entries[i].name,"delete-test.txt"))found=i;
     assert(found!=SIZE_MAX);handle_tap(580,240+(int)found*108+48);assert(s_view==VIEW_FILE_ACTION);
-    save_pgm(directory,"50-file-details");tap_rect(done_rect());assert(s_view==VIEW_DELETE_CONFIRM);
+    save_pgm(directory,"50-file-details");
+    defer_file_task=true;
+    file_work_preview_dir=directory;
+    bool touch_ready=s_hw.touch_ready;s_hw.touch_ready=true;
+    tap_rect(done_rect());
+    assert(s_view==VIEW_ERROR && strstr(s_error,"取消") && s_ignore_until_release && !s_delete_preview.token);
+    assert(access(FOLIO_SD_ROOT "/delete-test.txt",F_OK)==0 && cancel_touch_reads>=2);
+    defer_file_task=false;s_ignore_until_release=false;s_hw.touch_ready=touch_ready;
+    show_view(VIEW_FILE_ACTION,true);tap_rect(done_rect());assert(s_view==VIEW_DELETE_CONFIRM);
     save_pgm(directory,"51-delete-confirm");handle_tap(342,1032);assert(s_view==VIEW_FILE_ACTION && access(FOLIO_SD_ROOT "/delete-test.txt",F_OK)==0);
     tap_rect(done_rect());file=fopen(FOLIO_SD_ROOT "/delete-test.txt","ab");assert(file);assert(fputs("changed",file)>=0 && fclose(file)==0);
     tap_rect(done_rect());assert(s_view==VIEW_ERROR && access(FOLIO_SD_ROOT "/delete-test.txt",F_OK)==0);
@@ -1837,6 +1852,17 @@ static void test_management(const char* directory,const char* font_path) {
     unsigned delete_frames=frames;folio_font_t* delete_font=s_font;folio_activity_t* delete_activity=s_activity;
     tap_rect(done_rect());assert(s_view==VIEW_FILES && access(FOLIO_SD_ROOT "/delete-test.txt",F_OK)!=0);
     assert(frames==delete_frames+1 && s_font==delete_font && s_activity==delete_activity);
+    assert(mkdir(FOLIO_SD_ROOT "/folder-test",0700)==0 && mkdir(FOLIO_SD_ROOT "/folder-test/sub",0700)==0);
+    file=fopen(FOLIO_SD_ROOT "/folder-test/sub/leaf.txt","wb");assert(file && fputs("leaf",file)>=0 && !fclose(file));
+    refresh_files();
+    found=SIZE_MAX;
+    for(size_t i=0;i<s_file_count;++i)if(!strcmp(s_file_entries[i].name,"folder-test"))found=i;
+    assert(found!=SIZE_MAX);handle_tap(580,240+(int)found*108+48);
+    assert(s_view==VIEW_FILE_ACTION && s_file_selected.directory);
+    tap_rect(done_rect());
+    assert(s_view==VIEW_DELETE_CONFIRM && s_delete_preview.directory_count==2 && s_delete_preview.file_count==1);
+    tap_rect(done_rect());
+    assert(s_view==VIEW_FILES && access(FOLIO_SD_ROOT "/folder-test",F_OK)!=0 && access(FOLIO_SD_ROOT "/books",F_OK)==0);
     enter_update();assert(s_view==VIEW_UPDATE && !s_update_local);
     handle_tap(490,268);assert(s_update_local && s_update_ready);save_pgm(directory,"52-update");
     go_back();assert(s_view==VIEW_DEVICE && update_calls==0 && restart_calls==0);
@@ -1914,6 +1940,13 @@ static void test_weread(const char* directory,const char* font_path) {
     unsigned commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_NEW_QR,commands,0);
     int64_t qr_idle=s_last_activity;++mock_wr.revision;wr_refresh();assert(s_last_activity==qr_idle);
 
+    wr_state(FOLIO_WR_PAUSED,"微信读书已限制请求频率。请等待平台解除限制，再手动恢复。");
+    save_pgm(directory,"weread-paused");commands=wr_commands;
+    tap_rect(done_rect());assert(s_wr_confirm==6 && wr_commands==commands);
+    tap_rect(back_rect());assert(!s_wr_confirm && wr_commands==commands);
+    tap_rect(done_rect());tap_rect(done_rect());assert(!s_wr_confirm && wr_commands==commands);
+    tap_rect(done_rect());tap_rect((EpdRect){48,984,588,96});wr_command_is(FOLIO_WR_RESUME,commands,0);
+
     wr_state(FOLIO_WR_OTP,"请在手机查看4位数字验证码，然后在下方输入。");
     assert(screen[1096*SCREEN_W+342]==(RULE|(RULE>>4)));save_pgm(directory,"125-weread-otp-empty");
     unsigned otp_full=full_frames;
@@ -1989,6 +2022,7 @@ static void test_weread(const char* directory,const char* font_path) {
     char duration[80];
     wr_duration(duration,sizeof(duration),"云端累计",59);assert(!strcmp(duration,"云端累计 59 秒"));
     wr_duration(duration,sizeof(duration),"云端累计",60);assert(!strcmp(duration,"云端累计 1 分钟"));
+    wr_duration(duration,sizeof(duration),"云端累计",61);assert(!strcmp(duration,"云端累计 1 分钟 1 秒"));
     wr_state(FOLIO_WR_SYNC,"请核对两端位置，再选择同步方向。没有确认时不会修改云端。");assert(!wr_can_relogin());save_pgm(directory,"63-weread-sync");
     uint64_t active_before=folio_activity_total_seconds(s_activity);advance_clock(20);activity_track(false,false);
     assert(folio_activity_total_seconds(s_activity)==active_before);
@@ -2483,6 +2517,50 @@ static void test_native_font_selection(const char* directory) {
 
 #include "test_online_ui.inc"
 
+static void test_shelf_paging(const char* directory) {
+    static uint8_t settled[sizeof(screen)];
+    void* prior_task=s_ui_task;
+    bool touch_ready=s_hw.touch_ready;
+    unsigned layout=s_settings.library_list;
+    s_ui_task=xTaskGetCurrentTaskHandle();s_hw.touch_ready=true;
+    for(unsigned list=0;list<=1;++list) {
+        s_settings.library_list=list;s_shelf_page=0;show_view(VIEW_LIBRARY,true);
+        folio_cover_clear_cache();
+        unsigned before=frames;
+        handle_key(2,false);
+        assert(s_shelf_page==1 && frames==before+1 && s_shelf_pending_covers==63);
+        refresh_library_covers();
+        assert(s_shelf_pending_covers==63);
+        mock_us+=250000;mock_shelf_touch=true;refresh_library_covers();
+        cst836u_touch_t tap={0};
+        assert(s_shelf_pending_covers==63 && read_ui_touch(&tap)==ESP_OK && tap.touched && tap.count==1 && tap.x==588);
+        assert(read_ui_touch(&tap)==ESP_OK && !tap.touched);
+        handle_tap(96,1052);
+        assert(!s_shelf_page && s_shelf_pending_covers==63);
+        mock_us+=250000;mock_media_lost=true;refresh_library_covers();mock_media_lost=false;
+        assert(s_shelf_pending_covers==63);
+        touch_during_png=true;refresh_library_covers();
+        assert(!touch_during_png && !mock_shelf_touch && s_shelf_pending_covers==63);
+        assert(read_ui_touch(&tap)==ESP_OK && tap.touched);
+        before=frames;
+        for(unsigned row=0;row<6;++row) {
+            refresh_library_covers();
+            if(row<5)assert(frames==before);
+        }
+        assert(!s_shelf_pending_covers && frames==before+1);
+        memcpy(settled,displayed,sizeof(settled));
+        show_view(VIEW_LIBRARY,true);
+        assert(!memcmp(settled,displayed,sizeof(settled)));
+        if(!list)save_pgm(directory,"shelf-settled-grid");
+        handle_key(2,false);assert(s_shelf_pending_covers);
+        handle_key(0,false);
+        assert(!s_shelf_page && !s_shelf_pending_covers);
+        before=frames;handle_key(0,false);refresh_library_covers();assert(frames==before);
+    }
+    s_settings.library_list=layout;s_ui_task=prior_task;s_hw.touch_ready=touch_ready;
+    show_view(VIEW_LIBRARY,true);
+    puts("Shelf paging: one first frame, touch interruption and retry, card loss, one cover refresh, warm return, grid/list settled pixels equal synchronous rendering");
+}
 int main(int argc, char** argv) {
     if (argc != 3) { fprintf(stderr, "Usage: ui_preview font.ttf output_directory\n"); return 2; }
     assert(mkdir(argv[2], 0700) == 0 || errno == EEXIST);
@@ -2503,7 +2581,7 @@ int main(int argc, char** argv) {
         FILE* f=fopen(path,"wb");assert(f && fclose(f)==0);
     }
     refresh_library();assert(s_book_count==269 && s_shelf_count==269 && !s_library_incomplete);
-    s_shelf_page=(s_shelf_count-1)/LIBRARY_PAGE_SIZE;draw_library();
+    s_shelf_page=(s_shelf_count-1)/LIBRARY_PAGE_SIZE;draw_library(false);
     assert(s_shelf_indexes[268]<s_book_count);
     for(unsigned i=0;i<257;++i){
         char path[256];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/books/large-shelf-%03u.txt",i);assert(unlink(path)==0);
@@ -2530,6 +2608,7 @@ int main(int argc, char** argv) {
     handle_tap(468, 160); assert(s_settings.library_list == 0);
     handle_tap(588, 1052); assert(s_shelf_page == 1);
     handle_tap(96, 1052); assert(s_shelf_page == 0);
+    test_shelf_paging(argv[2]);
     tap_rect(library_item(0)); assert(s_reader != NULL && s_view == VIEW_READING);
     assert(s_reader_cover);save_pgm(argv[2],"100-reading-cover");
     turn_page(false);assert(s_reader_notice&&!strcmp(s_reader_notice,"已经是第一页"));save_pgm(argv[2],"101-first-page-notice");

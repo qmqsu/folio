@@ -54,6 +54,8 @@ static void* storage_alloc(size_t size) {
 #include <sys/statvfs.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#elif defined(__CYGWIN__)
+#include <cygwin/fs.h>
 #endif
 #include <time.h>
 static pthread_mutex_t storage_mutex;
@@ -90,6 +92,9 @@ static void* storage_alloc(size_t size) { return malloc(size); }
 #define STORAGE_WAIT_MS 500
 __attribute__((weak, noinline)) bool folio_storage_cancelled(void) { return false; }
 __attribute__((weak, noinline)) bool folio_io_cancelled(void) { return false; }
+__attribute__((weak, noinline)) void folio_storage_progress(unsigned entries, uint64_t bytes) {
+    (void)entries; (void)bytes;
+}
 typedef struct {
     uint64_t device, inode, bytes;
     int64_t modified, changed;
@@ -381,6 +386,7 @@ static bool collect(const char* target, bool recursive, inventory_t* inventory, 
                 okay = fail(error, error_cap, "文件不安全、发生变化，或无法读取。"); break;
             }
             okay = append_record(inventory, child, &info, error, error_cap);
+            folio_storage_progress((unsigned)inventory->count, 0);
             if (!(inventory->count % 64)) storage_yield();
         }
         if (closedir(directory)) okay = fail(error, error_cap, "关闭文件夹时发生读写错误。");
@@ -450,18 +456,46 @@ static int directory_order(const void* a, const void* b) {
     if (first->directory != second->directory) return first->directory ? -1 : 1;
     return strcmp(first->path, second->path);
 }
-static bool visible_record(const record_t* record,const inventory_t* inventory) {
-    const char* name=strrchr(record->path,'/')+1;
-    if(name[0]=='.')return false;
-    if(record->directory)return true;
-    const char* ext=strrchr(record->path,'.');
-    if(!ext || (strcasecmp(ext,".jpg") && strcasecmp(ext,".jpeg") && strcasecmp(ext,".png")))return true;
-    size_t stem=(size_t)(ext-record->path);
+typedef struct { const char* path; size_t length; } file_stem_t;
+static int stem_order(const void* left, const void* right) {
+    const file_stem_t* a=left;
+    const file_stem_t* b=right;
+    int order=memcmp(a->path,b->path,a->length<b->length?a->length:b->length);
+    if(order)return order;
+    return (a->length>b->length)-(a->length<b->length);
+}
+static bool filter_book_covers(inventory_t* inventory, size_t* available, char* error, size_t cap) {
+    if(!*available)return true;
+    file_stem_t* books=storage_alloc(*available*sizeof(*books));
+    if(!books)return fail(error,cap,"内存不足，无法读取文件列表。");
+    size_t count=0;
     for(size_t i=1;i<inventory->count;++i){
-        const char* path=inventory->records[i].path;
-        if(!inventory->records[i].directory && strlen(path)>stem && !strncmp(path,record->path,stem) &&
-            (!strcasecmp(path+stem,".pdf") || !strcasecmp(path+stem,".txt") || !strcasecmp(path+stem,".epub") || !strcasecmp(path+stem,".wrb")))return false;
+        const record_t* r=&inventory->records[i];
+        const char* ext=strrchr(strrchr(r->path,'/')+1,'.');
+        if(!r->directory && ext && (!strcasecmp(ext,".pdf") || !strcasecmp(ext,".txt") ||
+           !strcasecmp(ext,".epub") || !strcasecmp(ext,".wrb")))
+            books[count++]=(file_stem_t){r->path,(size_t)(ext-r->path)};
     }
+    qsort(books,count,sizeof(*books),stem_order);
+    // Keep the inventory in place until the last lookup releases references to it.
+    for(size_t i=1;i<inventory->count;++i){
+        if(i%64==0){storage_yield();if(cancelled(error,cap)){free(books);return false;}}
+        record_t* r=&inventory->records[i];
+        const char* name=strrchr(r->path,'/')+1;
+        const char* ext=strrchr(name,'.');
+        if(*name=='.')continue;
+        if(!r->directory && ext && (!strcasecmp(ext,".jpg") || !strcasecmp(ext,".jpeg") || !strcasecmp(ext,".png"))){
+            file_stem_t key={r->path,(size_t)(ext-r->path)};
+            if(bsearch(&key,books,count,sizeof(*books),stem_order))r->path[0]=0;
+        }
+    }
+    free(books);
+    size_t kept=0;
+    for(size_t i=1;i<inventory->count;++i){
+        record_t* r=&inventory->records[i];
+        if(r->path[0] && strrchr(r->path,'/')[1]!='.')inventory->records[++kept]=*r;
+    }
+    *available=kept;
     return true;
 }
 static bool storage_list_filtered(const char* path, size_t offset, bool show_internal,bool wallpapers,
@@ -486,11 +520,7 @@ static bool storage_list_filtered(const char* path, size_t offset, bool show_int
         }
         available=kept;
     } else if(!show_internal){
-        size_t kept=0;
-        /* Mark first: filtering must not overwrite companions used by later checks. */
-        for(size_t i=1;i<inventory.count;++i)if(!visible_record(&inventory.records[i],&inventory))inventory.records[i].path[0]=0;
-        for(size_t i=1;i<inventory.count;++i)if(inventory.records[i].path[0])inventory.records[++kept]=inventory.records[i];
-        available=kept;
+        if(!filter_book_covers(&inventory,&available,error,error_cap))goto done;
     }
     if (available) qsort(inventory.records + 1, available, sizeof(record_t), directory_order);
     size_t written = 0;
@@ -964,6 +994,8 @@ static bool wallpaper_rename(const identity_t* expected) {
     if(okay) {
 #if defined(__APPLE__)
         okay=renameatx_np(root,"wallpapers",root,FOLIO_PICTURE_DIRECTORY,RENAME_EXCL)==0;
+#elif defined(__CYGWIN__)
+        okay=renameat2(root,"wallpapers",root,FOLIO_PICTURE_DIRECTORY,RENAME_NOREPLACE)==0;
 #elif defined(__linux__) && defined(SYS_renameat2)
         okay=syscall(SYS_renameat2,root,"wallpapers",root,FOLIO_PICTURE_DIRECTORY,1u)==0; /* RENAME_NOREPLACE */
 #else
@@ -1053,10 +1085,9 @@ static bool opened_file_matches(FILE* file, const record_t* record) {
 #endif
 }
 static bool fingerprint(inventory_t* inventory, digest_t* digest, folio_storage_preview_t* preview,
-                         char* error, size_t error_cap) {
+                         uint8_t* buffer, size_t buffer_size, char* error, size_t error_cap) {
     qsort(inventory->records, inventory->count, sizeof(record_t), path_order);
     *digest = (digest_t){UINT64_C(14695981039346656037), UINT64_C(0x243f6a8885a308d3)};
-    uint8_t buffer[4096];
     preview->bytes = 0; preview->file_count = 0; preview->directory_count = 0;
     for (size_t i = 0; i < inventory->count; ++i) {
         if (cancelled(error, error_cap)) return false;
@@ -1078,11 +1109,12 @@ static bool fingerprint(inventory_t* inventory, digest_t* digest, folio_storage_
         uint64_t read_bytes = 0;
         while (okay) {
             if (cancelled(error, error_cap)) { okay = false; break; }
-            size_t got = fread(buffer, 1, sizeof(buffer), file);
+            size_t got = fread(buffer, 1, buffer_size, file);
             if (!got) { if (ferror(file)) okay = false; break; }
             read_bytes += got;
             if (read_bytes > id->bytes) { okay = false; break; }
             hash_bytes(digest, buffer, got);
+            folio_storage_progress((unsigned)i + 1, preview->bytes - id->bytes + read_bytes);
             if (!(read_bytes % (64u * 1024u))) storage_yield();
         }
         if (read_bytes != id->bytes || !opened_file_matches(file, record)) okay = false;
@@ -1094,11 +1126,21 @@ static bool fingerprint(inventory_t* inventory, digest_t* digest, folio_storage_
     }
     /* Catch a directory mutation while the file payloads were being read. */
     for (size_t i = 0; i < inventory->count; ++i) {
+        if (cancelled(error, error_cap)) return false;
         const record_t* record = &inventory->records[i]; struct stat info;
         if (!safe_stat(record->path, &info) || !same_identity(record->identity, identity(&info), false))
             return fail(error, error_cap, "预览期间目标发生变化，请重新预览。");
     }
     return true;
+}
+static bool fingerprint_tree(inventory_t* inventory, digest_t* digest, folio_storage_preview_t* preview,
+                             char* error, size_t error_cap) {
+    const size_t size = 8192;
+    uint8_t* buffer = storage_alloc(size);
+    if (!buffer) return fail(error, error_cap, "内存不足，无法核对文件。");
+    bool ok = fingerprint(inventory, digest, preview, buffer, size, error, error_cap);
+    free(buffer);
+    return ok;
 }
 bool folio_storage_preview_delete(const char* path, folio_storage_preview_t* result,
                                   char* error, size_t error_cap) {
@@ -1112,7 +1154,7 @@ bool folio_storage_preview_delete(const char* path, folio_storage_preview_t* res
     if (!strcmp(preview.path, FOLIO_SD_ROOT)) { fail(error, error_cap, "不能删除 TF 卡根目录。"); goto done; }
     if (!collect(preview.path, true, &inventory, error, error_cap)) goto done;
     preview.directory = inventory.records[0].directory;
-    if (!fingerprint(&inventory, &digest, &preview, error, error_cap)) goto done;
+    if (!fingerprint_tree(&inventory, &digest, &preview, error, error_cap)) goto done;
     if (++next_token == 0) ++next_token;
     preview.token = next_token; pending_preview = preview; pending_digest = digest; preview_valid = true;
     *result = preview; okay = true;
@@ -1129,7 +1171,7 @@ bool folio_storage_commit_delete(const folio_storage_preview_t* preview, char* e
     preview_valid = false; /* Every attempted commit consumes the confirmation. */
     folio_storage_preview_t current = {0}; digest_t digest;
     if (!collect(pending_preview.path, true, &inventory, error, error_cap) ||
-        !fingerprint(&inventory, &digest, &current, error, error_cap)) goto done;
+        !fingerprint_tree(&inventory, &digest, &current, error, error_cap)) goto done;
     if (digest.first != pending_digest.first || digest.second != pending_digest.second ||
         current.bytes != pending_preview.bytes || current.file_count != pending_preview.file_count ||
         current.directory_count != pending_preview.directory_count) {
@@ -1138,10 +1180,14 @@ bool folio_storage_commit_delete(const folio_storage_preview_t* preview, char* e
     /* Reverse lexical order guarantees children precede their parent. Only the
      * validated inventory is removed: new entries make rmdir fail, never erased. */
     for (size_t i = inventory.count; i > 0; --i) {
-        if (cancelled(error, error_cap)) goto done;
+        if (cancelled(error, error_cap)) {
+            if (i < inventory.count) fail(error, error_cap, "删除已取消，部分文件已删除，请刷新列表。");
+            goto done;
+        }
         if (!safe_remove(&inventory.records[i - 1])) {
             fail(error, error_cap, "删除已停止：TF 卡或文件发生变化，或读写失败。请刷新文件列表。"); goto done;
         }
+        folio_storage_progress((unsigned)(inventory.count - i + 1), current.bytes);
         storage_yield();
     }
     okay = true;

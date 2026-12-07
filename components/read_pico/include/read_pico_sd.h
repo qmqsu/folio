@@ -29,6 +29,11 @@ typedef struct {
 } read_pico_sd_info_t;
 
 esp_err_t read_pico_sd_start_probe(void);
+/// Monitor card detect independently of filesystem and display operations.
+esp_err_t read_pico_sd_start_monitor(void);
+bool read_pico_sd_media_lost(void);
+/// Check the retained card before resuming I/O after light sleep.
+bool read_pico_sd_check_retained(void);
 /// 查询实时 CD 并锁存失效，不卸载卡；拔卡后容量清零，重新插入也须显式 remount。
 /// / Sample live CD and latch invalidation without unmounting; removal clears capacity and reinsertion requires explicit remount.
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info);

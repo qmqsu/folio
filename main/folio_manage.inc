@@ -19,9 +19,116 @@ static void enter_transfer(void) {
     }
     s_transfer_tab=0;show_view(VIEW_TRANSFER,true);
 }
+typedef enum { FILE_LIST, FILE_SPACE, FILE_PREVIEW, FILE_DELETE } file_work_t;
+static struct {
+    file_work_t operation;
+    atomic_bool done;
+    atomic_uint entries, mib;
+    bool okay;
+    char error[192];
+} file_job;
+
+void folio_storage_progress(unsigned entries, uint64_t bytes) {
+    if (!s_file_worker) return;
+    atomic_store(&file_job.entries, entries);
+    atomic_store(&file_job.mib, (unsigned)(bytes >> 20));
+}
+
+static void file_task(void* unused) {
+    (void)unused;
+    s_file_worker = true;
+    char* error = file_job.error;
+    size_t cap = sizeof(file_job.error);
+    uint64_t capacity, available;
+    switch (file_job.operation) {
+        case FILE_LIST:
+            file_job.okay = folio_storage_list_view(s_file_directory, s_file_page*7, s_files_show_internal,
+                s_file_entries, 7, &s_file_count, &s_file_total, error, cap);
+            break;
+        case FILE_SPACE:
+            file_job.okay = folio_storage_space(&capacity, &available, error, cap) &&
+                folio_storage_scan(capacity, available, &s_storage_summary, error, cap);
+            break;
+        case FILE_PREVIEW:
+            file_job.okay = folio_storage_preview_delete(s_file_selected.path, &s_delete_preview, error, cap);
+            break;
+        case FILE_DELETE:
+            file_job.okay = folio_storage_commit_delete(&s_delete_preview, error, cap);
+            break;
+    }
+    s_file_worker = false;
+    atomic_store(&file_job.done, true);
+    vTaskDelete(NULL);
+}
+
+static bool run_file_job(file_work_t operation, char* error, size_t cap) {
+    static const char* const titles[] = {"正在读取文件夹", "正在统计 TF 卡空间", "正在核对删除范围", "正在核对并删除"};
+    read_pico_sd_info_t media;
+    esp_err_t err = read_pico_sd_get_info(&media);
+    if (err != ESP_OK || !media.mounted) {
+        snprintf(error, cap, "%s", card_problem(err,&media));
+        return false;
+    }
+    file_job.operation = operation;
+    file_job.error[0] = 0;
+    atomic_store(&file_job.done, false);
+    atomic_store(&s_file_cancel, false);
+    atomic_store(&file_job.entries, 0);
+    atomic_store(&file_job.mib, 0);
+    if (xTaskCreate(file_task, "folio_files", 12288, NULL, 4, NULL) != pdPASS) {
+        snprintf(error, cap, "内存不足，无法开始文件操作。");
+        return false;
+    }
+    int64_t draw_at = esp_timer_get_time() + 200000, card_at = draw_at;
+    bool drawn = false, cancel_down = false;
+    unsigned last_entries = 0, last_mib = 0;
+    bool last_cancel = false;
+    while (!atomic_load(&file_job.done)) {
+        int64_t now = esp_timer_get_time();
+        bool lost = read_pico_sd_media_lost();
+        if (lost || folio_main_io_cancelled() || s_deferred_power != FOLIO_POWER_NONE) atomic_store(&s_file_cancel, true);
+        if (now >= card_at) {
+            read_pico_sd_info_t info;
+            if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted) atomic_store(&s_file_cancel, true);
+            card_at = now + 1000000;
+        }
+        if (now >= draw_at && !lost && !folio_power_shutdown_pending()) {
+            unsigned entries = atomic_load(&file_job.entries), mib = atomic_load(&file_job.mib);
+            bool cancel = atomic_load(&s_file_cancel);
+            if (!drawn || entries != last_entries || mib != last_mib || cancel != last_cancel) {
+                char progress[80];
+                snprintf(progress, sizeof(progress), "已处理 %u 项 · 已核对 %u MiB", entries, mib);
+                page_header(NULL, titles[operation], NULL);
+                centered_in((EpdRect){48,440,588,120},32,INK,progress);
+                action(done_rect(), cancel ? "正在停止" : "停止", false);
+                present(false);
+                drawn = true;
+                last_entries = entries; last_mib = mib; last_cancel = cancel;
+            }
+            draw_at = now + 1500000;
+        }
+        cst836u_touch_t touch = {0};
+        if (drawn && s_hw.touch_ready && cst836u_read(s_hw.touch, &touch) == ESP_OK) {
+            if (touch.touched) cancel_down = touch.count == 1 && hit(done_rect(), touch.x, touch.y);
+            else if (cancel_down) {
+                atomic_store(&s_file_cancel, true);
+                cancel_down = false;
+                draw_at = now;
+            }
+        }
+        read_pico_epd_service();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (drawn) s_ignore_until_release = true;
+    s_last_activity = esp_timer_get_time();
+    if (!file_job.okay && operation == FILE_DELETE) folio_storage_cancel_delete();
+    if (!file_job.okay) snprintf(error, cap, "%s", file_job.error);
+    return file_job.okay;
+}
+
 static void refresh_files(void) {
     char error[192];
-    if(!folio_storage_list_view(s_file_directory,s_file_page*7,s_files_show_internal,s_file_entries,7,&s_file_count,&s_file_total,error,sizeof(error))) {
+    if(!run_file_job(FILE_LIST,error,sizeof(error))) {
         show_error(error,VIEW_DEVICE);return;
     }
     if(s_file_page && !s_file_count) {s_file_page=0;refresh_files();return;}
@@ -36,10 +143,9 @@ static void refresh_files(void) {
 }
 static void enter_storage(void) {
     read_pico_sd_info_t info={0};char error[192];
-    if(read_pico_sd_get_info(&info)!=ESP_OK || !info.mounted) {show_error("TF 卡未就绪，请重新插入并扫描。",VIEW_DEVICE);return;}
-    show_busy("正在统计 TF 卡空间");
-    if(!folio_storage_space(&info.capacity_bytes,&info.free_bytes,error,sizeof(error)) ||
-        !folio_storage_scan(info.capacity_bytes,info.free_bytes,&s_storage_summary,error,sizeof(error)))show_error(error,VIEW_DEVICE);
+    esp_err_t err=read_pico_sd_get_info(&info);
+    if(err!=ESP_OK || !info.mounted) {show_error(card_problem(err,&info),VIEW_DEVICE);return;}
+    if(!run_file_job(FILE_SPACE,error,sizeof(error)))show_error(error,VIEW_DEVICE);
     else show_view(VIEW_STORAGE,true);
 }
 static void enter_file_directory(const char* path) {
@@ -85,9 +191,12 @@ static void delete_selected(void) {
         folio_font_close(s_font);s_font=fallback;snprintf(s_active_font,sizeof(s_active_font),"%s",FOLIO_FONT_BUILTIN_PATH);
     }
     if(metadata_changed){activity_close();catalog_close();}
-    bool okay=folio_storage_commit_delete(&s_delete_preview,error,sizeof(error));
     folio_storage_unlock();
+    bool okay=run_file_job(FILE_DELETE,error,sizeof(error));
+    s_library_fresh=false;
     if(folio_power_shutdown_pending()){emergency_shutdown();return;}
+    read_pico_sd_info_t media;
+    if(read_pico_sd_get_info(&media)!=ESP_OK || !media.mounted){(void)handle_card_lost();return;}
     if(metadata_changed){
         s_activity=folio_activity_open();s_catalog=folio_catalog_open();
         s_activity_save_failed=false;
@@ -232,7 +341,7 @@ static bool manage_tap(int x,int y) {
         else if(hit(done_rect(),x,y)) {
             char error[192];
             if(!save_reader() || !activity_flush() || !catalog_save())show_error("记录未能保存，已取消删除。",VIEW_FILE_ACTION);
-            else if(!folio_storage_preview_delete(s_file_selected.path,&s_delete_preview,error,sizeof(error)))show_error(error,VIEW_FILE_ACTION);
+            else if(!run_file_job(FILE_PREVIEW,error,sizeof(error)))show_error(error,VIEW_FILE_ACTION);
             else show_view(VIEW_DELETE_CONFIRM,true);
         }return true;
     }

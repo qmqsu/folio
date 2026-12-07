@@ -59,6 +59,7 @@ esp_err_t read_pico_init(read_pico_handle_t* hw) {
     epd_init(&epd_board_read_pico, &E0470_DISPLAY, EPD_LUT_1K);
     // CD 走 FCA9555，必须等板级 I2C 起来再探测。
     // / CD is on the FCA9555; probe after board I2C is up.
+    if (read_pico_sd_start_monitor() != ESP_OK) ESP_LOGW(TAG, "SD detect monitor unavailable");
     read_pico_sd_start_probe();
     epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
     // 板级默认 12MHz，锁到实测稳定的 18MHz；消隐和 CKV 一起按新频率重解。

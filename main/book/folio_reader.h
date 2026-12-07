@@ -39,6 +39,8 @@ folio_reader_t* folio_reader_open(const folio_book_t* book, folio_font_t* font);
 folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_font_t* font,
                                               const folio_reader_options_t* options);
 void folio_reader_close(folio_reader_t* reader);
+// Release read handles without saving to a removed volume.
+void folio_reader_discard(folio_reader_t* reader);
 bool folio_reader_save(folio_reader_t* reader);
 /* Present the new page before persisting progress with folio_reader_save. */
 bool folio_reader_turn(folio_reader_t* reader, bool next);

@@ -15,12 +15,13 @@ constexpr size_t kMaxChapters = 512;
 enum class ErrorCode : uint8_t {
     None, InvalidArgument, NotLoggedIn, SessionExpired, Cancelled, Timeout,
     Transport, Http, Permission, Unsupported, Limit, Malformed, NoMemory,
-    Clock, Conflict, Uncertain, NameResolution, Connection, Certificate, Storage
+    Clock, Conflict, Uncertain, NameResolution, Connection, Certificate, Storage, AccessDenied
 };
 struct Error {
     ErrorCode code = ErrorCode::None;
     int http_status = 0;
     int server_code = 0;
+    uint32_t retry_after_utc = 0;
     char message[160] = {};
 };
 struct CancelCheck {
@@ -37,6 +38,7 @@ struct Progress {
     bool has_offset = false;
     bool empty_web_record = false; // Identified book with an explicit, uninitialized Web record.
     bool has_reading_time = false; // Missing fields are not a zero-second total.
+    bool time_from_record = false; // Keep the same counter across upload readbacks.
     bool SamePosition(const Progress& other) const noexcept;
 };
 struct Book {
@@ -86,6 +88,7 @@ struct HttpResponse {
     HttpResponse& operator=(HttpResponse&&) noexcept = default;
     HttpResponse(const HttpResponse&) = delete;
     int status = 0;
+    uint32_t retry_after_utc = 0;
     ErrorCode failure = ErrorCode::None;
     RequestPhase phase = RequestPhase::Setup;
     size_t received_bytes = 0;
@@ -97,6 +100,7 @@ struct HttpResponse {
 using Transport = void (*)(const HttpRequest&, HttpResponse*, CancelCheck, void*);
 void EspTransport(const HttpRequest&, HttpResponse*, CancelCheck, void*);
 void EspTransportDisconnect() noexcept;
+uint32_t RetryAfterUtc(const char* value, int64_t now) noexcept;
 // Internal bounded HTML token probe, shared by the ESP transport and host tests.
 bool ExtractReaderField(const std::string& window, const char* key, std::string* value);
 
@@ -124,7 +128,6 @@ public:
     void Disconnect() noexcept; // closes ESP keep-alive and clears reader tokens
     bool BeginQrLogin(QrSession*, Error*) noexcept; // clears previous account first
     bool PollQrLogin(const QrSession&, const std::string& otp, QrState*, Error*) noexcept;
-    bool RenewSession(Error*) noexcept;
     bool FetchShelf(ShelfSink&, std::vector<uint16_t>* order, Error*) noexcept;
     bool FetchChapters(const std::string& book_id, std::vector<Chapter>*, Error*) noexcept;
     bool FetchChapter(const std::string& book_id, const Chapter&, ChapterContent*, Error*) noexcept;

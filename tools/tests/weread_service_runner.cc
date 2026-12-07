@@ -29,12 +29,21 @@ static bool station=true;
 static int tasks_created=0;
 static bool login_timeout, expire_progress, unknown_time;
 static bool time_only, phone_moves_during_verify;
-static bool empty_web_record, keep_empty_after_write, delay_cloud_total;
+static bool empty_web_record, keep_empty_after_write;
+enum class Credit { Immediate, Flat, Delayed, Partial, Extra, OtherField, Missing, Offline, Moved, Reject, DeniedOnReadback };
+static Credit credit=Credit::Immediate;
+static bool omit_time_field, use_record_field;
+static uint32_t deferred_seconds;
+static unsigned delayed_reads, failed_reads, progress_reads;
 static bool media_request,media_redirect,sent_cookie;
 static const esp_http_client_config_t* media_cfg;
 static std::string media_data;
 static uint32_t cloud_seconds=1234;
 static std::vector<unsigned char> stored_session,pending_session;
+static std::vector<unsigned char> stored_pause,pending_pause;
+static bool pause_key,stop_worker_on_receive;
+static int block_http;
+static std::string block_url;
 static bool nvs_fail_commit;static int nvs_commits;
 static bool large_shelf, partial_shelf;
 static int shelf_failures,shelf_calls,reader_failures,toc_calls,toc_failures;
@@ -58,6 +67,7 @@ void EspTransportDisconnect() noexcept {}
 void EspTransport(const HttpRequest& q,HttpResponse* r,CancelCheck cancel,void*){
  using namespace fixture;++network_calls;assert(!cancel());assert(q.url.rfind("https://weread.qq.com/",0)==0);
  r->status=200;r->sent=true;
+ if(block_http && q.url.find(block_url)!=std::string::npos){r->status=block_http;if(block_http==429)r->retry_after_utc=RetryAfterUtc("3600",std::time(nullptr));return;}
  if(q.url.find("getLoginUid")!=std::string::npos){r->body="{\"uid\":\"fixture_qr\"}";return;}
  if(q.url.find("getLoginInfo")!=std::string::npos){assert(q.timeout_ms==30000);if(login_timeout){r->failure=ErrorCode::Timeout;return;}r->body="{\"succeed\":true}";r->set_cookies={"wr_vid="+account,"wr_skey=NO_REAL_ACCOUNT"};return;}
  assert(q.cookie.find("wr_vid="+account)!=std::string::npos);
@@ -74,12 +84,35 @@ void EspTransport(const HttpRequest& q,HttpResponse* r,CancelCheck cancel,void*)
  if(time_only && q.url.find("/web/book/getProgress")!=std::string::npos){r->body=R"({"book":{"bookId":"book1","recordReadingTime":47}})";return;}
  if(empty_web_record && q.url.find("/web/book/getProgress")!=std::string::npos){r->body=R"({"bookId":"book1","book":{"recordReadingTime":0},"canFreeRead":0})";return;}
  if(phone_moves_during_verify && q.url.find("/web/book/chapter/e_")!=std::string::npos){++updated;++offset;phone_moves_during_verify=false;}
- if(q.url.find("/web/book/getProgress")!=std::string::npos){if(expire_progress){r->status=401;r->body="{}";return;}r->body="{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\""+uid+"\",\"chapterOffset\":"+std::to_string(offset)+",\"progress\":"+std::to_string(percent)+",\"updateTime\":"+std::to_string(updated)+",\"readingTime\":"+std::to_string(cloud_seconds)+"}}";return;}
+ if(q.url.find("/web/book/getProgress")!=std::string::npos){
+  ++progress_reads;
+  if(expire_progress){r->status=401;r->body="{}";return;}
+  if(failed_reads){--failed_reads;r->failure=ErrorCode::Timeout;return;}
+  if(delayed_reads)--delayed_reads;else {cloud_seconds+=deferred_seconds;deferred_seconds=0;}
+  const std::string total=omit_time_field?"":std::string(use_record_field?",\"recordReadingTime\":" : ",\"readingTime\":")+std::to_string(cloud_seconds);
+  r->body="{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\""+uid+"\",\"chapterOffset\":"+std::to_string(offset)+",\"progress\":"+std::to_string(percent)+",\"updateTime\":"+std::to_string(updated)+total+"}}";return;
+ }
  if(q.url.find("/web/book/chapter/e_")!=std::string::npos){assert(q.timeout_ms==60000);cJSON* j=cJSON_Parse(q.body.c_str());assert(j);int ch=chapter_index(str(j,"c"));cJSON_Delete(j);char tail=q.url.back();int part=tail=='0'?0:tail=='1'?1:2;++shard_calls[part];if(part==1&&shard_failures>0){--shard_failures;r->failure=ErrorCode::Timeout;return;}r->body=load(directory+"/c"+std::to_string(ch)+"_"+std::to_string(part));return;}
  if(q.url=="https://weread.qq.com/web/book/read"){
   if(empty_web_record){assert(q.body.find("\"rt\"")==std::string::npos);empty_web_record=keep_empty_after_write;}
   ++read_posts;cJSON* j=cJSON_Parse(q.body.c_str());assert(j);int ch=chapter_index(str(j,"c"));uid="c"+std::to_string(ch);offset=cJSON_GetObjectItem(j,"co")->valueint;percent=cJSON_GetObjectItem(j,"pr")->valueint;++updated;
-  if(cJSON_GetObjectItem(j,"rt")){++time_posts;if(!delay_cloud_total)cloud_seconds+=(uint32_t)cJSON_GetObjectItem(j,"rt")->valueint;if(fail_ack_save){rename_failure=true;fail_ack_save=false;}}
+  if(cJSON* rt=cJSON_GetObjectItem(j,"rt")){
+   ++time_posts;const uint32_t seconds=rt->valueint;
+   switch(credit){
+   case Credit::Immediate:cloud_seconds+=seconds;break;
+   case Credit::Flat:break;
+   case Credit::Delayed:delayed_reads=1;deferred_seconds=seconds;break;
+   case Credit::Partial:cloud_seconds+=seconds/2;break;
+   case Credit::Extra:cloud_seconds+=seconds+1;break;
+   case Credit::OtherField:cloud_seconds+=seconds;use_record_field=true;break;
+   case Credit::Missing:omit_time_field=true;break;
+   case Credit::Offline:failed_reads=3;break;
+   case Credit::DeniedOnReadback:block_url="getProgress";block_http=403;break;
+   case Credit::Moved:cloud_seconds+=seconds;++offset;break;
+   case Credit::Reject:cJSON_Delete(j);r->body="{\"succ\":0}";return;
+   }
+   if(fail_ack_save){rename_failure=true;fail_ack_save=false;}
+  }
   cJSON_Delete(j);if(unknown_time){unknown_time=false;r->failure=ErrorCode::Timeout;return;}r->body="{\"succ\":1}";return;
  }
  assert(false && "unexpected protocol request");
@@ -89,15 +122,15 @@ extern "C" {
 void folio_pdf_metadata(const char*,char*,size_t,char*,size_t){assert(false && "unexpected PDF metadata in WeRead test");}
 esp_err_t nvs_flash_init(){return ESP_OK;}
 esp_err_t nvs_open(const char* name,nvs_open_mode_t,nvs_handle_t* h){assert(!strcmp(name,"folio_weread"));*h=1;return ESP_OK;}
-void nvs_close(nvs_handle_t){fixture::pending_session.clear();}
+void nvs_close(nvs_handle_t){fixture::pending_session.clear();fixture::pending_pause.clear();}
 esp_err_t nvs_get_blob(nvs_handle_t,const char* key,void* out,size_t* size){
- assert(!strcmp(key,"session"));auto& data=fixture::stored_session;if(data.empty())return ESP_ERR_NVS_NOT_FOUND;
+ assert(!strcmp(key,"session") || !strcmp(key,"access_pause"));auto& data=!strcmp(key,"session")?fixture::stored_session:fixture::stored_pause;if(data.empty())return ESP_ERR_NVS_NOT_FOUND;
  if(!out){*size=data.size();return ESP_OK;}if(*size<data.size())return ESP_FAIL;
  memcpy(out,data.data(),data.size());*size=data.size();return ESP_OK;
 }
-esp_err_t nvs_set_blob(nvs_handle_t,const char* key,const void* data,size_t size){assert(!strcmp(key,"session"));const auto* p=(const unsigned char*)data;fixture::pending_session.assign(p,p+size);return ESP_OK;}
-esp_err_t nvs_erase_key(nvs_handle_t,const char* key){assert(!strcmp(key,"session"));fixture::pending_session.clear();return fixture::stored_session.empty()?ESP_ERR_NVS_NOT_FOUND:ESP_OK;}
-esp_err_t nvs_commit(nvs_handle_t){++fixture::nvs_commits;if(fixture::nvs_fail_commit)return ESP_FAIL;fixture::stored_session=fixture::pending_session;return ESP_OK;}
+esp_err_t nvs_set_blob(nvs_handle_t,const char* key,const void* data,size_t size){assert(!strcmp(key,"session") || !strcmp(key,"access_pause"));fixture::pause_key=!strcmp(key,"access_pause");const auto* p=(const unsigned char*)data;(fixture::pause_key?fixture::pending_pause:fixture::pending_session).assign(p,p+size);return ESP_OK;}
+esp_err_t nvs_erase_key(nvs_handle_t,const char* key){assert(!strcmp(key,"session"));fixture::pause_key=false;fixture::pending_session.clear();return fixture::stored_session.empty()?ESP_ERR_NVS_NOT_FOUND:ESP_OK;}
+esp_err_t nvs_commit(nvs_handle_t){++fixture::nvs_commits;if(fixture::nvs_fail_commit)return ESP_FAIL;if(fixture::pause_key)fixture::stored_pause=fixture::pending_pause;else fixture::stored_session=fixture::pending_session;return ESP_OK;}
 int folio_test_time_rename(const char* from,const char* to){
  if(fixture::rename_failure){fixture::rename_failure=false;errno=EIO;return -1;}
  struct stat st;if(!lstat(to,&st)){errno=EEXIST;return -1;}if(errno!=ENOENT)return -1;
@@ -118,7 +151,7 @@ struct fake_queue {size_t size;bool used;unsigned char data[256];};
 QueueHandle_t xQueueCreate(unsigned count,unsigned size){assert(count==1&&size<=256);static fake_queue q{};q.size=size;return &q;}
 BaseType_t xQueueReset(QueueHandle_t q){static_cast<fake_queue*>(q)->used=false;return pdTRUE;}
 BaseType_t xQueueSend(QueueHandle_t q,const void* p,TickType_t){auto* v=static_cast<fake_queue*>(q);if(v->used)return pdFALSE;memcpy(v->data,p,v->size);v->used=true;return pdTRUE;}
-BaseType_t xQueueReceive(QueueHandle_t q,void* p,TickType_t){auto* v=static_cast<fake_queue*>(q);if(!v->used)return pdFALSE;memcpy(p,v->data,v->size);v->used=false;return pdTRUE;}
+BaseType_t xQueueReceive(QueueHandle_t q,void* p,TickType_t){auto* v=static_cast<fake_queue*>(q);if(fixture::stop_worker_on_receive)stopping=true;if(!v->used)return pdFALSE;memcpy(p,v->data,v->size);v->used=false;return pdTRUE;}
 int esp_crt_bundle_attach(void*){return 0;}
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* config){
  using namespace fixture;std::string url=config->url;
@@ -195,6 +228,12 @@ static void test_standalone_epub(){
  folio_weread_record(healthy.c_str(),9,3,60);assert(record_error&&!folio_weread_flush());
  assert(load(slot)==corrupt);t=ledger();assert(t.pending==60&&t.position==3);
  assert(read_posts==0&&time_posts==0);
+ folio_weread_forget_card();assert(!record_error && !record_loaded);
+ folio_weread_record(healthy.c_str(),11,4,23);assert(record_dirty);
+ copy(open_path,healthy.c_str());folio_weread_forget_card();
+ uint32_t anchor=0;char handoff[256];
+ assert(folio_weread_flush() && !folio_weread_take_open(handoff,sizeof(handoff),&anchor));
+ t=ledger();assert(t.pending==60 && t.position==3);
  std::puts("Standalone EPUB isolation passed: clean card, zero-second and timed record, flush/start, healthy ledger preservation, corrupt ledger fail-closed; no time POSTs");
 }
 int main(int argc,char** argv){
@@ -213,10 +252,9 @@ int main(int argc,char** argv){
  assert(SaveSession(remembered));stored_session.back()^=1;assert(LoadSession(&restored)==SessionLoad::Invalid);
  session_loaded=false;assert(!restore_login()&&!client.LoggedIn()&&stored_session.empty());
  memset(remembered.skey,'x',sizeof(remembered.skey));assert(!SaveSession(remembered)&&!client.RestoreSession(remembered));
- // An unscanned long poll must preserve the same QR; bounded expiry, offline
- // errors and explicit OTP timeouts must still leave the waiting state.
- begin_login();assert(status.state==FOLIO_WR_LOGIN);std::string pending_qr=status.qr_url;
- login_timeout=true;poll_login(nullptr);assert(status.state==FOLIO_WR_LOGIN&&pending_qr==status.qr_url);
+ // A failed long poll stops, including when an OTP was submitted.
+ begin_login();assert(status.state==FOLIO_WR_LOGIN);int poll_before=network_calls;
+ login_timeout=true;poll_login(nullptr);assert(status.state==FOLIO_WR_ERROR&&network_calls==poll_before+1);
  tick+=181000000;poll_login(nullptr);assert(status.state==FOLIO_WR_ERROR);
  begin_login();station=false;poll_login(nullptr);assert(status.state==FOLIO_WR_ERROR);station=true;
  begin_login();poll_login("1234");assert(status.state==FOLIO_WR_ERROR);
@@ -265,15 +303,14 @@ int main(int argc,char** argv){
  large_shelf=false;fetch_shelf();choose_book(0);
  tick+=301000000;choose_book(0);assert(toc_calls==toc_before+1);
  // Retrying a failed directory resumes that read, never a shelf or a write.
- chapters_fetched=0;toc_failures=2;choose_book(0);assert(status.state==FOLIO_WR_ERROR&&!status.login_required);
+ chapters_fetched=0;toc_failures=1;choose_book(0);assert(status.state==FOLIO_WR_ERROR&&!status.login_required);
  int retry_shelf=shelf_calls,retry_writes=read_posts;execute({FOLIO_WR_RETRY,0,{}});
  assert(status.state==FOLIO_WR_BOOK&&shelf_calls==retry_shelf&&read_posts==retry_writes);
- // A transient shelf failure is retried once without logout. Persistent failure
- // retains the previous shelf and does not retry indefinitely or write progress.
+ // A failed refresh keeps the previous shelf without another request.
  int shelf_before=shelf_calls;shelf_failures=1;fetch_shelf();
- assert(shelf_calls==shelf_before+2&&status.state==FOLIO_WR_SHELF&&client.LoggedIn());
+ assert(shelf_calls==shelf_before+1&&status.state==FOLIO_WR_SHELF&&client.LoggedIn());
  shelf_before=shelf_calls;shelf_failures=3;int writes_before=read_posts;
- fetch_shelf();assert(shelf_calls==shelf_before+2&&status.state==FOLIO_WR_SHELF&&client.LoggedIn()&&shelf.order.size()==1&&read_posts==writes_before);
+ fetch_shelf();assert(shelf_calls==shelf_before+1&&status.state==FOLIO_WR_SHELF&&client.LoggedIn()&&shelf.order.size()==1&&read_posts==writes_before);
  shelf_failures=0;select_book();
  // A selected-chapter download publishes only that chapter.
  reader_failures=99;client.Disconnect();download(0,false);assert(status.state==FOLIO_WR_DOWNLOAD_ERROR);
@@ -281,7 +318,8 @@ int main(int argc,char** argv){
  reader_failures=99;download(0,false);assert(status.state==FOLIO_WR_DOWNLOAD_ERROR);
  reader_failures=0;execute({FOLIO_WR_RETRY_DOWNLOAD,0,{}});assert(status.state==FOLIO_WR_BOOK&&status.can_read);
  int first_before=shard_calls[0],middle_before=shard_calls[1],last_before=shard_calls[2];shard_failures=1;
- download(0,false);assert(status.can_read&&shard_calls[0]==first_before+1&&shard_calls[1]==middle_before+2&&shard_calls[2]==last_before+1);
+ download(0,false);assert(status.state==FOLIO_WR_DOWNLOAD_ERROR&&shard_calls[0]==first_before+1&&shard_calls[1]==middle_before+1&&shard_calls[2]==last_before);
+ execute({FOLIO_WR_RETRY_DOWNLOAD,0,{}});assert(status.can_read && shard_calls[2]==last_before+1);
  const std::string path=book_path;assert(path.find("[wr-626f6f6b31].epub")!=std::string::npos);
  assert(status.completed==1 && status.total==1);
  const char* presence_ids[]={"c0","c1","missing"};bool hints[3]={};
@@ -326,7 +364,7 @@ int main(int argc,char** argv){
  chapters.back().has_word_count=true;
  forget_record();folio_weread_record(path.c_str(),12,99,0);assert(folio_weread_flush());
  check_sync();assert(status.sync_local);upload(false);
- assert(read_posts==sent+2 && uid=="c0" && percent>0 && percent<25);
+ assert(read_posts==sent+1 && uid=="c0" && percent>0 && percent<25);
  // Fetch the remaining chapter and reselect via the encoded cache-path API.
  download(0,true);select_book();assert(status.can_read&&complete_cache_size());
  chapters.back().has_word_count=false;
@@ -367,7 +405,7 @@ int main(int argc,char** argv){
  check_sync();assert(read_posts==manual_posts);upload(false);
  assert(read_posts==manual_posts&&status.state!=FOLIO_WR_ERROR); // Already equal: no redundant write.
  offset+=3;++updated;check_sync();upload(false);
- assert(read_posts==manual_posts+2&&status.state!=FOLIO_WR_ERROR);
+ assert(read_posts==manual_posts+1&&status.state!=FOLIO_WR_ERROR);
  check_sync();use_cloud();assert(open_path[0]);open_path[0]=0;
  check_sync();
  // Server ACK succeeds, then the *real* ledger's acknowledgement rename fails.
@@ -384,19 +422,64 @@ int main(int argc,char** argv){
  use_cloud();open_path[0]=0;t=ledger();
  assert(t.cloud_valid && t.cloud_seconds==cloud_seconds && t.pending==pending_before && t.confirmed==confirmed_before && t.uncertain==uncertain_before);
  // Expiry has a finite error state and cannot keep writing or spinning until an explicit relogin.
- expire_progress=true;check_sync();assert(status.state==FOLIO_WR_ERROR && status.login_required && !status.busy);
+ expire_progress=true;check_sync();assert(status.state==FOLIO_WR_PAUSED && status.login_required && !status.busy);
  requests_before=network_calls;execute({FOLIO_WR_UPLOAD_SYNC,0,{}});assert(network_calls==requests_before);
- copy(requested_sync_path,path.c_str());execute({FOLIO_WR_RELOGIN,0,{}});
+ copy(requested_sync_path,path.c_str());execute({FOLIO_WR_RELOGIN,0,{}});assert(network_calls==requests_before);
+ execute({FOLIO_WR_RESUME,0,{}});
  assert(status.state==FOLIO_WR_LOGIN && !status.login_required && shelf.order.empty());
  expire_progress=false;int before_direct_shelf=shelf_calls;poll_login(nullptr);
  assert(status.state==FOLIO_WR_SYNC && shelf_calls==before_direct_shelf && !strcmp(requested_sync_path,path.c_str()));
- // A single manual upload drains acknowledged <=300-second chunks without a duplicate position write.
+ // A POST receipt with a flat total must not clear the entire 601-second queue.
  forget_record();folio_weread_record(path.c_str(),0,0,601);assert(folio_weread_flush());
- empty_web_record=true;delay_cloud_total=true;
+ empty_web_record=true;credit=Credit::Flat;
  check_sync();time_before=time_posts;upload_sync();t=ledger();
- assert(time_posts==time_before+3 && t.pending==0 && t.confirmed==confirmed_before+601 && status.state==FOLIO_WR_SYNC);
- assert(t.cloud_valid && t.cloud_seconds==cloud_seconds && strstr(status.message,"尚未确认"));
- delay_cloud_total=false;
+ assert(time_posts==time_before+1 && t.pending==301 && t.confirmed==confirmed_before && t.uncertain==uncertain_before+300);
+ assert(t.cloud_valid && t.cloud_seconds==cloud_seconds && status.state==FOLIO_WR_SYNC && strstr(status.message,"未确认"));
+ assert(status.pending_seconds==301 && status.uncertain_seconds==t.uncertain && !status.busy);
+ check_sync();assert(time_posts==time_before+1);
+ credit=Credit::Immediate;upload_sync();t=ledger();
+ assert(time_posts==time_before+3 && t.pending==0 && t.confirmed==confirmed_before+301 && t.uncertain==uncertain_before+300);
+ assert(strstr(status.message,"增加 301 秒"));
+ upload_sync();assert(time_posts==time_before+3 && strstr(status.message,"没有待提交"));
+ upload(true);assert(!status.busy && strstr(status.message,"没有待提交"));
+ enable_time(false);upload_sync();assert(time_posts==time_before+3 && strstr(status.message,"记录已关闭"));enable_time(true);
+
+ auto add_time=[&](unsigned seconds){
+     forget_record();folio_weread_record(path.c_str(),0,0,seconds);assert(folio_weread_flush());check_sync();
+ };
+ // No baseline leaves every second pending. A delayed counter ends this upload.
+ add_time(601);time_before=time_posts;
+ enable_time(false);execute({FOLIO_WR_UPLOAD_SYNC,0,{}});assert(time_posts==time_before && ledger().pending==601 && strstr(status.message,"记录已关闭"));
+ enable_time(true);omit_time_field=true;upload_sync();t=ledger();
+ assert(time_posts==time_before && t.pending==601 && !status.cloud_time_available);
+ omit_time_field=false;check_sync();credit=Credit::Delayed;const unsigned reads=progress_reads;
+ confirmed_before=t.confirmed;upload_sync();t=ledger();
+ assert(time_posts==time_before+1 && progress_reads==reads+2 && t.pending==301 && t.confirmed==confirmed_before);
+ check_sync();credit=Credit::Immediate;upload_sync();t=ledger();
+ assert(time_posts==time_before+3 && t.pending==0 && t.confirmed==confirmed_before+301);
+ assert(t.cloud_valid && t.cloud_seconds==cloud_seconds && status.cloud_total_seconds==cloud_seconds);
+ std::puts("WeRead time credit passed: flat total quarantines 300s and retains 301s; delayed total stops after one readback");
+ // Both upload entry points verify the counter, source field and position. Ambiguous chunks survive a reload.
+ for(auto mode:{Credit::Flat,Credit::Partial,Credit::Extra,Credit::OtherField,Credit::Missing,Credit::Offline,Credit::Moved}){
+     credit=mode;add_time(20);auto before=ledger();time_before=time_posts;execute({FOLIO_WR_UPLOAD_TIME,0,{}});
+     t=ledger();assert(time_posts==time_before+1 && t.pending==0 && t.confirmed==before.confirmed && t.uncertain==before.uncertain+20);
+     assert(!status.busy && status.uncertain_seconds==t.uncertain);
+     if(mode==Credit::Moved){assert(status.state==FOLIO_WR_ERROR);--offset;}
+     omit_time_field=use_record_field=false;failed_reads=0;
+     check_sync();upload(true);assert(time_posts==time_before+1);
+ }
+ add_time(20);credit=Credit::Reject;time_before=time_posts;t=ledger();upload(true);
+ assert(ledger().pending==20 && ledger().uncertain==t.uncertain && time_posts==time_before+1);
+ use_record_field=true;credit=Credit::Immediate;check_sync();upload(true);
+ assert(time_posts==time_before+2 && ledger().pending==0 && ledger().confirmed==t.confirmed+20);
+ // A denial after the POST quarantines only the sent chunk. Neither reopening
+ // the sync view nor recovering the account may replay it.
+ credit=Credit::DeniedOnReadback;add_time(20);time_before=time_posts;t=ledger();upload(true);
+ assert(status.state==FOLIO_WR_PAUSED && time_posts==time_before+1 && !ledger().pending && ledger().uncertain==t.uncertain+20);
+ requests_before=network_calls;execute({FOLIO_WR_UPLOAD_SYNC,0,{}});assert(requests_before==network_calls);
+ block_http=0;credit=Credit::Immediate;execute({FOLIO_WR_RESUME,0,{}});
+ assert(time_posts==time_before+1 && status.state==FOLIO_WR_SYNC);
+ use_record_field=false;uncertain_before=ledger().uncertain;
  // A possibly accepted write is quarantined exactly once; later chunks are not sent.
  forget_record();folio_weread_record(path.c_str(),0,0,601);assert(folio_weread_flush());check_sync();
  time_before=time_posts;unknown_time=true;upload_sync();t=ledger();
@@ -415,5 +498,35 @@ int main(int argc,char** argv){
  assert(!folio_weread_start_sync("/not-a-book.epub",error,sizeof(error)));
  assert(folio_weread_start_sync(path.c_str(),error,sizeof(error)) && tasks_created==2 && !strcmp(requested_sync_path,path.c_str()));
  worker_alive=false;assert(folio_weread_stop());
+ // A denial in the middle of a download keeps both later shards and media idle.
+ station=true;stopping=false;requested_sync_path[0]=0;select_book();block_url="/web/book/chapter/e_1";block_http=403;
+ first_before=shard_calls[0];last_before=shard_calls[2];int covers_before=cover_requests;
+ download(0,false);
+ assert(status.state==FOLIO_WR_PAUSED && shard_calls[0]==first_before+1 && shard_calls[2]==last_before && cover_requests==covers_before);
+ block_http=0;execute({FOLIO_WR_RESUME,0,{}});
+ // A shelf rejection cannot renew, replay or send a queued command. A reboot
+ // restores the pause before doing any account I/O, including a direct sync.
+ for(int http:{401,403,429}){
+     station=true;stopping=false;block_url="/web/shelf/sync";block_http=http;
+     requests_before=network_calls;fetch_shelf();
+     assert(status.state==FOLIO_WR_PAUSED && network_calls==requests_before+1);
+     for(auto cmd:{FOLIO_WR_RELOGIN,FOLIO_WR_NEW_QR,FOLIO_WR_REFRESH,FOLIO_WR_RETRY,FOLIO_WR_UPLOAD_SYNC})
+         execute({cmd,0,{}});
+     assert(network_calls==requests_before+1);
+     access_pause=AccessPause::None;retry_after_utc=0;login_required=false;session_loaded=false;
+     assert(folio_weread_start_sync(path.c_str(),error,sizeof(error)));
+     stop_worker_on_receive=true;worker(nullptr);stop_worker_on_receive=false;
+     assert(status.state==FOLIO_WR_PAUSED && network_calls==requests_before+1 && !worker_alive);
+     stopping=false;station=true;block_http=0;
+     if(http==429){
+         execute({FOLIO_WR_RESUME,0,{}});
+         assert(network_calls==requests_before+1 && access_pause==AccessPause::RateLimited && retry_after_utc>std::time(nullptr));
+         retry_after_utc=(uint32_t)std::time(nullptr)-1; // Model the server deadline passing.
+     }
+     execute({FOLIO_WR_RESUME,0,{}});
+     if(http==401)poll_login(nullptr);
+     assert(access_pause==AccessPause::None && network_calls>requests_before+1);
+ }
+ std::puts("HTTP 401/403/429: one request, zero repeats after queued actions, re-entry and simulated reboot");
  std::printf("WeRead service integration passed: actual client/cache/storage/time; account isolation, partial-cache gate, lost ACK persistence, and stale handoff lifecycle (%d mock requests)\n",network_calls);
 }

@@ -51,6 +51,7 @@
 
 #define CTRL5_FIFO_EN 0x40
 #define CTRL5_LIR_INT1 0x08
+#define CTRL5_LIR_INT2 0x02
 #define CTRL5_D4D_INT1 0x04
 #define CTRL5_BOOT 0x80
 #define CTRL3_FIFO_8BIT 0x01
@@ -234,6 +235,12 @@ esp_err_t sc7a20h_apply_config(sc7a20h_handle_t h, const sc7a20h_sensor_config_t
 
 esp_err_t sc7a20h_power_down(sc7a20h_handle_t h) {
     if (h == NULL || h->dev == NULL) return ESP_ERR_INVALID_STATE;
+    if (h->ctrl5 & CTRL5_LIR_INT2) {
+        esp_err_t err = write_reg(h, SC7A20H_REG_AOI2_CFG, 0);
+        if (err != ESP_OK) return err;
+        err = write_ctrl5(h, h->ctrl5 & ~CTRL5_LIR_INT2);
+        if (err != ESP_OK) return err;
+    }
     esp_err_t err = write_reg(h, SC7A20H_REG_CTRL1, 0x00);
     if (err != ESP_OK) return err;
     h->powered = false;
@@ -641,6 +648,36 @@ esp_err_t sc7a20h_activity_config(sc7a20h_handle_t h, uint16_t ths_mg, uint8_t d
     err = sc7a20h_aoi_config(h, SC7A20H_AOI2, &cfg);
     if (err != ESP_OK) return err;
     return write_ctrl5(h, (uint8_t)((h->ctrl5 & ~0x20) | CTRL5_LIR_INT1 | (h->ctrl5 & CTRL5_FIFO_EN)));
+}
+
+esp_err_t sc7a20h_arm_horizontal_motion(sc7a20h_handle_t h) {
+    sc7a20h_sensor_config_t config = SC7A20H_CONFIG_IDLE;
+    config.odr = SC7A20H_ODR_100;
+    config.fs = SC7A20H_FS_2G;
+    esp_err_t err = sc7a20h_apply_config(h, &config);
+    if (err != ESP_OK) return err;
+    // Read Pico's reader uses high-pass AOI2, 192 mg for two samples.
+    // Select both signs of portrait X and latch across slow display refreshes.
+    const sc7a20h_aoi_cfg_t aoi = {
+        .cfg = SC7A20H_AOI_XH | SC7A20H_AOI_XL, .ths_mg = 192, .duration = 2,
+    };
+    err = write_ctrl2_hpf(h, motion_ctrl2(h, CTRL2_HPIS2));
+    if (err != ESP_OK) return err;
+    err = sc7a20h_aoi_config(h, SC7A20H_AOI2, &aoi);
+    if (err != ESP_OK) return err;
+    err = write_ctrl5(h, (h->ctrl5 & CTRL5_FIFO_EN) | CTRL5_LIR_INT2);
+    if (err != ESP_OK) return err;
+    int discarded;
+    return sc7a20h_read_horizontal_motion(h, &discarded);
+}
+
+esp_err_t sc7a20h_read_horizontal_motion(sc7a20h_handle_t h, int* direction) {
+    if (!direction) return ESP_ERR_INVALID_ARG;
+    sc7a20h_aoi_src_t src;
+    *direction = 0;
+    esp_err_t err = sc7a20h_aoi_read(h, SC7A20H_AOI2, &src);
+    if (err == ESP_OK && src.ia && src.xh != src.xl) *direction = src.xh ? 1 : -1;
+    return err;
 }
 
 esp_err_t sc7a20h_fifo_config(sc7a20h_handle_t h, const sc7a20h_fifo_cfg_t* cfg) {
