@@ -34,7 +34,7 @@ compile_ui() {
         -Wall -Wextra -Werror -Wno-unused-function "$@" \
         -DFOLIO_EPUB_HOST_TEST -Itools/tests/ui_stubs -Imain -Imain/book -Imain/net -Icomponents/sc7a20h/include \
         -idirafter tools/tests/online_update_stubs -idirafter tools/tests/pmu_stubs \
-        tools/tests/test_ui_preview.c components/sc7a20h/sc7a20h.c \
+        tools/tests/test_ui_preview.c components/sc7a20h/sc7a20h.c main/folio_motion.c \
         main/net/folio_upload.c main/net/folio_transfer_validate.c main/book/folio_xml.c main/book/folio_zip.c \
         main/folio_gfx.c main/folio_activity.c main/folio_storage.c main/book/folio_catalog.c main/book/folio_weread_cache.c \
         main/vendor/qrcodegen/qrcodegen.c main/book/folio_cover.c main/book/folio_wallpaper.c main/book/folio_font.c main/book/folio_reader.c \

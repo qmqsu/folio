@@ -71,6 +71,9 @@ extern const EpdWaveform E0470_GRAY8_WAVEFORM;
 #define E0470_WAVEFORM_FRAME_US 11090
 extern const EpdWaveform E0470_WAVEFORM;
 
+/// One-phase apply waveform for staggered GL16; per-band phase LUTs supply pixel actions.
+extern const EpdWaveform E0470_APPLY_WAVEFORM;
+
 /// 触摸笔迹跟手用的 8 帧短 DU，走 FAST 扫描（帧周期约 7ms）。
 /// 推动次数按 |to-from| 比例分配，满幅迁移往黑推 7 相、往白推 8 相。
 /// / 8-frame short DU for touch ink, FAST scan (~7 ms/frame). Push count

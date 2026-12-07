@@ -426,6 +426,15 @@ esp_err_t read_pico_probe_sensor(read_pico_handle_t* hw) {
     assert(sc7a20h_power_down(hw->sensor)==ESP_OK);
     hw->sensor_ready=true;return ESP_OK;
 }
+esp_err_t read_pico_accel_read(sc7a20h_handle_t sensor, sc7a20h_sample_t* sample) {
+    esp_err_t result=sc7a20h_read(sensor,sample);
+    if(result!=ESP_OK)return result;
+    int16_t x=sample->x_mg,y=sample->y_mg,z=sample->z_mg;
+    sample->x_mg=-y;sample->y_mg=-x;sample->z_mg=-z;
+    x=sample->x_raw;y=sample->y_raw;z=sample->z_raw;
+    sample->x_raw=-y;sample->y_raw=-x;sample->z_raw=-z;
+    return ESP_OK;
+}
 esp_err_t cst836u_read(void* touch, cst836u_touch_t* sample) {
     (void)touch; memset(sample, 0, sizeof(*sample));
     if(mock_shelf_touch && s_loading_shelf_cover) {
@@ -872,8 +881,17 @@ static void advance_clock(unsigned seconds) {
 
 static void motion_events(int64_t* now, unsigned polls, uint8_t source) {
     for (unsigned i = 0; i < polls; ++i) {
-        accel_registers[0x35] = source;
-        refresh_shake(false, *now += 20000);
+        int x=0,y=0,z=-1000;
+        // CPYOS Read Pico: raw chip X, negated gravity component, 80 ms polls.
+        if(source==0x42)x=-500;
+        else if(source==0x41)x=500;
+        else if(source==0x48)y=500;
+        else if(source==0x43){x=40;y=300;}
+        else if(source==0x02)z=-500;
+        chip_sample(x,y,z,0x0f);
+        *now += 80000;
+        mock_us = *now;
+        refresh_shake(false, *now);
     }
 }
 
@@ -887,7 +905,6 @@ static void test_page_controls(const char* directory) {
     chip_sample(-320,45,1000,0x0f);
     assert(sc7a20h_read(s_hw.sensor,&probe)==ESP_OK && probe.status==0x0f);
     assert(probe.x_mg==-320 && probe.y_mg==45 && probe.z_mg==1000);
-    unsigned diagnostic_reads=accel_status_reads;
     assert(sc7a20h_deinit(s_hw.sensor)==ESP_OK);
     s_hw.sensor=NULL;s_hw.sensor_ready=false;accel_registers[0x0f]=0;
     const int next[][2]={{342,0},{341,1215},{0,608},{683,607}};
@@ -924,61 +941,67 @@ static void test_page_controls(const char* directory) {
     }
     handle_key(1,false);tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));
     tap_rect(turn_choice(0,0));tap_rect(turn_choice(1,1));tap_rect(toggle_rect(800,true));
+    tap_rect(toggle_rect(968,true));
+    assert(s_settings.page_animation==1 && persisted_settings.page_animation==1);
+    save_pgm(directory,"reading-page-animation");
+    tap_rect(toggle_rect(968,false));assert(s_settings.page_animation==0);
     save_pgm(directory,"reading-shake-directions");
     tap_rect(back_rect());tap_rect(done_rect());
     assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
     int64_t now=mock_us;
-    motion_events(&now,30,0);
+    motion_events(&now,50,0);
     assert(accel_probes==1 && !s_hw.sensor_ready && folio_reader_position(s_reader)==start);
     accel_registers[0x0f]=0x11;
-    motion_events(&now,260,0);
+    motion_events(&now,600,0);
     assert(accel_probes==2 && s_hw.sensor_ready && sc7a20h_powered(s_hw.sensor));
-    assert(accel_registers[0x20]==0x5f && accel_registers[0x23]==0x80);
-    assert((accel_registers[0x21]&2) && (accel_registers[0x24]&2));
-    assert(accel_registers[0x34]==3 && accel_registers[0x36]==12 && accel_registers[0x37]==2);
-    // Direction comes from the first latched event, even if XYZ has already settled.
-    motion_events(&now,1,0x48); motion_events(&now,1,0x43); motion_events(&now,1,0x02);
+    if(accel_registers[0x20]!=0x2f || accel_registers[0x34]!=0)
+        fprintf(stderr,"shake config: ctrl1=%02x aoi2=%02x probes=%u configured=%d\n",
+            accel_registers[0x20],accel_registers[0x34],accel_probes,s_shake_configured);
+    assert(accel_registers[0x20]==0x2f && accel_registers[0x34]==0);
+    motion_events(&now,8,0x48); motion_events(&now,8,0x43); motion_events(&now,8,0x02);
     assert(folio_reader_position(s_reader)==start);
-    now+=450000;
+    motion_events(&now,140,0);
     motion_events(&now,1,0x42);
     uint32_t after=folio_reader_position(s_reader);assert(after>start);
     for(unsigned i=0;i<80;++i) motion_events(&now,1,i%2?0x42:0x41);
     assert(folio_reader_position(s_reader)==after);
-    motion_events(&now,48,0);
-    accel_registers[0x35]=0x41; refresh_shake(true,now+=20000);
+    motion_events(&now,140,0);
+    assert(folio_reader_position(s_reader)==after);
+    refresh_shake(true,now+=10000);
+    assert(folio_reader_position(s_reader)==after);
     motion_events(&now,1,0x41);
-    assert(folio_reader_position(s_reader)==after && !accel_registers[0x35]);
-    motion_events(&now,30,0);
+    assert(folio_reader_position(s_reader)==after);
+    motion_events(&now,140,0);
     motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
-    motion_events(&now,50,0);
+    motion_events(&now,140,0);
     accel_read_error=true;motion_events(&now,1,0x42);accel_read_error=false;
     accel_registers[0x20]=0;
-    motion_events(&now,85,0);
-    assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==start);
+    motion_events(&now,240,0);
+    assert(accel_registers[0x20]==0x2f && folio_reader_position(s_reader)==start);
     motion_events(&now,1,0x42);assert(folio_reader_position(s_reader)==after);
-    accel_registers[0x20]=0;motion_events(&now,150,0);
-    assert(accel_registers[0x20]==0x5f && folio_reader_position(s_reader)==after);
+    accel_registers[0x20]=0;motion_events(&now,300,0);
+    assert(accel_registers[0x20]==0x2f && folio_reader_position(s_reader)==after);
     motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
-    open_tools();refresh_shake(false,now+=20000);
-    assert(!accel_registers[0x20] && !accel_registers[0x34]);
-    tap_rect(done_rect());motion_events(&now,48,0);
+    open_tools();refresh_shake(false,now+=10000);
+    assert(!accel_registers[0x20]);
+    tap_rect(done_rect());motion_events(&now,140,0);
     motion_events(&now,1,0x42);assert(folio_reader_position(s_reader)==after);
     mock_lock_success=true;suspend_device(false);mock_lock_success=false;
     assert(s_view==VIEW_READING && !s_shake_configured);
-    now=esp_timer_get_time();motion_events(&now,1,0x41);
-    motion_events(&now,48,0);assert(folio_reader_position(s_reader)==after);
+    now=esp_timer_get_time();motion_events(&now,140,0);
     motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
-    open_tools();refresh_shake(false,now+=20000);
+    open_tools();refresh_shake(false,now+=10000);
     tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
     tap_rect(back_rect());tap_rect(done_rect());
+    unsigned disabled_status_reads=accel_status_reads;
     motion_events(&now,48,0);
     motion_events(&now,1,0x42);
     assert(!sc7a20h_powered(s_hw.sensor));
-    assert(accel_status_reads==diagnostic_reads);
+    assert(accel_status_reads==disabled_status_reads);
     assert(folio_reader_position(s_reader)==start && !s_settings.shake_next);
     assert(sc7a20h_deinit(s_hw.sensor)==ESP_OK);
     s_hw.sensor=NULL;s_hw.sensor_ready=false;
-    puts("SC7A20H register replay: power-up, latched AOI2, signed chip X turns, Y rejection, read failure and power-down passed");
+    puts("SC7A20H CPYOS replay: raw-axis gravity rate, one-flick latch, touch gating, read failure and power-down passed");
     puts("Shake recovery: missing boot sensor, rate-limited probe, lost ODR, menu return and wake handoff passed");
     int64_t last=s_last_activity;
     unsigned regions=region_frames;

@@ -529,6 +529,20 @@ enum EpdDrawError epd_draw_base(
     const EpdWaveform* waveform
 );
 
+/// kiikoread staggered-turn phase selection for the next single-frame scan.
+/// A line phase of -1 holds that row at zero voltage; other values select an
+/// absolute entry from phase_luts. Column bands are half-open physical ranges.
+void epd_set_line_phase_luts(const uint8_t* const* phase_luts, const int8_t* line_phase);
+void epd_set_col_phase_luts(
+    const uint8_t* const* phase_luts,
+    const int* x0,
+    const int* x1,
+    const int8_t* phase,
+    int band_count
+);
+/// Discard a staged phase configuration that was not consumed by a scan.
+void epd_clear_phase_luts(void);
+
 /// 把波形第 `frame` 相展开成 1ppB / S3 VE 用的 1K 表（256 × uint32）。
 void epd_build_1ppB_lut_1k(uint8_t* lut, const EpdWaveformPhases* phases, int frame);
 

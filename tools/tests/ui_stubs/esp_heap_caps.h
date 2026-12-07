@@ -4,6 +4,11 @@
 #define MALLOC_CAP_8BIT 2
 static inline void* heap_caps_malloc(size_t bytes, unsigned flags) { (void)flags; return malloc(bytes); }
 static inline void* heap_caps_calloc(size_t count, size_t bytes, unsigned flags) { (void)flags; return calloc(count, bytes); }
+static inline void* heap_caps_aligned_alloc(size_t alignment, size_t bytes, unsigned flags) {
+    (void)flags; void* ptr = NULL;
+    return posix_memalign(&ptr, alignment, bytes) == 0 ? ptr : NULL;
+}
+static inline void heap_caps_free(void* ptr) { free(ptr); }
 
 #define MALLOC_CAP_INTERNAL 4
 static inline size_t heap_caps_get_free_size(unsigned flags){(void)flags;return 65536;}

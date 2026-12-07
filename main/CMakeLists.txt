@@ -2,6 +2,8 @@ idf_component_register(
     SRCS
         "app_main.c"
         "folio_gfx.c"
+        "folio_motion.c"
+        "folio_page_turn.c"
         "folio_settings.c"
         "folio_power.c"
         "folio_activity.c"

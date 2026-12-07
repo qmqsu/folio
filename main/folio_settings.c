@@ -82,6 +82,7 @@ static bool valid_settings(const folio_settings_t* value) {
            value->progress_chapter <= 1 && value->underline <= 2 && value->underline_shade <= 2 &&
            value->weight_step >= -2 && value->weight_step <= 2 && value->auto_shutdown_enabled <= 1 && valid_auto_shutdown_minutes(value->auto_shutdown_minutes) &&
            value->tap_layout >= FOLIO_TAP_NEXT_RIGHT && value->tap_layout <= FOLIO_TAP_NEXT_TOP && value->shake_next <= 1 &&
+           value->page_animation <= 1 &&
            memchr(value->font_path, '\0', sizeof(value->font_path)) != NULL;
 }
 

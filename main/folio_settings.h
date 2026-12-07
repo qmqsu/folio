@@ -47,6 +47,7 @@ typedef struct {
     uint16_t auto_shutdown_minutes; // 30 (default), 180, or 360. Known old choices migrate on load.
     uint8_t tap_layout; // folio_tap_layout_t
     uint8_t shake_next;
+    uint8_t page_animation; // 0=ordinary refresh, 1=eight-band water ripple.
 } folio_settings_t;
 
 void folio_settings_defaults(folio_settings_t* settings);

@@ -21,6 +21,8 @@
 #include "folio_weread_paths.h"
 #include "folio_font.h"
 #include "folio_gfx.h"
+#include "folio_motion.h"
+#include <folio_page_turn.h>
 #include "folio_power.h"
 #include "folio_reader.h"
 #include "folio_settings.h"
@@ -256,6 +258,7 @@ static void activity_close(void) {
     // emergency write must not be retried repeatedly before the PMU reply.
     folio_activity_free(s_activity); s_activity = NULL;
 }
+static bool s_page_turn_pending, s_page_turn_next;
 #include "folio_ui.inc"
 
 static void scan_fonts(void) {
@@ -278,17 +281,16 @@ static void scan_fonts(void) {
 }
 
 enum {
-    SHAKE_QUIET_US = 120000,
-    SHAKE_COOLDOWN_US = 800000,
-    SHAKE_WAKE_US = 300000,
-    SHAKE_POLL_US = 20000,
+    SHAKE_QUIET_US = 300000,
+    SHAKE_SAMPLE_US = 80000,
     SHAKE_IO_RETRY_US = 1000000,
     SHAKE_CONFIG_CHECK_US = 2000000,
     SHAKE_PROBE_RETRY_US = 5000000,
 };
 
-static int64_t s_next_shake_poll, s_next_shake_check, s_shake_rearm_at;
-static bool s_shake_configured, s_shake_armed;
+static int64_t s_next_shake_poll, s_next_shake_check;
+static bool s_shake_configured;
+static folio_motion_detector_t s_shake_detector;
 
 static void refresh_shake(bool touching, int64_t now) {
     if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending) {
@@ -296,12 +298,13 @@ static void refresh_shake(bool touching, int64_t now) {
             if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+SHAKE_IO_RETRY_US;
         }
         s_shake_configured=false;
-        s_shake_armed=false;
+        folio_motion_reset(&s_shake_detector);
         return;
     }
     if(touching) {
-        s_shake_armed=false;
-        if(now+SHAKE_QUIET_US>s_shake_rearm_at)s_shake_rearm_at=now+SHAKE_QUIET_US;
+        folio_motion_start(&s_shake_detector,now/1000);
+        s_next_shake_poll=now+SHAKE_QUIET_US;
+        return;
     }
     if(now<s_next_shake_poll)return;
     if(!s_hw.sensor_ready && read_pico_probe_sensor(&s_hw)!=ESP_OK) {
@@ -313,32 +316,28 @@ static void refresh_shake(bool touching, int64_t now) {
         s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
     }
     if(!s_shake_configured || !sc7a20h_powered(s_hw.sensor)) {
-        s_shake_configured = sc7a20h_arm_horizontal_motion(s_hw.sensor) == ESP_OK;
-        s_shake_armed = false;
-        s_next_shake_check = now + SHAKE_CONFIG_CHECK_US;
-        s_next_shake_poll = now + (s_shake_configured ? SHAKE_WAKE_US : SHAKE_IO_RETRY_US);
-        s_shake_rearm_at = s_next_shake_poll + SHAKE_QUIET_US;
+        sc7a20h_sensor_config_t config=SC7A20H_CONFIG_IDLE;
+        s_shake_configured=sc7a20h_apply_config(s_hw.sensor,&config)==ESP_OK;
+        folio_motion_start(&s_shake_detector,now/1000);
+        s_next_shake_check=now+SHAKE_CONFIG_CHECK_US;
+        s_next_shake_poll=now+(s_shake_configured?SHAKE_QUIET_US:SHAKE_IO_RETRY_US);
         return;
     }
-    s_next_shake_poll = now + SHAKE_POLL_US;
-    int direction;
-    if (sc7a20h_read_horizontal_motion(s_hw.sensor, &direction) != ESP_OK) {
-        s_shake_armed = s_shake_configured = false;
-        s_next_shake_poll = now + SHAKE_IO_RETRY_US;
+    s_next_shake_poll=now+SHAKE_SAMPLE_US;
+    sc7a20h_sample_t sample;
+    esp_err_t read_error=sc7a20h_read_xyz(s_hw.sensor,&sample);
+    if(read_error!=ESP_OK) {
+        folio_motion_drop_sample(&s_shake_detector);
+        if(read_error!=ESP_ERR_NOT_FOUND)s_shake_configured=false;
+        s_next_shake_poll=now+(read_error==ESP_ERR_NOT_FOUND?SHAKE_SAMPLE_US:SHAKE_IO_RETRY_US);
         return;
     }
-    bool turn = direction && s_shake_armed && !touching;
-    if (direction || touching) {
-        s_shake_armed = false;
-        int64_t rearm = now + (turn ? SHAKE_COOLDOWN_US : SHAKE_QUIET_US);
-        if (rearm > s_shake_rearm_at) s_shake_rearm_at = rearm;
-    } else if (now >= s_shake_rearm_at) {
-        s_shake_armed = true;
-    }
-    if (turn) {
+    folio_motion_event_t event=folio_motion_update(&s_shake_detector,
+        sample.x_mg,sample.y_mg,sample.z_mg,now/1000);
+    if(event!=FOLIO_MOTION_NONE) {
         s_last_activity=now;
         activity_track(true,true);
-        turn_page(direction > 0);
+        turn_page(event==FOLIO_MOTION_NEXT);
     }
 }
 
@@ -640,9 +639,6 @@ static bool rescan_library(void) {
     return s_card_ready && !folio_power_shutdown_pending();
 }
 static void turn_page(bool next) {
-    s_shake_armed = false;
-    int64_t rearm = esp_timer_get_time() + SHAKE_COOLDOWN_US;
-    if (rearm > s_shake_rearm_at) s_shake_rearm_at = rearm;
     activity_track(false, false);
     (void)folio_font_set_size(s_font, s_settings.font_size);
     s_reader_notice=NULL;
@@ -659,7 +655,10 @@ static void turn_page(bool next) {
             show_view(VIEW_READING,false);activity_track(true,false);}
         return;
     }
+    s_page_turn_pending = true;
+    s_page_turn_next = next;
     show_view(VIEW_READING, false);
+    s_page_turn_pending = false;
     // Progress is persisted after the reader pauses; every exit path saves too.
     s_reader_save_due = esp_timer_get_time() + 3000000;
 }
@@ -887,7 +886,8 @@ static void suspend_device(bool shutdown) {
         uint16_t minutes=s_settings.auto_shutdown_enabled?s_settings.auto_shutdown_minutes:0;
         esp_err_t error=folio_power_lock_timed(&s_hw,
             FOLIO_LOCK_STYLE(&s_settings)==2?refresh_locked_time:NULL,NULL,minutes,&timed_out);
-        s_shake_armed=false;s_shake_configured=false;s_next_shake_poll=0;
+        s_shake_configured=false;s_next_shake_poll=0;
+        folio_motion_reset(&s_shake_detector);
         if(folio_power_shutdown_pending()){emergency_shutdown();return;}
         s_last_activity=esp_timer_get_time();
         if(s_card_ready && !read_pico_sd_check_retained()){
@@ -1195,7 +1195,10 @@ static void handle_tap(int x,int y) {
                 choice.tap_layout=layouts[vertical][second];
                 int shake=toggle_hit(800,x,y,choice.shake_next);
                 if(shake>=0)choice.shake_next=shake;
-                if(choice.tap_layout!=s_settings.tap_layout || choice.shake_next!=s_settings.shake_next) {
+                int animation=toggle_hit(968,x,y,choice.page_animation);
+                if(animation>=0)choice.page_animation=animation;
+                if(choice.tap_layout!=s_settings.tap_layout || choice.shake_next!=s_settings.shake_next ||
+                   choice.page_animation!=s_settings.page_animation) {
                     if(!folio_settings_save(&choice))show_error("翻页设置未能保存，请重试。",VIEW_SETTINGS);
                     else {s_settings=choice;show_view(VIEW_SETTINGS,false);}
                 }

@@ -252,10 +252,11 @@ static void pager(size_t page,size_t count,size_t per_page) {
     char value[40]; snprintf(value,sizeof(value),"%u / %u",(unsigned)page+1,(unsigned)pages);
     centered_in((EpdRect){208,1096,268,96},26,MUTED,value);
 }
+static unsigned s_partial_updates;
+static unsigned s_ripple_attempts, s_ripple_successes, s_ripple_cleanups;
 static void present_frame_area(bool full, bool clear_panel, const EpdRect* area) {
-    static unsigned partial_updates;
     unsigned refresh_every=s_settings.refresh_every ? s_settings.refresh_every : 8;
-    if(!full && partial_updates+1>=refresh_every)full=true;
+    if(!full && s_partial_updates+1>=refresh_every)full=true;
     bool clean=full || s_first_present;
     epd_poweron(); int temperature=(int)epd_ambient_temperature(); enum EpdDrawError error;
     if(clear_panel) epd_clear();
@@ -264,12 +265,30 @@ static void present_frame_area(bool full, bool clear_panel, const EpdRect* area)
     else if(area) error=epd_hl_update_area(&s_hw.hl,MODE_GL16,temperature,*area);
     else error=epd_hl_update_screen(&s_hw.hl,MODE_GL16,temperature);
     epd_poweroff(); s_first_present=error!=EPD_DRAW_SUCCESS;
-    partial_updates=clean || s_first_present ? 0 : partial_updates+1;
+    s_partial_updates=clean || s_first_present ? 0 : s_partial_updates+1;
     if(error!=EPD_DRAW_SUCCESS) ESP_LOGW(TAG,"display update: 0x%x",error);
     s_last_activity=esp_timer_get_time();
 }
 static void present_frame(bool full, bool clear_panel) { present_frame_area(full,clear_panel,NULL); }
 static void present(bool full) { present_frame(full, false); }
+static void present_reader_turn(bool next) {
+    unsigned refresh_every=s_settings.refresh_every ? s_settings.refresh_every : 8;
+    bool cleanup=s_first_present || s_partial_updates+1>=refresh_every;
+    if(s_settings.page_animation==1 && cleanup)s_ripple_cleanups++;
+    if(s_settings.page_animation==1 && !cleanup) {
+        s_ripple_attempts++;
+        bool animated=folio_page_turn_ripple(&s_hw.hl,s_hw.hl.waveform,
+            (int)epd_ambient_temperature(),!next);
+        if(animated) {
+            s_ripple_successes++;
+            s_partial_updates++;
+            s_first_present=false;
+            s_last_activity=esp_timer_get_time();
+            return;
+        }
+    }
+    present(false);
+}
 static void present_region(EpdRect area) {
     if (s_first_present) { present(true); return; }
     epd_poweron();
@@ -712,6 +731,10 @@ static void draw_settings(void) {
         toggle_row(800,"晃动翻页",s_settings.shake_next);
         label(48,952,636,26,MUTED,s_hw.sensor_ready?"向右轻甩翻下一页，向左轻甩翻上一页":
             "传感器未就绪，开启后会在阅读时重试");
+        label(72,baseline_for_center_y(30,"翻页动画",1016),332,30,INK,"翻页动画");
+        action(toggle_rect(968,false),"普通",s_settings.page_animation==0);
+        action(toggle_rect(968,true),"水波纹",s_settings.page_animation==1);
+        label(48,1112,636,26,MUTED,s_settings.page_animation?"8 条带水波纹过渡":"普通灰阶刷新");
     } else {
         toggle_row(336,"底部状态",!s_settings.footer_hidden);
         const char* titles[]={"显示方式","计算范围"};
@@ -976,6 +999,9 @@ static void show_view(view_t view,bool full) {
     }
     if(view==VIEW_LOCK_PREVIEW && folio_power_shutdown_pending()){emergency_shutdown();return;}
     // Previews flash the panel clean once, as the real lock/off screens do.
-    if(view==VIEW_LOCK_PREVIEW)present_frame(true,true); else present(full); if(s_font)(void)folio_font_set_size(s_font,s_settings.font_size);
+    if(view==VIEW_LOCK_PREVIEW)present_frame(true,true);
+    else if(view==VIEW_READING && s_page_turn_pending && !full)present_reader_turn(s_page_turn_next);
+    else present(full);
+    if(s_font)(void)folio_font_set_size(s_font,s_settings.font_size);
     if(view==VIEW_READING) {activity_record_book();activity_track(true,false);}
 }
