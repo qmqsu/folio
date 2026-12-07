@@ -12,6 +12,7 @@
 .github/release-acceptance/0.9.9.json
 .github/release-acceptance/1.0.2.json
 .github/release-acceptance/1.0.6.json
+.github/release-acceptance/1.0.7.json
 .github/release-legal.json
 .github/release-notes/1.0.2.md
 .github/release-notes/1.0.6.md
