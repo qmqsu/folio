@@ -12,11 +12,6 @@ static int wr_paragraph(int x,int baseline,int right,int size,int leading,unsign
     return paragraph(x,baseline,right,size,leading,lines,color,value);
 }
 static void wr_message(int y,unsigned lines,const char* value){wr_paragraph(72,y,612,26,42,lines,MUTED,value);}
-static void wr_duration(char* out,size_t cap,const char* label_text,uint64_t seconds) {
-    if(seconds<60)snprintf(out,cap,"%s %u 秒",label_text,(unsigned)seconds);
-    else if(seconds%60)snprintf(out,cap,"%s %llu 分钟 %u 秒",label_text,(unsigned long long)(seconds/60),(unsigned)(seconds%60));
-    else snprintf(out,cap,"%s %llu 分钟",label_text,(unsigned long long)(seconds/60));
-}
 static void draw_weread(void) {
     folio_weread_get_status(&s_wr_status);
     if (s_wr_searching && s_wr_status.state == FOLIO_WR_SHELF && !s_wr_status.busy) {
@@ -42,15 +37,10 @@ static void draw_weread(void) {
     page_header("返回",s_wr_status.state==FOLIO_WR_SYNC?"同步进度":s_wr_status.title[0]?s_wr_status.title:"微信读书",
         s_wr_status.state==FOLIO_WR_SYNC?s_wr_status.title:s_wr_status.state==FOLIO_WR_SHELF?s_wr_status.message:"设备直连 · 登录与离线书籍自动保存");
     if(s_wr_confirm){
-        bool with_time=s_wr_status.time_enabled && s_wr_status.pending_seconds;
-        const char* title=s_wr_confirm==1?"开启时长记录？":s_wr_confirm==2?"提交新增时长？":s_wr_confirm==3?"退出登录？":s_wr_confirm==5?"重新登录？":with_time?"上传进度与时长？":"上传本机进度？";
-        char upload_detail[192];
-        if(with_time)snprintf(upload_detail,sizeof(upload_detail),"采用本机位置，再分段提交待传的 %u 秒。每段读回核对，结果未知时停止。",(unsigned)s_wr_status.pending_seconds);
-        else snprintf(upload_detail,sizeof(upload_detail),"采用本机位置，读回云端进度后确认。%s",s_wr_status.time_enabled?"本书没有待提交时长。":"本书时长记录已关闭。");
-        const char* message=s_wr_confirm==1?"仅从开启后记录有效阅读。时长按书籍与账号保存，上传仍需你手动确认。":
-            s_wr_confirm==2?"本次最多提交 5 分钟，并采用本机阅读位置。结果未知的时长会隔离，不会自动重试。":
-            s_wr_confirm==3?"设备保存的登录信息将清除。已下载书籍和本地阅读记录仍保留。":
-            s_wr_confirm==5?"重新获取二维码并扫码登录。已下载书籍和本地阅读记录保留；时长只会提交给原账号。":upload_detail;
+        const char* title=s_wr_confirm==3?"退出登录？":s_wr_confirm==5?"重新登录？":"上传本机进度？";
+        const char* message=s_wr_confirm==3?"设备保存的登录信息将清除。已下载书籍和本地阅读记录仍保留。":
+            s_wr_confirm==5?"扫码并在手机上确认后，才会替换已保存的登录。已下载书籍和阅读记录保留。":
+            "将微信读书的阅读位置更新为本机位置，随后读回章节与页内位置。";
         panel((EpdRect){48,280,588,592});centered_in((EpdRect){72,320,540,96},38,INK,title);
         wr_message(484,6,message);action((EpdRect){48,984,588,96},"取消",false);action(done_rect(),"确认",true);return;
     }
@@ -116,25 +106,12 @@ static void draw_weread(void) {
     if(s_wr_status.state==FOLIO_WR_SYNC){
         panel((EpdRect){48,248,588,216});label(72,296,612,28,MUTED,"本机位置");
         wr_paragraph(72,354,612,30,42,2,INK,s_wr_status.local_position);
-        char duration[100];
-        const folio_catalog_metadata_t* metadata=folio_catalog_metadata(s_catalog,s_wr_status.local_path);
-        if(metadata)wr_duration(duration,sizeof(duration),"本机累计",metadata->reading_seconds);
-        else snprintf(duration,sizeof(duration),"本机暂无阅读时长");
-        label(72,438,612,24,MUTED,duration);
         panel((EpdRect){48,488,588,216});label(72,536,612,28,MUTED,"微信读书");
         wr_paragraph(72,590,612,30,38,2,INK,s_wr_status.cloud_position);
-        if(s_wr_status.cloud_time_available)wr_duration(duration,sizeof(duration),"云端累计",s_wr_status.cloud_total_seconds);
-        else if(s_wr_status.cloud_time_saved)wr_duration(duration,sizeof(duration),"上次同步时长",s_wr_status.saved_cloud_seconds);
-        else snprintf(duration,sizeof(duration),"云端暂未返回本书时长");
-        label(72,678,612,24,MUTED,duration);
         wr_paragraph(72,746,612,24,32,2,MUTED,s_wr_status.message);
         action_state(wr_left(804),"上传到微信读书",false,s_wr_status.sync_local && !s_wr_status.busy);
         action_state(wr_right(804),"下载到本机",false,s_wr_status.sync_cloud && !s_wr_status.busy);
-        char time_label[80];snprintf(time_label,sizeof(time_label),"时长记录：%s",s_wr_status.time_enabled?"已开启":"关闭");
-        action_state((EpdRect){48,912,588,96},time_label,false,!s_wr_status.busy);
-        char amount[100];snprintf(amount,sizeof(amount),"待提交 %u 秒 · 结果未知 %u 秒",(unsigned)s_wr_status.pending_seconds,(unsigned)s_wr_status.uncertain_seconds);
-        centered_in((EpdRect){48,1016,588,56},24,MUTED,amount);
-        action_state(done_rect(),"刷新云端数据",false,!s_wr_status.busy);return;
+        action_state(done_rect(),"刷新云端进度",false,!s_wr_status.busy);return;
     }
     panel((EpdRect){48,264,588,544});
     centered_in((EpdRect){72,300,540,96},36,INK,s_wr_status.login_required?"登录已过期":s_wr_status.state==FOLIO_WR_ERROR?"操作未完成":"开始微信读书");
@@ -183,7 +160,7 @@ static void weread_finish_open(void) {
     if(!reader_return || !known)refresh_library();
     folio_book_t downloaded;
     const folio_book_t* book = resolve_book(path, &downloaded);
-    if (!book) { show_error("本机未找到已下载的书籍，请检查 TF 卡。", VIEW_DEVICE); return; }
+    if (!book) { show_error("本机未找到已下载的书籍，请检查 TF 卡。", VIEW_DEVICE);return; }
     open_book(book,true);
     if(s_reader && s_view!=VIEW_ERROR && position!=UINT32_MAX){
         if(!folio_reader_seek_anchor(s_reader,position) || !folio_reader_save(s_reader)){show_error(folio_reader_error(s_reader),VIEW_READING);return;}
@@ -251,8 +228,8 @@ static void weread_tap(int x,int y) {
                 enter_weread();folio_weread_get_status(&s_wr_status);
                 if(!s_wr_status.running)return;
             }
-            folio_weread_command(confirmation==1?FOLIO_WR_ENABLE_TIME:confirmation==2?FOLIO_WR_UPLOAD_TIME:
-                confirmation==3?FOLIO_WR_LOGOUT:confirmation==5?FOLIO_WR_RELOGIN:FOLIO_WR_UPLOAD_SYNC,0,NULL);
+            folio_weread_command(confirmation==3?FOLIO_WR_LOGOUT:confirmation==5?FOLIO_WR_RELOGIN:
+                FOLIO_WR_UPLOAD_POSITION,0,NULL);
             show_view(VIEW_WEREAD,false);
         }return;
     }
@@ -309,10 +286,7 @@ static void weread_tap(int x,int y) {
     if(s_wr_status.state==FOLIO_WR_SYNC){
         if(hit(wr_left(804),x,y) && s_wr_status.sync_local){s_wr_confirm=4;show_view(VIEW_WEREAD,false);}
         else if(hit(wr_right(804),x,y) && s_wr_status.sync_cloud)folio_weread_command(FOLIO_WR_USE_CLOUD,0,NULL);
-        else if(hit((EpdRect){48,912,588,96},x,y)){
-            if(s_wr_status.time_enabled)folio_weread_command(FOLIO_WR_DISABLE_TIME,0,NULL);
-            else {s_wr_confirm=1;show_view(VIEW_WEREAD,false);}
-        }else if(hit(done_rect(),x,y))folio_weread_command(FOLIO_WR_CHECK_SYNC,0,NULL);
+        else if(hit(done_rect(),x,y))folio_weread_command(FOLIO_WR_CHECK_SYNC,0,NULL);
         return;
     }
     if(hit(done_rect(),x,y)){

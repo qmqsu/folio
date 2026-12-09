@@ -21,6 +21,16 @@ typedef enum {
     FOLIO_TAP_NEXT_TOP
 } folio_tap_layout_t;
 
+typedef enum {
+    FOLIO_TURN_NORMAL, FOLIO_TURN_RIPPLE, FOLIO_TURN_DIAGONAL,
+    FOLIO_TURN_SHADOW, FOLIO_TURN_BLINDS, FOLIO_TURN_CHEVRON, FOLIO_TURN_COUNT
+} folio_turn_style_t;
+
+typedef enum {
+    FOLIO_READ_UPRIGHT, FOLIO_READ_INVERTED, FOLIO_READ_LEFT, FOLIO_READ_RIGHT,
+    FOLIO_READ_ORIENTATION_COUNT
+} folio_read_orientation_t;
+
 typedef struct {
     uint16_t font_size;
     uint16_t margin;
@@ -47,7 +57,8 @@ typedef struct {
     uint16_t auto_shutdown_minutes; // 30 (default), 180, or 360. Known old choices migrate on load.
     uint8_t tap_layout; // folio_tap_layout_t
     uint8_t shake_next;
-    uint8_t page_animation; // 0=ordinary refresh, 1=eight-band water ripple.
+    uint8_t page_animation; // Persisted folio_turn_style_t.
+    uint8_t read_orientation; // v7 occupies the former trailing padding byte.
 } folio_settings_t;
 
 void folio_settings_defaults(folio_settings_t* settings);

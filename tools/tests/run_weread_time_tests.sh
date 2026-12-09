@@ -15,7 +15,7 @@ mkdir "$folio_ledger_tmp/outside"
 "$folio_cc" -std=c11 -D_POSIX_C_SOURCE=200809L "-DFOLIO_SD_ROOT=\"$folio_ledger_tmp/card\"" \
     -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -g \
     $ledger_write_flag -Drename=folio_test_time_rename -I"$folio_project/main" -I"$folio_project/main/net" \
-    -c "$folio_project/main/net/folio_weread_time.c" -o "$folio_ledger_tmp/ledger.o"
+    -c "$folio_project/main/net/folio_weread_bookmark.c" -o "$folio_ledger_tmp/ledger.o"
 "$folio_cc" -std=c11 -D_POSIX_C_SOURCE=200809L "-DFOLIO_SD_ROOT=\"$folio_ledger_tmp/card\"" \
     -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -g \
     -I"$folio_project/main" -I"$folio_project/main/net" \

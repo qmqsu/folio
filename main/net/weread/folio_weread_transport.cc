@@ -114,11 +114,14 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
         q.url.find("getLoginInfo")!=std::string::npos?"login-poll":"api"};
 #endif
     try {
+        const bool login_poll = q.method == "GET" && q.body.empty() &&
+            q.url.rfind("https://weread.qq.com/api/auth/getLoginInfo?uid=", 0) == 0;
+        const uint32_t max_timeout = login_poll ? kQrWindowMs : q.consume ? 180000u : 60000u;
         // Exact origin and no user-info, custom ports, or redirect targets. Cookie stays here.
         if (q.url.rfind(kHost, 0) != 0 || q.url.find_first_of("\r\n") != std::string::npos ||
             (!q.referer.empty() && q.referer != "https://weread.qq.com" && q.referer.rfind(kHost, 0) != 0) ||
             (q.method != "GET" && q.method != "POST") || q.body.size() > 8192 || q.cookie.size() > 2200 ||
-            q.max_response > (q.url == "https://weread.qq.com/web/shelf/sync" ? kMaxShelfBytes : 768u * 1024u) || !q.timeout_ms || q.timeout_ms > (q.consume ? 180000u : 60000u)) {
+            q.max_response > (q.url == "https://weread.qq.com/web/shelf/sync" ? kMaxShelfBytes : 768u * 1024u) || !q.timeout_ms || q.timeout_ms > max_timeout) {
             r->failure = ErrorCode::InvalidArgument; return;
         }
         const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(q.timeout_ms) * 1000;
@@ -172,7 +175,10 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
         }
         if (!io_timeout(q.reader_tokens?20000:10000)) return;
         if (!active(&ctx)) return;
-        r->sent = true;
+        // open() sends headers. A book write cannot apply until its JSON body is attempted.
+        const bool book_write = q.method == "POST" && !q.body.empty() &&
+                                q.url == "https://weread.qq.com/web/book/read";
+        r->sent = !book_write;
         r->phase = RequestPhase::Connect;
 #ifdef ESP_PLATFORM
         trace.stage="connect";
@@ -196,6 +202,7 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
         bool sent_failed = false;
         while (sent < q.body.size()) {
             if (!io_timeout(3000)) return;
+            r->sent = true;
             const int n = esp_http_client_write(h, q.body.data() + sent, static_cast<int>(std::min<size_t>(4096, q.body.size() - sent)));
             if (n <= 0) { sent_failed = true; break; }
             sent += static_cast<size_t>(n);
@@ -222,8 +229,11 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
         r->status = esp_http_client_get_status_code(h);
         if (!active(&ctx)) return;
         // Never follow Location; in particular never resend credentials across origins.
-        if (r->status >= 300) return;
-        const size_t limit = q.reader_tokens ? 4 * 1024 * 1024 : q.max_response;
+        const bool read_error_body = book_write && r->status >= 400 && r->status < 600;
+        if (r->status >= 300 && !read_error_body) return;
+        r->phase = RequestPhase::Body;
+        const size_t limit = read_error_body ? std::min<size_t>(8192, q.max_response) :
+                             q.reader_tokens ? 4 * 1024 * 1024 : q.max_response;
         if (length > static_cast<int64_t>(limit)) { r->failure = ErrorCode::Limit; return; }
         if (!q.reader_tokens && !q.consume && length > 0) r->body.reserve(static_cast<size_t>(length));
         std::string window, ps, pc, token;
@@ -233,7 +243,6 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
 #ifdef ESP_PLATFORM
         trace.stage="body";
 #endif
-        r->phase = RequestPhase::Body;
         size_t received = 0; char buffer[4096];
         while (active(&ctx)) {
             if (!io_timeout(3000)) return;

@@ -235,15 +235,12 @@ static void activity_track(bool reading, bool interaction) {
     uint64_t after=folio_activity_total_seconds(s_activity);
     if(s_reader && s_current_book[0] && after>before)
         (void)folio_catalog_add_reading(s_catalog,s_current_book,after-before);
-    if(s_reader && s_current_book[0] && after>before)
-        folio_weread_record(s_current_book,folio_reader_anchor(s_reader),folio_reader_percent(s_reader),
-            (uint32_t)(after-before>UINT32_MAX?UINT32_MAX:after-before));
 }
 static void activity_record_book(void) {
     if (s_reader && s_current_book[0]) {
         (void)folio_activity_touch_book(s_activity, s_current_book, folio_reader_title(s_reader),
             folio_reader_percent(s_reader), folio_reader_page_number(s_reader), folio_reader_position(s_reader));
-        folio_weread_record(s_current_book,folio_reader_anchor(s_reader),folio_reader_percent(s_reader),0);
+        folio_weread_record(s_current_book,folio_reader_anchor(s_reader),folio_reader_percent(s_reader));
     }
 }
 static bool activity_flush(void) {
@@ -332,8 +329,15 @@ static void refresh_shake(bool touching, int64_t now) {
         s_next_shake_poll=now+(read_error==ESP_ERR_NOT_FOUND?SHAKE_SAMPLE_US:SHAKE_IO_RETRY_US);
         return;
     }
+    int horizontal=sample.x_mg;
+    switch(s_settings.read_orientation) {
+        case FOLIO_READ_INVERTED: horizontal=-sample.x_mg; break;
+        case FOLIO_READ_LEFT: horizontal=sample.y_mg; break;
+        case FOLIO_READ_RIGHT: horizontal=-sample.y_mg; break;
+        default: break;
+    }
     folio_motion_event_t event=folio_motion_update(&s_shake_detector,
-        sample.x_mg,sample.y_mg,sample.z_mg,now/1000);
+        horizontal,sample.y_mg,sample.z_mg,now/1000);
     if(event!=FOLIO_MOTION_NONE) {
         s_last_activity=now;
         activity_track(true,true);
@@ -348,6 +352,7 @@ static bool save_reader(void) {
     return false;
 }
 static void close_reader(void) {
+    folio_page_turn_release();
     if (s_card_detaching || read_pico_sd_media_lost()) {
         folio_reader_discard(s_reader); s_reader=NULL;
         return;
@@ -553,7 +558,12 @@ static void load_card_to_view(bool remount, bool resume, view_t target, bool hot
             folio_book_t downloaded;
             const folio_book_t* book = resolve_book(last_book, &downloaded);
             if (book) {
-                if (book != &downloaded) s_shelf_page = (size_t)(book - s_books) / LIBRARY_PAGE_SIZE;
+                if(book!=&downloaded){
+                    size_t slot=(size_t)(book-s_books);
+                    for(size_t i=0;i<s_shelf_count;++i)if(s_shelf_indexes[i]==slot){
+                        s_shelf_page=i/library_page_size();break;
+                    }
+                }
                 open_book(book, true); return;
             }
         }
@@ -673,7 +683,7 @@ static void move_list(int direction) {
     size_t count = s_view == VIEW_LIBRARY ? s_shelf_count : s_view == VIEW_TOC ? folio_reader_chapter_count(s_reader) :
         s_view == VIEW_BOOKMARKS ? folio_reader_bookmark_count(s_reader) : s_font_count;
     if (direction < 0 && *page > 0) --*page;
-    else if (direction > 0 && (*page + 1) * (s_view == VIEW_LIBRARY ? LIBRARY_PAGE_SIZE : list_rows()) < count) ++*page;
+    else if (direction > 0 && (*page + 1) * (s_view == VIEW_LIBRARY ? library_page_size() : list_rows()) < count) ++*page;
     else return;
     show_view(s_view, false);
 }
@@ -998,6 +1008,7 @@ static void go_back(void) {
     }
 }
 static void handle_tap(int x,int y) {
+    screen_to_view(&x,&y);
     if(x<0 || x>=width() || y<0 || y>=height())return;
     activity_track(s_view==VIEW_READING,true);
     if(online_active() && s_view!=VIEW_OFF_CONFIRM) {
@@ -1081,7 +1092,9 @@ static void handle_tap(int x,int y) {
         else if(hit(library_tool(2),x,y))mode=1;
         if(mode>=0) {
             if(s_settings.library_list!=(uint8_t)mode) {
+                const size_t first=s_shelf_page*library_page_size();
                 s_settings.library_list=(uint8_t)mode;
+                s_shelf_page=first/library_page_size();
                 if(!folio_settings_save(&s_settings))show_error("书架视图已切换，但未能保存。",VIEW_LIBRARY);
                 else show_view(VIEW_LIBRARY,true);
             }
@@ -1093,7 +1106,7 @@ static void handle_tap(int x,int y) {
             if(s_book_count)show_view(VIEW_CATALOG,true);
             else if(rescan_library())show_view(VIEW_LIBRARY,true);
         }
-        else { int row=library_hit(x,y);size_t i=s_shelf_page*LIBRARY_PAGE_SIZE+(size_t)(row<0?0:row);
+        else { int row=library_hit(x,y);size_t i=s_shelf_page*library_page_size()+(size_t)(row<0?0:row);
             if(row>=0 && i<s_shelf_count)open_book_absolute(s_shelf_indexes[i],true); }
     } else if(s_view==VIEW_READING) {
         int w=width(), h=height();
@@ -1104,11 +1117,12 @@ static void handle_tap(int x,int y) {
         bool second_half = tap_layout_vertical(s_settings.tap_layout) ? y>=h/2 : x>=w/2;
         turn_page(second_half == tap_next_second_half(s_settings.tap_layout));
     } else if(s_view==VIEW_TOOLS) {
-        if(y<480 || hit((EpdRect){56,504,368,116},x,y) || hit((EpdRect){56,1064,572,112},x,y)) {tools_action(0);return;}
+        int top=width()>height()?202:480;
+        if(y<top || hit((EpdRect){56,top+24,width()-316,116},x,y) || hit(tool_bottom(2),x,y)) {tools_action(0);return;}
         const int actions[]={1,3,2,4,5,6};
         for(unsigned i=0;i<6;++i)if(hit(tool_rect(i),x,y)){tools_action(actions[i]);return;}
-        if(hit((EpdRect){56,944,278,96},x,y))tools_action(7);
-        else if(hit((EpdRect){350,944,278,96},x,y))tools_action(8);
+        if(hit(tool_bottom(0),x,y))tools_action(7);
+        else if(hit(tool_bottom(1),x,y))tools_action(8);
     } else if(s_view==VIEW_TOC || s_view==VIEW_BOOKMARKS || s_view==VIEW_FONTS) {
         int bottom=footer_hit(x,y), row=list_hit(x,y);
         if(bottom==0 || bottom==2) {move_list(bottom==0?-1:1);return;}
@@ -1193,15 +1207,26 @@ static void handle_tap(int x,int y) {
                     if (hit(turn_choice(1,col),x,y)) second=col;
                 }
                 choice.tap_layout=layouts[vertical][second];
-                int shake=toggle_hit(800,x,y,choice.shake_next);
+                int shake=toggle_hit(702,x,y,choice.shake_next);
                 if(shake>=0)choice.shake_next=shake;
-                int animation=toggle_hit(968,x,y,choice.page_animation);
-                if(animation>=0)choice.page_animation=animation;
+                for(unsigned i=0;i<FOLIO_TURN_COUNT;++i)
+                    if(hit(animation_choice(i),x,y))choice.page_animation=(uint8_t)i;
                 if(choice.tap_layout!=s_settings.tap_layout || choice.shake_next!=s_settings.shake_next ||
                    choice.page_animation!=s_settings.page_animation) {
                     if(!folio_settings_save(&choice))show_error("翻页设置未能保存，请重试。",VIEW_SETTINGS);
                     else {s_settings=choice;show_view(VIEW_SETTINGS,false);}
                 }
+                return;
+            }
+            for(unsigned i=0;i<FOLIO_READ_ORIENTATION_COUNT;i++)if(hit(orientation_choice(i),x,y)) {
+                if(i==s_settings.read_orientation)return;
+                folio_settings_t choice=s_settings;
+                choice.read_orientation=i;
+                if(!folio_settings_save(&choice)){show_error("阅读方向未能保存，请重试。",VIEW_SETTINGS);return;}
+                if(s_reader && (s_settings.read_orientation>=FOLIO_READ_LEFT)!=(i>=FOLIO_READ_LEFT))
+                    s_reflow_pending=true;
+                s_settings=choice;
+                show_view(VIEW_SETTINGS,false);
                 return;
             }
             int t=toggle_hit(336,x,y,!s_settings.footer_hidden);
@@ -1231,7 +1256,7 @@ static void handle_tap(int x,int y) {
 static int key_at(int x,int y) {return y>=KEY_AREA_TOP && x>=0 && x<KEY_AREA_WIDTH?x/KEY_PITCH:-1;}
 static void handle_screen_press(int x,int y,bool held) {
     if(held && s_view==VIEW_READING &&
-       hit((EpdRect){0,0,width(),height()},x,y)) {
+       hit((EpdRect){0,0,epd_height(),epd_width()},x,y)) {
         show_view(VIEW_TOOLS,true);
     } else handle_tap(x,y);
 }
@@ -1268,11 +1293,17 @@ static void handle_key(int key,bool held) {
 static void refresh_home_clock(void) {
     if(s_reader_notice && s_view==VIEW_READING && esp_timer_get_time()>=s_reader_notice_until){s_reader_notice=NULL;show_view(VIEW_READING,false);}
     uint32_t minute=folio_power_unix_time()/60;
+    if(s_rail_clock_visible && s_view!=VIEW_TIME && s_font && minute!=s_rail_clock_minute) {
+        const EpdRect strip={328,8,324,96};
+        int64_t idle=s_last_activity;
+        epd_fill_rect(strip,PAPER,fb());draw_rail_clock();present_region(strip);
+        s_last_activity=idle;
+    }
     if(s_view==VIEW_READING && s_font && s_reader && !s_reader_cover && !s_settings.footer_hidden &&
        minute!=s_reader_clock_minute) {
         int64_t idle=s_last_activity;
-        epd_fill_rect(reader_clock_rect,PAPER,fb());
-        draw_reader_clock();present_region(reader_clock_rect);
+        epd_fill_rect(reader_clock_rect(),PAPER,fb());
+        draw_reader_clock();present_region(reader_clock_rect());
         s_last_activity=idle;
     }
     if(s_view==VIEW_HOME && s_font) {
@@ -1394,7 +1425,10 @@ void app_main(void) {
                     pressed = false;
                     if (!cancelled) {
                         int first_key = key_at(start_x, start_y), last_key = key_at(last_x, last_y);
-                        int dx = last_x - start_x, dy = last_y - start_y;
+                        int sx=start_x,sy=start_y,ex=last_x,ey=last_y;
+                        screen_to_view(&sx,&sy);
+                        screen_to_view(&ex,&ey);
+                        int dx=ex-sx,dy=ey-sy;
                         if (first_key >= 0 && last_key == first_key) handle_key(first_key, now - press_time >= 600000);
                         else if (first_key < 0 && last_key < 0 && abs(dx) < 36 && abs(dy) < 36)
                             handle_screen_press(last_x,last_y,now-press_time>=600000);
@@ -1424,8 +1458,13 @@ void app_main(void) {
             activity_record_book(); activity_flush(); (void)catalog_save();
         }
         refresh_shake(pressed,esp_timer_get_time());
-        uint32_t browser_utc;
-        if(folio_network_take_utc(&browser_utc)) {bool saved=folio_power_set_time(browser_utc);setup_time_received(saved);if(!saved)ESP_LOGW(TAG,"PMU time could not be saved");}
+        uint32_t utc;
+        folio_utc_source_t source=folio_network_take_utc(&utc);
+        if(source!=FOLIO_UTC_NONE) {
+            bool saved=source==FOLIO_UTC_NTP ? folio_power_set_ntp_time(utc) : folio_power_set_time(utc);
+            setup_time_received(saved);
+            if(!saved)ESP_LOGW(TAG,"PMU time could not be saved");
+        }
         if(!pressed){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
         if(!pressed && !s_ignore_until_release)refresh_library_covers();
         if (idle_lock_due(pressed)) suspend_device(false);

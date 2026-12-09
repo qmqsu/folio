@@ -1,4 +1,5 @@
 #include "folio_power.h"
+#include "folio_clock.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -18,6 +19,8 @@
 
 static uint32_t s_unix_time;
 static int64_t s_time_anchor;
+static folio_rtc_fit_t s_rtc_fit;
+static bool s_fit_loaded;
 static int64_t s_next_clock_retry;
 static int64_t s_start_time;
 static bool s_available;
@@ -56,9 +59,29 @@ static void bootstrap_clock(void) {
     uint32_t utc;
     int64_t anchor;
     if (read_clock_candidate(&utc, &anchor)) {
+        if(!s_fit_loaded)s_fit_loaded=folio_clock_load_fit(&s_rtc_fit);
+        const uint32_t boot_id=read_pico_pmu_get()->boot_id;
+        bool measured=boot_id && boot_id==s_rtc_fit.boot_id && s_rtc_fit.epoch &&
+            s_rtc_fit.sample_seconds && utc>=s_rtc_fit.epoch;
+        if(measured) {
+            const uint64_t raw_elapsed=utc-s_rtc_fit.epoch;
+            const uint64_t corrected=(uint64_t)s_rtc_fit.epoch+
+                (raw_elapsed*1000000u+(1000000+s_rtc_fit.rate_ppm)/2)/(1000000+s_rtc_fit.rate_ppm);
+            if(corrected<=CLOCK_UTC_MAX)utc=(uint32_t)corrected;
+        }
         // PMU seeds this boot once. Its slow RTC must not replace live holdover.
         s_unix_time = utc;
         s_time_anchor = anchor;
+#ifdef ESP_PLATFORM
+        // A cold ESP clock starts at 1970 even when the PMU kept valid UTC.
+        // A delayed PMU sample must not displace time already obtained online.
+        time_t system_utc = time(NULL);
+        if (system_utc < CLOCK_UTC_MIN || system_utc > CLOCK_UTC_MAX ||
+            (measured && s_next_clock_retry==0)) {
+            const struct timeval value = {.tv_sec = (time_t)utc};
+            (void)settimeofday(&value, NULL);
+        }
+#endif
     }
     now = esp_timer_get_time();
     s_next_clock_retry = now >= 0 && now <= INT64_MAX - CLOCK_RETRY_US ? now + CLOCK_RETRY_US : INT64_MAX;
@@ -72,6 +95,13 @@ bool folio_power_rtc_time(uint32_t* utc) {
     return read_clock_candidate(utc, &anchor);
 }
 
+#if defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
+int32_t folio_power_rtc_rate(uint32_t* sample_seconds) {
+    *sample_seconds=s_rtc_fit.sample_seconds;
+    return s_rtc_fit.rate_ppm;
+}
+#endif
+
 void folio_power_init(void) {
     s_unix_time = 0;
     s_time_anchor = 0;
@@ -81,6 +111,7 @@ void folio_power_init(void) {
     s_shutdown_event_id = 0;
     s_update_safe_us = 0;
     s_available = read_pico_pmu_ready();
+    s_fit_loaded=false;s_rtc_fit=(folio_rtc_fit_t){0};
     s_start_time = esp_timer_get_time();
     if (!s_available) return;
     // Boot events may include a low-battery shutdown. Never blindly drain them.
@@ -162,9 +193,40 @@ static bool clock_write_allowed(void) {
     return !s_shutdown_pending;
 }
 
-bool folio_power_set_time(uint32_t utc_seconds) {
+// Only two independent network samples can measure the physical oscillator.
+// Short intervals have too much whole-second quantization to improve the fit.
+static void measure_rtc_rate(folio_rtc_fit_t* next,uint32_t utc,uint32_t boot_id) {
+    if(!boot_id || s_rtc_fit.boot_id!=boot_id || !s_rtc_fit.ntp_anchor ||
+       !s_rtc_fit.epoch || utc<=s_rtc_fit.epoch)return;
+    uint32_t span=utc-s_rtc_fit.epoch,raw;
+    int64_t anchor;
+    if(span<600 || !read_clock_candidate(&raw,&anchor) || raw<s_rtc_fit.epoch)return;
+    int64_t error=(int64_t)raw-utc;
+    int64_t ppm=error*1000000/span;
+    if(ppm < -30000 || ppm > 30000)return;
+    // Prefer longer measurements; blend comparable later ones as conditions change.
+    uint32_t weight=s_rtc_fit.sample_seconds;
+    if(weight>86400)weight=86400;
+    next->rate_ppm=(int32_t)((ppm*span+(int64_t)s_rtc_fit.rate_ppm*weight)/((int64_t)span+weight));
+    next->sample_seconds=span>86400 || weight+span>86400 ? 86400 : weight+span;
+}
+
+static bool set_clock_time(uint32_t utc_seconds,bool ntp) {
     if(!s_available || s_shutdown_pending || utc_seconds<CLOCK_UTC_MIN || utc_seconds>CLOCK_UTC_MAX)return false;
     if(!clock_write_allowed())return false;
+    if(!s_fit_loaded)s_fit_loaded=folio_clock_load_fit(&s_rtc_fit);
+    const uint32_t boot_id=read_pico_pmu_get()->boot_id;
+    folio_rtc_fit_t next=s_rtc_fit;
+    if(ntp)measure_rtc_rate(&next,utc_seconds,boot_id);
+    // Invalidate the old anchor before moving the hardware clock. A reset between
+    // flash and I2C must never apply the old interval a second time.
+    if(!s_fit_loaded || s_rtc_fit.epoch) {
+        folio_rtc_fit_t unanchored=next;
+        unanchored.epoch=unanchored.ntp_anchor=0;
+        if(!folio_clock_save_fit(&unanchored))return false;
+        s_rtc_fit=unanchored;s_fit_loaded=true;
+        if(!clock_write_allowed())return false;
+    }
     uint8_t payload[4];for(unsigned i=0;i<4;++i)payload[i]=(uint8_t)(utc_seconds>>(8*i));
     if(read_pico_pmu_cmd(PMU_CMD_TIME_SYNC,payload,sizeof(payload))!=ESP_OK)return false;
     if(!clock_write_allowed())return false;
@@ -179,8 +241,15 @@ bool folio_power_set_time(uint32_t utc_seconds) {
     // Commit only a verified result; failed writes/readback must preserve holdover.
     s_unix_time=actual;
     s_time_anchor=anchor;
+    if(boot_id){
+        next.boot_id=boot_id;next.epoch=actual;next.ntp_anchor=ntp;
+        if(folio_clock_save_fit(&next))s_rtc_fit=next;
+    }
     return true;
 }
+
+bool folio_power_set_time(uint32_t utc_seconds) { return set_clock_time(utc_seconds,false); }
+bool folio_power_set_ntp_time(uint32_t utc_seconds) { return set_clock_time(utc_seconds,true); }
 
 bool folio_power_datetime(struct tm* local, int timezone_minutes) {
     if (local == NULL) return false;

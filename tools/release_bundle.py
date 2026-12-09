@@ -187,7 +187,7 @@ def validate_build_config(config, built_version, version, sequence):
     protocol.require(config.get("FOLIO_USB_DEBUG") is False, "USB debug must explicitly be disabled in release build")
     protocol.require(built_version == {"version": version, "sequence": sequence} and sequence == protocol.version_sequence(version), "Built version/sequence differs from release request")
     protocol.require(config.get("IDF_TARGET") == "esp32s3" and config.get("ESPTOOLPY_FLASHSIZE") == "16MB", "Build flash/chip mismatch")
-    protocol.require(config.get("ESPTOOLPY_FLASHFREQ_120M") is True and config.get("SPIRAM_SPEED_120M") is True, "Unexpected board clock profile; review required")
+    protocol.require(config.get("ESPTOOLPY_FLASHFREQ_80M") is True and config.get("SPIRAM_SPEED_80M") is True, "Expected 80 MHz Flash and PSRAM")
     protocol.require(not config.get("SECURE_BOOT") and not config.get("SECURE_FLASH_ENC_ENABLED"), "Secure boot/encrypted flash requires a separate release process")
 
 
@@ -240,6 +240,10 @@ def prepare(root, build, output, version, sequence, commit):
     release_notes = snapshot.get(f".github/release-notes/{version}.md")
     if release_notes is not None:
         files["release-notes.md"] = release_notes
+    ota_notes = snapshot.get(f".github/release-notes/{version}.ota.md")
+    if ota_notes is not None:
+        protocol.require(0 < len(ota_notes.strip()) <= 512, "OTA release notes must fit in 512 UTF-8 bytes")
+        files["release-notes-ota.md"] = ota_notes
     protocol.require(protocol.app_descriptor(files["folio.bin"])["version"] == version, "App descriptor version mismatch")
     validate_esp_image(files["folio.bin"])
     validate_esp_image(files["bootloader.bin"])
@@ -298,10 +302,10 @@ def prepare(root, build, output, version, sequence, commit):
                   "app_sha256": protocol.digest(files["folio.bin"]), "idf_commit": protocol.IDF_COMMIT, "usb_debug": False,
                   "sdk_source": "https://github.com/espressif/esp-idf/tree/" + protocol.IDF_COMMIT,
                   "source_files": {name: protocol.digest(raw) for name, raw in snapshot.items()}, "device_verified": False,
-                  "board_profile": {"hardware": "RDP-G01-W", "flash_jedec_id": "0x5e4018", "flash_vendor": "Zbit ZB25VQ128", "flash_mhz": 120, "psram_mhz": 120, "experimental": True, "thermal_stability_verified": False}}
+                  "board_profile": {"hardware": "RDP-G01-W", "flash_jedec_id": "0x5e4018", "flash_vendor": "Zbit ZB25VQ128", "flash_mhz": 80, "psram_mhz": 80, "experimental": True, "thermal_stability_verified": False}}
     files["provenance.json"] = protocol.canonical(provenance)
     files["INSTALL.txt"] = ("Folio / RDP-G01-W / ESP32-S3 / 16 MiB / Zbit ZB25VQ128 JEDEC 0x5E4018 only. Back up the complete device before USB installation.\n"
-        "EXPERIMENTAL 120 MHz Flash + PSRAM profile: not a generic ESP32-S3/16MB firmware. Other BOMs are unsupported. Temperature/physical-display validation is NOT implied by CI.\n"
+        "80 MHz Flash and 80 MHz PSRAM. This build targets the board and Flash part listed above. Temperature and physical display require hardware testing.\n"
         "Only four independent images are provided; NEVER erase-all or merge these images.\n"
         "After independent signature/hash/partition verification and explicit user confirmation:\n"
         "python -m esptool --chip esp32s3 --port YOUR_PORT write-flash --flash-mode keep --flash-freq keep --flash-size keep "
@@ -344,7 +348,7 @@ def sign_candidate(candidate, output, key_path, public_path):
     protocol.require(protocol.digest(files["folio.bin"]) == provenance["app_sha256"], "Candidate application changed")
     protocol.require(protocol.digest(files["source.tar.gz"]) == provenance["source_sha256"], "Candidate source changed")
     protocol.require(protocol.app_descriptor(files["folio.bin"])["version"] == provenance["version"], "Candidate mixed version")
-    release_notes = files.get("release-notes.md", b"").strip()
+    release_notes = files.get("release-notes-ota.md", files.get("release-notes.md", b"")).strip()
     notes = release_notes.decode("utf-8") if 0 < len(release_notes) <= 512 else None
     for kind, payload in zip(("ota", "usb"), protocol.payload_pair(provenance["version"], provenance["sequence"], "preview", files, notes)):
         files[kind + ".json"] = protocol.sign(payload, key, trusted)

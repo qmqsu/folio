@@ -2,6 +2,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
+// PMU boot identity and verified UTC at its last TIME_SYNC. Positive ppm is fast.
+typedef struct {
+    uint32_t boot_id, epoch, ntp_anchor, sample_seconds;
+    int32_t rate_ppm;
+} folio_rtc_fit_t;
+
+bool folio_clock_load_fit(folio_rtc_fit_t* fit);
+bool folio_clock_save_fit(const folio_rtc_fit_t* fit);
 static inline int folio_clock_days(int year,int month) {
     static const int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
     if(month<1||month>12)return 0;

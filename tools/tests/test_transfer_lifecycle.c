@@ -7,6 +7,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "transfer_sdk.h"
+const char WIFI_EVENT[]="wifi";
+const char IP_EVENT[]="ip";
 #define settimeofday fake_settimeofday
 #define time fake_time
 static int fake_settimeofday(const struct timeval* value,const void* zone);
@@ -229,7 +231,7 @@ int main(void){
     assert(wifi_handler(&req)==ESP_FAIL && !s_have_credentials);
     request_body="ssid=ReadingRoom&password=private-pass&remember=0&utc=1793102400";req.content_len=strlen(request_body);
     assert(wifi_handler(&req)==ESP_OK && test_utc==1793102400 && !nvs_writes);
-    uint32_t pending;assert(folio_network_take_utc(&pending) && pending==1793102400 && !folio_network_take_utc(&pending));
+    uint32_t pending;assert(folio_network_take_utc(&pending)==FOLIO_UTC_BROWSER && pending==1793102400 && !folio_network_take_utc(&pending));
     folio_network_get_status(&network);assert(network.has_credentials && network.connecting && network.clock_valid);
     before=netif_creates;assert(!folio_network_start_station(error,sizeof(error)) && netif_creates==before);
     assert(!folio_transfer_forget_wifi());
@@ -248,11 +250,13 @@ int main(void){
     test_rtc=1793102400;
     assert(folio_network_start_station(error,sizeof(error)) && wifi_init_calls==existing_inits && test_utc==test_rtc);
     assert(configured_sta.sta.scan_method==WIFI_ALL_CHANNEL_SCAN && configured_sta.sta.sort_method==WIFI_CONNECT_AP_BY_SIGNAL);
-    assert(folio_network_sync_time(error,sizeof(error)) && ntp_starts==1 && s_time_sync);
+    assert(!folio_network_take_utc(&pending) && ntp_starts==1 && s_time_sync);
+    assert(!folio_network_take_utc(&pending) && ntp_starts==1);
+    assert(folio_network_sync_time(error,sizeof(error)) && ntp_starts==2 && s_time_sync);
     assert(!strcmp(ntp_servers[0],"ntp.aliyun.com") && !strcmp(ntp_servers[1],"ntp1.aliyun.com") && !strcmp(ntp_servers[2],"time.cloudflare.com"));
     struct timeval ntp_time={.tv_sec=1793102400};ntp_callback(&ntp_time);
-    assert(folio_network_take_utc(&pending) && pending==1793102400);
-    ntp_callback(&ntp_time);folio_network_cancel_time();assert(ntp_stops==1 && !folio_network_take_utc(&pending));
+    assert(folio_network_take_utc(&pending)==FOLIO_UTC_NTP && pending==1793102400);
+    ntp_callback(&ntp_time);folio_network_cancel_time();assert(ntp_stops==2 && !folio_network_take_utc(&pending));
     ntp_callback(&ntp_time);assert(!folio_network_take_utc(&pending));
     folio_transfer_get_status(&state);assert(!state.running && !state.url[0] && !state.sta_url[0]);
     wifi_event_sta_disconnected_t disconnect={.reason=WIFI_REASON_HANDSHAKE_TIMEOUT};
@@ -292,7 +296,15 @@ int main(void){
     // Simulated reboot loses RAM but reloads the selected network from NVS.
     wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;
     assert(folio_network_connect(error,sizeof(error)) && !strcmp((char*)configured_sta.sta.ssid,"Home"));
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
+    assert(!folio_network_take_utc(&pending) && ntp_starts==2);
+    test_monotonic+=INT64_C(3600000000);
+    assert(!folio_network_take_utc(&pending) && ntp_starts==3);
+    ntp_callback(&ntp_time);
     assert(folio_network_stop());
+    test_monotonic+=2500000;
+    assert(folio_network_take_utc(&pending) && pending==1793102402);
+    assert(!folio_network_take_utc(&pending) && ntp_starts==3);
     assert(folio_network_configure("Guest","guest-pass",error,sizeof(error)));
     fail_nvs_commit=true;assert(!folio_network_configure("Home","changed-pass",error,sizeof(error)));fail_nvs_commit=false;
     assert(folio_network_saved_password("Home",restored,sizeof(restored)) && !strcmp(restored,"simple-pass"));

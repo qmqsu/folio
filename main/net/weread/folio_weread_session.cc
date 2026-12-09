@@ -6,7 +6,8 @@
 #include <cstddef>
 namespace folio::weread {
 namespace {
-struct Record {uint32_t magic=0x46575331,version=1;Session session;uint32_t checksum=0;};
+constexpr uint32_t session_magic=0x46575331,session_version=1;
+struct Record {uint32_t magic=session_magic,version=session_version;Session session;uint32_t checksum=0;};
 static_assert(sizeof(Session)==2112,"Update stored session format if fields change");
 uint32_t checksum(const Record& r){
     uint32_t h=2166136261u;const auto* p=reinterpret_cast<const unsigned char*>(&r);
@@ -29,15 +30,22 @@ SessionLoad LoadSession(Session* out){
     if(size!=sizeof(Record))return SessionLoad::Invalid;
     Record r;e=nvs_get_blob(h.h,"session",&r,&size);
     if(e!=ESP_OK)return SessionLoad::Failed;
-    if(size!=sizeof(r)||r.magic!=0x46575331||r.version!=1||r.checksum!=checksum(r)||!r.session.Valid())return SessionLoad::Invalid;
+    if(size!=sizeof(r)||r.magic!=session_magic||r.version!=session_version||r.checksum!=checksum(r)||!r.session.Valid())return SessionLoad::Invalid;
     *out=r.session;return SessionLoad::Loaded;
 }
 bool SaveSession(const Session& session){
     if(!session.Valid())return false;
-    Session previous;
-    if(LoadSession(&previous)==SessionLoad::Loaded&&!memcmp(&session,&previous,sizeof(session)))return true;
-    Record r;r.session=session;r.checksum=checksum(r);
     Handle h;if(h.open(NVS_READWRITE)!=ESP_OK)return false;
+    Record r;
+    size_t size=0;
+    esp_err_t err=nvs_get_blob(h.h,"session",nullptr,&size);
+    if(err!=ESP_OK && err!=ESP_ERR_NVS_NOT_FOUND)return false;
+    if(err==ESP_OK && size==sizeof(r)){
+        if(nvs_get_blob(h.h,"session",&r,&size)!=ESP_OK)return false;
+        if(size==sizeof(r) && r.magic==session_magic && r.version==session_version &&
+           r.checksum==checksum(r) && !memcmp(&session,&r.session,sizeof(session)))return true;
+    }
+    r.magic=session_magic;r.version=session_version;r.session=session;r.checksum=checksum(r);
     return nvs_set_blob(h.h,"session",&r,sizeof(r))==ESP_OK&&nvs_commit(h.h)==ESP_OK;
 }
 bool EraseSession(){

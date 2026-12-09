@@ -64,6 +64,14 @@ int main(){
  reset();header_waits=2;{HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::None && header_calls==3 && opens==1 && clean_count==0);}
  reset();header_waits=20;{HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::Timeout && header_calls==5 && opens==1 && clean_count==1);}
  reset();header_waits=20;{HttpResponse r;EspTransport(q,&r,{[](void*){return header_calls>=2;},nullptr},nullptr);assert(r.failure==ErrorCode::Cancelled && opens==1 && clean_count==1);}
+ {
+  HttpRequest poll;poll.method="GET";poll.url="https://weread.qq.com/api/auth/getLoginInfo?uid=fixture&otp";
+  reset();header_waits=23;poll.timeout_ms=kQrWindowMs;
+  HttpResponse r;EspTransport(poll,&r,{},nullptr);
+  assert(r.failure==ErrorCode::None && opens==1 && header_calls==24 && ticks>=69000000);
+  reset();poll.url="https://weread.qq.com/web/shelf/sync";HttpResponse denied;
+  EspTransport(poll,&denied,{},nullptr);assert(denied.failure==ErrorCode::InvalidArgument && opens==0);
+ }
  // Waiting during the body preserves partial bytes and never resends a POST.
  reset();payload=std::string(400,'x');body_wait_after=113;body_waits=2;q.method="POST";q.body="{}";
  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::None&&r.body==payload&&opens==1&&clean_count==0);}
@@ -94,9 +102,9 @@ int main(){
  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure==ErrorCode::Timeout&&ticks==15000000&&header_calls==2);}
  for(int phase=0;phase<5;++phase){
   reset();{HttpResponse first;EspTransport(q,&first,{},nullptr);assert(first.failure==ErrorCode::None);}
-  q.method="POST";q.url="https://weread.qq.com/web/book/read";q.body="{\"rt\":60}";
+  q.method="POST";q.url="https://weread.qq.com/web/book/read";q.body="{\"co\":12}";
   fail_open=phase==0;fail_write=phase==1;fail_headers=phase==2;fail_read=phase==3;complete=phase!=4;
-  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure!=ErrorCode::None&&r.sent&&opens==2&&init_count==1&&clean_count==1);}
+  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.failure!=ErrorCode::None&&r.sent==(phase!=0)&&opens==2&&init_count==1&&clean_count==1);}
   q.method="GET";q.url="https://weread.qq.com/web/shelf/sync";q.body.clear();
  }
  reset();q.reader_tokens=true;q.timeout_ms=60000;expected_connect_timeout=20000;open_delay=15000000;payload=std::string(20000,'x')+"\"psvts\":\"p_test\","+std::string(9000,'x')+"\"pclts\":\"pc_test\",\"token\":\"t_test\"";
@@ -117,6 +125,14 @@ int main(){
  reset();status=429;retry_after="Mon, 07 Dec 2026 14:01:59 GMT";
  {HttpResponse r;EspTransport(q,&r,{},nullptr);assert(r.status==429 && r.retry_after_utc==1796652119 && r.received_bytes==0 && opens==1);}
  assert(RetryAfterUtc("90",1800000000)==1800000090 && RetryAfterUtc("bogus",1800000000)==0);
+ {
+  HttpRequest write;write.method="POST";write.url="https://weread.qq.com/web/book/read";write.body="{}";
+  reset();expected_connect_timeout=10000;status=403;payload=R"({"errcode":-1})";
+  HttpResponse denied;EspTransport(write,&denied,{},nullptr);
+  assert(denied.status==403 && denied.body==payload && denied.phase==RequestPhase::Complete && opens==1);
+  reset();status=503;known_length=8193;HttpResponse oversized;EspTransport(write,&oversized,{},nullptr);
+  assert(oversized.status==503 && oversized.failure==ErrorCode::Limit && read_count==0 && opens==1);
+ }
  reset();expected_connect_timeout=10000;
  Session session;strcpy(session.vid,"123");strcpy(session.skey,"fixture");
  Client client;assert(client.RestoreSession(session));

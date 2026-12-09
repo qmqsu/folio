@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "folio_power.h"
+#include "folio_clock.h"
 #include "read_pico_pmu.h"
 #include "driver/gpio.h"
 #include "esp_sleep.h"
@@ -14,6 +15,15 @@
 #endif
 
 static pmu_snapshot_t state;
+static folio_rtc_fit_t stored_fit;
+static bool fail_save_fit;
+static bool fail_new_anchor;
+bool folio_clock_load_fit(folio_rtc_fit_t* fit) { *fit=stored_fit; return true; }
+bool folio_clock_save_fit(const folio_rtc_fit_t* fit) {
+    if(fail_save_fit || (fail_new_anchor && fit->epoch))return false;
+    stored_fit=*fit;
+    return true;
+}
 static pmu_event_t queue[PMU_EVENT_FIFO_DEPTH];
 static unsigned queue_count, ack_count, ready_count, host_ready_count, request_count, clock_reads, poll_count;
 static unsigned touch_count, ioe_count, sensor_count, wake_count, off_count;
@@ -56,11 +66,17 @@ static unsigned system_time_calls;
 static uint32_t expected_old_system_anchor;
 static int64_t system_time_cost;
 static struct timeval last_system_time;
+static time_t system_utc;
+time_t folio_power_test_time(time_t* out) {
+    if (out) *out=system_utc;
+    return system_utc;
+}
 
 int folio_power_test_settimeofday(const struct timeval* value, const void* zone) {
     assert(value != NULL && zone == NULL && value->tv_usec == 0);
     ++system_time_calls;
     last_system_time = *value;
+    if(!fail_system_time)system_utc=value->tv_sec;
     // The runtime anchor must still be the old one while libc is being called.
     if (check_system_time_order) assert(folio_power_unix_time() == expected_old_system_anchor);
     now += system_time_cost;
@@ -217,6 +233,7 @@ static void reset(void) {
     state = (pmu_snapshot_t){.status_ok = true, .event_ok = true, .power_state = PMU_PWR_RUNNING,
         .flags = PMU_STATUS_BATTERY_VALID, .soc_permille = 825, .charge_state = PMU_CHARGE_CHARGING};
     available = true; now = awake_us = 0; rtc_rate_ppm=0;
+    stored_fit=(folio_rtc_fit_t){0};fail_save_fit=fail_new_anchor=false;
     shutdown_during_clock_read=false;clock_response_status=PMU_STATUS_OK;
     queue_count = ack_count = ready_count = host_ready_count = request_count = clock_reads = poll_count = 0;
     touch_count = ioe_count = sensor_count = wake_count = off_count = 0; ready_id = 0;
@@ -232,7 +249,7 @@ static void reset(void) {
     fifo_fault=sync_fifo_fault=boot_fault_after_ready=0;fail_event_ack=false;
 #ifdef ESP_PLATFORM
     fail_system_time=check_system_time_order=false;
-    system_time_calls=expected_old_system_anchor=0;system_time_cost=0;
+    system_time_calls=expected_old_system_anchor=0;system_time_cost=0;system_utc=0;
     last_system_time=(struct timeval){0};
 #endif
 }
@@ -650,6 +667,42 @@ static void test_clock_bootstrap(void) {
     puts("Clock bootstrap: bounded retry, failed/stale/invalid samples, valid recovery and no post-bootstrap revocation pass");
 }
 
+static void test_offline_restart(void) {
+    const uint32_t epoch=1794144000u,boot_id=7,week=7*86400;
+    for(int ppm=-20000;ppm<=20000;ppm+=5000){
+        reset();state.boot_id=boot_id;folio_power_init();
+        assert(folio_power_set_ntp_time(epoch) && stored_fit.ntp_anchor && stored_fit.epoch==epoch);
+        state.unix_sec=epoch+3600+3600*ppm/1000000;
+        assert(folio_power_set_ntp_time(epoch+3600));
+        assert(stored_fit.rate_ppm==ppm && stored_fit.sample_seconds==3600);
+        state.unix_sec=epoch+3600+week+(int64_t)week*ppm/1000000;
+        unsigned writes=clock_writes;folio_power_init();
+        assert(folio_power_unix_time()==epoch+3600+week && clock_writes==writes);
+#ifdef ESP_PLATFORM
+        assert(system_utc==epoch+3600+week);
+#endif
+        state.boot_id=boot_id+1;folio_power_init();
+        assert(folio_power_unix_time()==state.unix_sec);
+    }
+    reset();state.boot_id=boot_id;folio_power_init();assert(folio_power_set_ntp_time(epoch));
+    state.unix_sec=epoch+599+4;assert(folio_power_set_ntp_time(epoch+599));
+    assert(!stored_fit.sample_seconds);
+    state.unix_sec=epoch+1800+200;assert(folio_power_set_ntp_time(epoch+1800));
+    assert(!stored_fit.sample_seconds);
+    state.unix_sec=epoch+3600+20;assert(folio_power_set_time(epoch+3600));
+    assert(!stored_fit.ntp_anchor && !stored_fit.sample_seconds);
+    state.unix_sec=epoch+7200+20;assert(folio_power_set_ntp_time(epoch+7200));
+    assert(!stored_fit.sample_seconds);
+    fail_save_fit=true;unsigned writes=clock_writes;
+    assert(!folio_power_set_ntp_time(epoch+10800) && clock_writes==writes);
+    fail_save_fit=false;fail_clock_write=true;
+    assert(!folio_power_set_ntp_time(epoch+10800) && !stored_fit.epoch);
+    fail_clock_write=false;fail_new_anchor=true;
+    assert(folio_power_set_ntp_time(epoch+10800) && !stored_fit.epoch);
+    state.unix_sec=epoch+10842;folio_power_init();assert(folio_power_unix_time()==state.unix_sec);
+    puts("Cold boot: 7 offline days at -2% to +2%, changed PMU, short samples, outliers, manual input and interrupted clock writes passed");
+}
+
 static void test_clock_diagnostic(void) {
     const uint32_t epoch=1794144000u;
     init_running();assert(folio_power_set_time(epoch));now+=121500000;
@@ -710,6 +763,10 @@ static void test_clock_wake(void) {
 #ifdef ESP_PLATFORM
 static void test_platform_system_time(void) {
     const uint32_t epoch=1794144000u;
+    reset();state.time_synced=state.time_ok=true;state.unix_sec=epoch;
+    folio_power_init();assert(system_utc==epoch && system_time_calls==1 && !clock_writes);
+    reset();system_utc=epoch+120;state.time_synced=state.time_ok=true;state.unix_sec=epoch;
+    folio_power_init();assert(system_utc==epoch+120 && system_time_calls==0);
     init_running();assert(system_time_calls==0);
     assert(folio_power_set_time(epoch) && system_time_calls==1);
     assert(last_system_time.tv_sec==(time_t)epoch && last_system_time.tv_usec==0);
@@ -822,7 +879,7 @@ int main(void) {
 #ifdef ESP_PLATFORM
     test_platform_system_time();
 #endif
-    test_clock_drift();test_clock_transaction();test_clock_bootstrap();test_clock_wake();test_clock_diagnostic();test_clock_fifo_guard();test_clock_init_priority();
+    test_clock_drift();test_clock_transaction();test_clock_bootstrap();test_offline_restart();test_clock_wake();test_clock_diagnostic();test_clock_fifo_guard();test_clock_init_priority();
     test_clock();
     test_set_time();
     test_update_power_gate();

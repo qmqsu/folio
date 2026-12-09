@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdbool.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,16 +8,25 @@
 
 static unsigned char persisted[1024], pending[1024];
 static size_t persisted_size, pending_size;
+static unsigned char fit_blob[64],fit_pending[64];
+static size_t fit_size,fit_pending_size;
+static bool fit_write;
 static int init_failure, commit_failure, open_failure, set_failure;
 esp_err_t nvs_flash_init(void) { return init_failure; }
 esp_err_t nvs_open(const char* name, int mode, nvs_handle_t* handle) {
     assert(strcmp(name, "folio") == 0);
     if (open_failure) return open_failure;
-    if (mode == NVS_READONLY && !persisted_size) return ESP_ERR_NVS_NOT_FOUND;
+    if (mode == NVS_READONLY && !persisted_size && !fit_size) return ESP_ERR_NVS_NOT_FOUND;
     *handle = 1;
     return ESP_OK;
 }
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char* key, void* value, size_t* size) {
+    if(!strcmp(key,"rtc_fit_v1")){
+        assert(handle==1);
+        if(!fit_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(*size<fit_size)return 2;
+        memcpy(value,fit_blob,fit_size);*size=fit_size;return ESP_OK;
+    }
     assert(handle == 1 && strcmp(key, "settings_v2") == 0);
     if (!persisted_size) return ESP_ERR_NVS_NOT_FOUND;
     if (*size < persisted_size) return 2;
@@ -24,6 +34,12 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char* key, void* value, size_t
     return ESP_OK;
 }
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char* key, const void* value, size_t size) {
+    fit_write=!strcmp(key,"rtc_fit_v1");
+    if(fit_write){
+        assert(handle==1 && size<=sizeof(fit_pending));
+        if(set_failure)return set_failure;
+        memcpy(fit_pending,value,size);fit_pending_size=size;return ESP_OK;
+    }
     assert(handle == 1 && strcmp(key, "settings_v2") == 0 && size <= sizeof(pending));
     if (set_failure) return set_failure;
     memcpy(pending, value, size); pending_size = size;
@@ -32,12 +48,28 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char* key, const void* value, 
 esp_err_t nvs_commit(nvs_handle_t handle) {
     assert(handle == 1);
     if (commit_failure) return commit_failure;
+    if(fit_write){memcpy(fit_blob,fit_pending,fit_pending_size);fit_size=fit_pending_size;return ESP_OK;}
     memcpy(persisted, pending, pending_size); persisted_size = pending_size;
     return ESP_OK;
 }
 void nvs_close(nvs_handle_t handle) { assert(handle == 1); }
 
 #include "../../main/folio_settings.c"
+
+static void test_clock_fit_storage(void) {
+    folio_settings_t settings;
+    assert(folio_settings_load(&settings));
+    folio_rtc_fit_t fit={0},saved={7,1796800000,1,3600,5000};
+    assert(folio_clock_load_fit(&fit) && !fit.epoch);
+    assert(folio_clock_save_fit(&saved) && folio_clock_load_fit(&fit));
+    assert(!memcmp(&fit,&saved,sizeof(fit)));
+    commit_failure=2;fit.epoch++;assert(!folio_clock_save_fit(&fit));
+    commit_failure=0;assert(folio_clock_load_fit(&fit) && fit.epoch==saved.epoch);
+    fit.rate_ppm=30001;assert(folio_clock_save_fit(&fit));
+    assert(folio_clock_load_fit(&fit) && !fit.epoch);
+    fit_size=1;assert(!folio_clock_load_fit(&fit) && !fit.epoch);
+    fit_size=fit_pending_size=0;fit_write=false;
+}
 
 static void test_v2_compatibility(void) {
     // The 0.3 record had two reserved bytes after library_list. Construct that
@@ -103,7 +135,7 @@ static void test_v3_compatibility(void) {
     assert(memcmp(&loaded, &old.settings, sizeof(old.settings)) == 0);
     assert(!loaded.auto_shutdown_enabled && loaded.auto_shutdown_minutes == 30);
     assert(folio_settings_save(&loaded));
-    assert(persisted_size == sizeof(settings_record_t) && persisted[4] == 6);
+    assert(persisted_size == sizeof(settings_record_t) && persisted[4] == 7);
     assert(folio_settings_load(&loaded) && memcmp(&loaded, &old.settings, sizeof(old.settings)) == 0);
     // Damaged or shortened legacy blobs must not silently import, or erase NVS.
     for (unsigned version = 2; version <= 3; ++version) {
@@ -164,7 +196,7 @@ static void test_v4_compatibility(void) {
             assert(folio_settings_save(&loaded));
             settings_record_t saved;
             memcpy(&saved, persisted, sizeof(saved));
-            assert(persisted_size == sizeof(saved) && saved.magic == original.magic && saved.version == 6);
+            assert(persisted_size == sizeof(saved) && saved.magic == original.magic && saved.version == 7);
             assert(saved.checksum == checksum(&saved, offsetof(settings_record_t, checksum)));
             assert(folio_settings_load(&loaded) && memcmp(&loaded, &expected, sizeof(expected)) == 0);
 
@@ -317,16 +349,25 @@ static void test_font_preferences(void) {
 }
 
 int main(void) {
+    test_clock_fit_storage();
     settings_record_t old = v4_fixture(180,1);
     old.version=5;old.settings.weight_step=-2;old.checksum=checksum(&old,V4_CHECKSUM);
     store_v4_fixture(&old);
     folio_settings_t gestures;
     assert(folio_settings_load(&gestures) && gestures.weight_step==-2 && gestures.tap_layout==FOLIO_TAP_NEXT_RIGHT && !gestures.shake_next);
-    old.version=6;old.settings.tap_layout=0;old.settings.shake_next=1;
+    old.version=6;old.settings.read_orientation=0xff;old.settings.tap_layout=0;old.settings.shake_next=1;
     old.checksum=checksum(&old,offsetof(settings_record_t,checksum));
     memcpy(persisted,&old,sizeof(old));persisted_size=sizeof(old);
     assert(folio_settings_load(&gestures) && gestures.tap_layout==FOLIO_TAP_NEXT_RIGHT && gestures.shake_next && gestures.weight_step==-2);
     assert(!memcmp(persisted,&old,sizeof(old)));
+    assert(gestures.read_orientation==FOLIO_READ_UPRIGHT);
+    for(unsigned i=0;i<FOLIO_READ_ORIENTATION_COUNT;i++) {
+        gestures.read_orientation=i;
+        assert(folio_settings_save(&gestures) && folio_settings_load(&gestures) && gestures.read_orientation==i);
+    }
+    gestures.read_orientation=FOLIO_READ_ORIENTATION_COUNT;
+    assert(!folio_settings_save(&gestures));
+    gestures.read_orientation=FOLIO_READ_UPRIGHT;
     for(unsigned i=FOLIO_TAP_NEXT_RIGHT;i<=FOLIO_TAP_NEXT_TOP;++i) {
         gestures.tap_layout=i;gestures.shake_next=i%2;
         assert(folio_settings_save(&gestures) && folio_settings_load(&gestures));
@@ -354,6 +395,12 @@ int main(void) {
     config.font_size=FOLIO_READING_FONT_MAX;
     assert(folio_settings_save(&config) && folio_settings_load(&loaded) && loaded.font_size==FOLIO_READING_FONT_MAX);
     config.font_size = 42;
+    for(unsigned i=FOLIO_TURN_NORMAL;i<FOLIO_TURN_COUNT;++i){
+        config.page_animation=i;
+        assert(folio_settings_save(&config) && folio_settings_load(&loaded) && loaded.page_animation==i);
+    }
+    config.page_animation=FOLIO_TURN_COUNT;assert(!folio_settings_save(&config));
+    config.page_animation=FOLIO_TURN_NORMAL;
     assert(folio_settings_save(&config));
     assert(folio_settings_load(&loaded) && loaded.font_size == 42);
     config.reserved[0]=0x50|9;

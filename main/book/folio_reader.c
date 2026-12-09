@@ -325,6 +325,12 @@ static bool inspect_cached(FILE* file, const char* path, uint64_t* hash_out, uin
 void folio_reader_options_default(folio_reader_options_t* options) {
     if (options != NULL) *options = (folio_reader_options_t){.margin = 48, .line_gap = 8, .paragraph_gap = 10, .justify = true};
 }
+static int page_width(const folio_reader_t* reader) {
+    return reader->options.viewport_width ? reader->options.viewport_width : epd_rotated_display_width();
+}
+static int page_height(const folio_reader_t* reader) {
+    return reader->options.viewport_height ? reader->options.viewport_height : epd_rotated_display_height();
+}
 static bool options_valid(const folio_reader_options_t* options) {
     return options != NULL && options->margin >= 12 && options->margin <= 120 &&
            options->line_gap >= 0 && options->line_gap <= 48 && options->paragraph_gap >= 0 && options->paragraph_gap <= 72 && options->underline <= 2 && options->underline_shade <= 2;
@@ -451,7 +457,7 @@ static int opening_title(folio_reader_t* reader,const char* title,int width,uint
         }
         if(first==title)break;
         if(frame){
-            int x=(epd_rotated_display_width()-used)/2,y=TOP_MARGIN+folio_font_ascent(reader->font)+lines*height;
+            int x=(page_width(reader)-used)/2,y=TOP_MARGIN+folio_font_ascent(reader->font)+lines*height;
             previous=0;
             while(first<title){
                 uint32_t cp=folio_utf8_next(&first);
@@ -493,7 +499,7 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
     page->paragraph_start = paragraph_start;
     if (offset >= reader->file_size || fseek(reader->file, (long)offset, SEEK_SET) != 0) return false;
     clearerr(reader->file);
-    int width = epd_rotated_display_width(), height = epd_rotated_display_height();
+    int width = page_width(reader), height = page_height(reader);
     int left = reader->options.margin, right = width - reader->options.margin;
     int bottom = height - (reader->options.hide_footer ? 24 : BOTTOM_MARGIN);
     int font_height = folio_font_line_height(reader->font);
@@ -650,9 +656,9 @@ static bool seek_internal(folio_reader_t* reader, uint32_t target, bool by_page)
             // the current image first and redraw it below if decoding fails.
             uint32_t current=reader->page->number;
             free(reader->scan.pixels); reader->scan.pixels=NULL;
-            if (!folio_pdf_scan_page(reader->path,target,epd_rotated_display_width(),epd_rotated_display_height()-BOTTOM_MARGIN,&next)) {
+            if (!folio_pdf_scan_page(reader->path,target,page_width(reader),page_height(reader)-BOTTOM_MARGIN,&next)) {
                 folio_pdf_scan_t again={.count=reader->scan.count};
-                if (folio_pdf_scan_page(reader->path,current,epd_rotated_display_width(),epd_rotated_display_height()-BOTTOM_MARGIN,&again))
+                if (folio_pdf_scan_page(reader->path,current,page_width(reader),page_height(reader)-BOTTOM_MARGIN,&again))
                     reader->scan=again;
                 set_error(reader,"无法读取这页扫描图像，请检查文件及 TF 卡"); return false;
             }
@@ -717,7 +723,7 @@ static uint64_t layout_key(folio_reader_t* reader) {
     values[n++] = reader->options.paragraph_gap; values[n++] = reader->options.justify;
     values[n++] = reader->options.disable_indent; values[n++] = reader->options.hide_footer;
     values[n++] = reader->options.underline && reader->options.line_gap < 6;
-    values[n++] = epd_rotated_display_width(); values[n++] = epd_rotated_display_height();
+    values[n++] = page_width(reader); values[n++] = page_height(reader);
     values[n++] = folio_font_pixel_height(reader->font); values[n++] = folio_font_line_height(reader->font);
     values[n++] = folio_font_ascent(reader->font); values[n++] = reader->is_weread;
     values[n++] = (int32_t)reader->epub.chapter_count;
@@ -803,7 +809,7 @@ static void load_layout(folio_reader_t* reader, uint32_t saved_offset) {
         if (header.footer_valid && header.footer_chapter < reader->epub.chapter_count) {
             reader->footer_base_valid = true; reader->footer_base = header.footer_base; reader->footer_chapter = header.footer_chapter;
         }
-        if (header.page_offset == saved_offset) reader->recent[header.page_number % CHECKPOINT_INTERVAL] =
+        if (header.page_offset <= saved_offset) reader->recent[header.page_number % CHECKPOINT_INTERVAL] =
             (recent_page_t){.number = header.page_number, .position = {.offset = header.page_offset,
                 .paragraph_start = header.page_paragraph != 0, .valid = true}};
         reader->layout_saved_pages = header.pagination_pages; reader->layout_saved_page = header.page_number;
@@ -855,7 +861,9 @@ bool folio_reader_save(folio_reader_t* reader) {
     record->magic = PROGRESS_MAGIC; record->version = 2; record->generation = reader->generation + 1;
     record->path_hash = reader->path_hash; record->source_hash = reader->source_hash; record->text_hash = reader->text_hash;
     record->source_size = reader->source_size; record->text_size = reader->file_size;
-    record->offset = reader->page->start; record->bookmark_count = (uint32_t)reader->bookmark_count;
+    record->offset = reader->exact_anchor && reader->anchor >= reader->page->start && reader->anchor < reader->page->end
+        ? reader->anchor : reader->page->start;
+    record->bookmark_count = (uint32_t)reader->bookmark_count;
     memcpy(record->bookmarks, reader->bookmarks, sizeof(reader->bookmarks));
     record->checksum = checksum_bytes(record, offsetof(progress_record_t, checksum));
     int next_slot = reader->active_slot == 0 ? 1 : 0;
@@ -922,8 +930,8 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
                  (unsigned long)(uint32_t)(reader->source_hash>>32), (unsigned long)(uint32_t)reader->source_hash);
         reader->file = fopen(cache, "rb");
         if (reader->file) attach_io_buffer(reader, reader->file);
-        if (!reader->file && folio_pdf_scan_page(source_path,0,epd_rotated_display_width(),
-                epd_rotated_display_height()-BOTTOM_MARGIN,&reader->scan)) {
+        if (!reader->file && folio_pdf_scan_page(source_path,0,page_width(reader),
+                page_height(reader)-BOTTOM_MARGIN,&reader->scan)) {
             reader->file_size=reader->scan.count;
             reader->text_hash=reader->source_hash;
         } else if (!reader->file) {
@@ -991,7 +999,11 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
     if (!reader->scan.count) load_layout(reader, saved_offset);
     OPEN_MARK("progress");
     if (!seek_internal(reader, saved_offset, false)) goto fail;
-    if (reader->active_slot >= 0 && reader->page->start == saved_offset) reader->dirty = false;
+    if (reader->active_slot >= 0 && saved_offset >= reader->page->start && saved_offset < reader->page->end) {
+        reader->anchor = saved_offset;
+        reader->exact_anchor = saved_offset != reader->page->start;
+        reader->dirty = false;
+    }
     OPEN_MARK("seek");
 #if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
     ESP_LOGI("reader", "open page=%lu offset=%lu size=%lu", (unsigned long)reader->page->number, (unsigned long)saved_offset, (unsigned long)reader->file_size);
@@ -1061,18 +1073,35 @@ bool folio_reader_seek_percent(folio_reader_t* reader, unsigned percent) {
     return folio_reader_seek(reader, offset);
 }
 bool folio_reader_seek_anchor(folio_reader_t* reader, uint32_t offset) {
-    if (!reader || offset > reader->file_size || !folio_reader_seek(reader, offset)) return false;
+    if (!reader || !reader->ready || offset > reader->file_size) return false;
+    reader->error[0] = '\0';
+    if (!seek_internal(reader,offset,false)) return false;
     reader->anchor = offset;
     reader->exact_anchor = true;
+    (void)folio_reader_save(reader);
     return true;
 }
 bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options_t* options) {
     if (reader == NULL || !reader->ready || !options_valid(options)) return false;
     reader->error[0] = '\0';
-    if (reader->scan.count) { reader->options=*options; return true; }
     folio_reader_options_t previous = reader->options;
+    bool resized = previous.viewport_width != options->viewport_width ||
+                   previous.viewport_height != options->viewport_height;
     reader->options = *options;
-    if(previous.margin==options->margin && previous.line_gap==options->line_gap &&
+    if (reader->scan.count) {
+        if (!resized) return true;
+        uint32_t page = reader->page->number;
+        folio_font_flush_cache(reader->font);
+        free(reader->scan.pixels);
+        reader->scan.pixels = NULL;
+        if (folio_pdf_scan_page(reader->path,page,page_width(reader),page_height(reader)-BOTTOM_MARGIN,&reader->scan))
+            return true;
+        reader->options = previous;
+        (void)folio_pdf_scan_page(reader->path,page,page_width(reader),page_height(reader)-BOTTOM_MARGIN,&reader->scan);
+        set_error(reader,"无法按新的阅读方向打开这页扫描图像");
+        return false;
+    }
+    if(!resized && previous.margin==options->margin && previous.line_gap==options->line_gap &&
         (previous.underline!=0 || previous.line_gap>=6)==(options->underline!=0 || options->line_gap>=6) &&
         previous.paragraph_gap==options->paragraph_gap && previous.justify==options->justify &&
         previous.disable_indent==options->disable_indent &&
@@ -1086,7 +1115,7 @@ bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options
         clear_checkpoints(reader);
         return false;
     }
-    if (exact_anchor) { reader->anchor = anchor; reader->exact_anchor = true; }
+    if (exact_anchor || resized) { reader->anchor = anchor; reader->exact_anchor = true; }
     (void)folio_reader_save(reader);
     return true;
 }
@@ -1097,8 +1126,8 @@ void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
     if (reader == NULL || !reader->ready || framebuffer == NULL) return;
     if (reader->scan.pixels) {
         const folio_pdf_scan_t *scan=&reader->scan;
-        int left=(epd_rotated_display_width()-(int)scan->width)/2;
-        int top=(epd_rotated_display_height()-BOTTOM_MARGIN-(int)scan->height)/2;
+        int left=(page_width(reader)-(int)scan->width)/2;
+        int top=(page_height(reader)-BOTTOM_MARGIN-(int)scan->height)/2;
         for (unsigned y=0;y<scan->height;++y)
             for (unsigned x=0;x<scan->width;++x)
                 epd_draw_pixel(left+(int)x,top+(int)y,scan->pixels[(size_t)y*scan->width+x],framebuffer);
@@ -1106,12 +1135,12 @@ void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
     }
     const page_layout_t* page = reader->page;
     if(page->title_index)opening_title(reader,reader->epub.chapters[page->title_index-1].title,
-        epd_rotated_display_width()-2*reader->options.margin-2,framebuffer);
+        page_width(reader)-2*reader->options.margin-2,framebuffer);
     if(reader->options.underline && page->rule_count) {
-        int start=reader->options.margin,end=epd_rotated_display_width()-reader->options.margin;
+        int start=reader->options.margin,end=page_width(reader)-reader->options.margin;
         int descent=folio_font_line_height(reader->font)-folio_font_ascent(reader->font);
         int step=folio_font_line_height(reader->font)+(reader->options.line_gap<6?6:reader->options.line_gap);
-        int bottom=epd_rotated_display_height()-(reader->options.hide_footer?24:BOTTOM_MARGIN);
+        int bottom=page_height(reader)-(reader->options.hide_footer?24:BOTTOM_MARGIN);
         const uint8_t shades[]={0xB0,0x80,0x40};
         unsigned row=0;int baseline=page->rule_baselines[0];
         while(baseline+descent+2<bottom) {
@@ -1125,7 +1154,7 @@ void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
     }
     for (uint16_t line_index = 0; line_index < page->line_count; ++line_index) {
         const line_layout_t* line = &page->lines[line_index];
-        int available = epd_rotated_display_width() - reader->options.margin - line->start_x;
+        int available = page_width(reader) - reader->options.margin - line->start_x;
         int extra = line->justify ? available - line->natural_width : 0;
         if (extra < 0) extra = 0;
         int gaps = line->count > 1 ? line->count - 1 : 1;

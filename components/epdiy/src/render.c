@@ -47,7 +47,11 @@ static const int8_t* s_line_phase;
 static const int* s_col_band_x0;
 static const int* s_col_band_x1;
 static const int8_t* s_col_band_phase;
+static const uint8_t* s_col_line_groups;
 static int s_col_band_n;
+static uint8_t* s_phase_frame;
+
+void epd_set_col_phase_buffer(uint8_t* drive) { s_phase_frame=drive; }
 
 void epd_clear_phase_luts(void) {
     s_phase_luts = NULL;
@@ -55,7 +59,9 @@ void epd_clear_phase_luts(void) {
     s_col_band_x0 = NULL;
     s_col_band_x1 = NULL;
     s_col_band_phase = NULL;
+    s_col_line_groups = NULL;
     s_col_band_n = 0;
+    s_phase_frame = NULL;
 }
 
 void epd_set_line_phase_luts(const uint8_t* const* phase_luts, const int8_t* line_phase) {
@@ -77,6 +83,10 @@ void epd_set_col_phase_luts(
     s_col_band_x1 = x1;
     s_col_band_phase = phase;
     s_col_band_n = band_count;
+}
+
+void epd_set_col_phase_groups(const uint8_t* line_groups) {
+    s_col_line_groups = line_groups;
 }
 
 void epd_push_pixels(EpdRect area, short time, int color) {
@@ -296,7 +306,11 @@ enum EpdDrawError IRAM_ATTR epd_draw_base(
     render_context.col_band_x0 = s_col_band_x0;
     render_context.col_band_x1 = s_col_band_x1;
     render_context.col_band_phase = s_col_band_phase;
+    render_context.col_line_groups = s_col_line_groups;
     render_context.col_band_n = s_col_band_n;
+    render_context.phase_frame = (s_col_band_n && s_phase_luts && s_col_band_phase &&
+        (mode & MODE_PACKING_1PPB_DIFFERENCE) && !area.x && !area.y &&
+        area.width==epd_width() && area.height==epd_height()) ? s_phase_frame : NULL;
     epd_clear_phase_luts();
 
     render_context.lines_prepared = 0;
@@ -338,7 +352,9 @@ enum EpdDrawError IRAM_ATTR epd_draw_base(
     render_context.col_band_x0 = NULL;
     render_context.col_band_x1 = NULL;
     render_context.col_band_phase = NULL;
+    render_context.col_line_groups = NULL;
     render_context.col_band_n = 0;
+    render_context.phase_frame = NULL;
 
     if (render_context.error & EPD_DRAW_EMPTY_LINE_QUEUE) {
         ESP_LOGE("epdiy", "line buffer underrun occurred!");

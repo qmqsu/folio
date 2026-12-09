@@ -18,14 +18,18 @@ folio_power_event_t folio_power_poll(void);
 // No I/O: this boot's RTC seed or explicit sync plus sleep-inclusive esp_timer.
 // Zero/false means no valid anchor, monotonic rollback, or outside 2024..2099 UTC.
 // Poll retries an unset clock at most once/minute; a valid anchor is not replaced.
-// After reboot, accuracy again depends on the PMU RTC until explicit clock sync.
+// Cold boots compensate PMU elapsed time when a measured rate is available.
 uint32_t folio_power_unix_time(void);
 // UI thread only. Read fresh PMU UTC for diagnostics; false clears *utc to zero.
 // No runtime re-anchoring, event polling/ACK, retry scheduling or RTC write.
 bool folio_power_rtc_time(uint32_t* utc);
+#if defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
+int32_t folio_power_rtc_rate(uint32_t* sample_seconds);
+#endif
 // UI thread only; persist UTC, verify readback, then replace the runtime anchor.
 // Failure preserves the old runtime anchor; PMU persistence may already have changed.
 bool folio_power_set_time(uint32_t utc_seconds);
+bool folio_power_set_ntp_time(uint32_t utc_seconds);
 bool folio_power_datetime(struct tm* local, int timezone_minutes);
 void folio_power_status(char* text, size_t capacity, int timezone_minutes);
 // A PMU deadline is active: finish saving promptly, without waiting for the user.

@@ -13,7 +13,7 @@ using namespace folio::weread;
 static uint64_t mock_milliseconds;
 namespace folio::weread { uint64_t TestMonotonicMilliseconds(); }
 uint64_t folio::weread::TestMonotonicMilliseconds(){return mock_milliseconds;}
-struct Step { const char* path; std::string body; int status = 200; ErrorCode failure = ErrorCode::None; bool sent = true; std::vector<std::string> cookies; uint32_t delay_ms = 0; };
+struct Step { const char* path; std::string body; int status = 200; ErrorCode failure = ErrorCode::None; bool sent = true; std::vector<std::string> cookies; uint32_t delay_ms = 0; RequestPhase phase = RequestPhase::Complete; };
 struct Mock {
     std::vector<Step> steps;
     size_t index = 0;
@@ -33,7 +33,7 @@ struct Mock {
         m.cookies.push_back(q.cookie);
         if (q.method == "POST") m.posts.push_back(q.body);
         r->status = s.status; r->failure = s.failure; r->sent = s.sent;
-        r->set_cookies = s.cookies;
+        r->set_cookies = s.cookies; r->phase = s.phase;
         if (!q.consume) r->body = s.body;
         else if (s.body.size() > q.max_response) r->failure = ErrorCode::Limit;
         else if (s.status == 200) {
@@ -64,16 +64,71 @@ static void login(Client& c, Mock& m, const char* id = "123") {
     assert(c.PollQrLogin(q, "", &state, &e)); assert(state == QrState::Complete && c.LoggedIn());
 }
 static std::string load(const std::string& p) { std::ifstream f(p, std::ios::binary); assert(f); return {std::istreambuf_iterator<char>(f), {}}; }
+static void test_session_rotation() {
+    static Session stored;
+    static int saves = 0;
+    static bool writable = true;
+    Mock m;
+    Client c(Mock::run, &m, [](const Session& session) {
+        ++saves;
+        if (writable) stored = session;
+        return writable;
+    });
+    login(c, m);
+    assert(saves == 0 && c.ExportSession(&stored));
+    std::vector<Book> shelf;
+    Error e;
+    m.reset({{"shelf/sync", "", 200, ErrorCode::Timeout, true, {"wr_skey=NEXT"}, 0, RequestPhase::Body}});
+    assert(!fetch_shelf(c, &shelf, &e) && e.code == ErrorCode::Timeout);
+    assert(saves == 1 && !std::strcmp(stored.skey, "NEXT"));
+    c.Logout();
+    assert(c.RestoreSession(stored));
+    m.reset({{"shelf/sync", R"({"books":[]})", 200, ErrorCode::None, true, {"wr_skey=NEXT"}}});
+    assert(fetch_shelf(c, &shelf, &e) && m.cookies.front().find("wr_skey=NEXT") != std::string::npos && saves == 1);
+    writable = false;
+    m.reset({{"shelf/sync", R"({"books":[]})", 200, ErrorCode::None, true, {"wr_skey=THIRD"}}});
+    assert(fetch_shelf(c, &shelf, &e) && saves == 2);
+    writable = true;
+    m.reset({{"shelf/sync", R"({"books":[]})"}});
+    assert(fetch_shelf(c, &shelf, &e) && saves == 3 && !std::strcmp(stored.skey, "THIRD"));
+    m.reset({{"shelf/sync", "", 401, ErrorCode::None, true, {"wr_skey=REJECTED"}}});
+    assert(!fetch_shelf(c, &shelf, &e) && e.code == ErrorCode::SessionExpired && saves == 3 && m.index == 1);
+    m.reset({{"shelf/sync", "", 200, ErrorCode::Transport, true, {"wr_skey=PARTIAL"}, 0, RequestPhase::Headers}});
+    assert(!fetch_shelf(c, &shelf, &e) && saves == 3);
+    for (ErrorCode failure : {ErrorCode::Storage, ErrorCode::Malformed, ErrorCode::Limit, ErrorCode::NoMemory}) {
+        int before = saves;
+        const std::string rotated = "ROTATED_" + std::to_string(before);
+        m.reset({{"shelf/sync", "", 200, failure, true, {"wr_skey=" + rotated}, 0, RequestPhase::Body}});
+        assert(!fetch_shelf(c, &shelf, &e) && e.code == failure);
+        assert(saves == before + 1 && stored.skey == rotated);
+        c.Logout();
+        assert(c.RestoreSession(stored));
+        m.reset({{"shelf/sync", R"({"books":[]})"}});
+        assert(fetch_shelf(c, &shelf, &e) && m.cookies[0].find("wr_skey=" + rotated) != std::string::npos);
+    }
+    QrSession qr; QrState state; Session pending;
+    m.reset({{"getLoginUid", R"({"uid":"qr_pending"})", 200, ErrorCode::None, true,
+              {"wr_vid=123", "wr_skey=PARTIAL_QR"}}});
+    assert(c.BeginQrLogin(&qr, &e) && !c.LoggedIn() && !c.ExportSession(&pending) && !*c.AccountId());
+    assert(!fetch_shelf(c, &shelf, &e) && m.index==1);
+    m.reset({{"getLoginInfo", R"({"logicCode":"NEED_OTP"})",200,ErrorCode::None,true,{},65000}});
+    assert(c.PollQrLogin(qr, "", &state, &e,75000) && state == QrState::NeedOtp && !c.LoggedIn());
+    assert(m.index==1 && m.timeouts.front()==75000);
+    m.reset({{"getLoginInfo", R"({"succeed":true})"}});
+    assert(c.PollQrLogin(qr, "1234", &state, &e) && state == QrState::Complete && c.ExportSession(&pending));
+    assert(m.index==1 && m.timeouts.front()==30000);
+}
 static const char* progress0 = "{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":0,\"progress\":0}}";
 static const char* progress12 = "{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12,\"progress\":10}}";
 static const char* tokens = "<script>window.x={\"psvts\":\"p_test\",\"pclts\":\"pc_test\",\"token\":\"t_test\"}</script>";
 int main(int argc, char** argv) {
+    test_session_rotation();
     assert(argc == 2); std::string dir = argv[1];
     Mock m; Client c(Mock::run, &m); Error e; QrState state; QrSession qr;
     assert(!c.LoggedIn());
     m.reset({{"getLoginUid", "{\"uid\":\"bad&x=1\"}"}}); assert(!c.BeginQrLogin(&qr, &e));
-    login(c, m);
-    qr.uid = "qr_123";
+    m.reset({{"getLoginUid", R"({"uid":"qr_123"})"}});
+    assert(c.BeginQrLogin(&qr, &e));
     for (const auto& p : std::vector<std::pair<const char*, QrState>>{{"NEED_OTP", QrState::NeedOtp},{"OTP_NOT_MATCH",QrState::OtpMismatch},{"OTP_EXPIRED",QrState::Expired}}) {
         m.reset({{"getLoginInfo", std::string("{\"logicCode\":\"") + p.first + "\"}"}});
         assert(c.PollQrLogin(qr, "1234", &state, &e) && state == p.second);
@@ -114,44 +169,36 @@ int main(int argc, char** argv) {
     m.reset({{"chapterInfos",load(dir+"/chapters513.json")}}); assert(!c.FetchChapters("book1",&chapters,&e)&&e.code==ErrorCode::Limit&&chapters.empty());
     Progress p;
     for (auto body : {progress12,"{\"data\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12}}","{\"bookProgress\":[{\"bookId\":\"other\",\"chapterUid\":\"c2\",\"chapterOffset\":1},{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12}]}"}) {
-        m.reset({{"getProgress",body}}); assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12&&!p.has_reading_time);
-    }
-    for (const auto& sample : std::vector<std::pair<std::string,uint32_t>>{
-        {"\"readingTime\":3600",3600}, {"\"readingTime\":0",0},
-        {"\"recordReadingTime\":\"75\"",75},
-        {"\"readingTime\":28086,\"recordReadingTime\":0",28086},
-        {"\"readingTime\":4294967295",UINT32_MAX}}) {
-        m.reset({{"getProgress","{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12,"+sample.first+"}}"}});
-        assert(c.FetchProgress("book1",&p,&e)&&p.has_reading_time&&p.reading_seconds==sample.second);
-        assert(m.index==1&&m.posts.empty());
-    }
-    for (const char* invalid : {"-1","1.5","4294967296","\"NaN\"","null","true"}) {
-        m.reset({{"getProgress",std::string("{\"chapterUid\":\"c1\",\"chapterOffset\":12,\"readingTime\":")+invalid+"}"}});
-        assert(c.FetchProgress("book1",&p,&e)&&!p.has_reading_time&&p.reading_seconds==0);
+        m.reset({{"getProgress",body}}); assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12);
     }
     for (auto body : {"{\"book\":{\"bookId\":\"other\",\"chapterUid\":\"c1\",\"chapterOffset\":12}}","{\"chapterUid\":\"c1\",\"progress\":80}","{\"chapterUid\":\"c1\",\"chapterOffset\":-1}","{\"chapterUid\":\"c1\",\"chapterOffset\":4294967296}"}) {
         m.reset({{"getProgress",body}}); assert(!c.FetchProgress("book1",&p,&e));
     }
     Chapter ch; ch.uid="c1";ch.index=1;ch.title="章节";
     m.reset({{"getProgress",R"({"bookId":"book1","book":{"recordReadingTime":0},"canFreeRead":0})"}});
-    assert(c.FetchProgress("book1",&p,&e) && p.empty_web_record && !p.has_offset && p.has_reading_time);
+    assert(c.FetchProgress("book1",&p,&e) && p.empty_web_record && !p.has_offset);
     for(const char* body : {R"({"bookId":"book1","book":{"recordReadingTime":23}})",
                             R"({"bookId":"book1","book":{"chapterUid":3,"recordReadingTime":0}})",
                             R"({"bookId":"book1","book":{"progress":23,"recordReadingTime":0}})"}) {
-        m.reset({{"getProgress",body}});assert(c.FetchProgress("book1",&p,&e) && !p.empty_web_record && p.has_reading_time);
+        m.reset({{"getProgress",body}});assert(!c.FetchProgress("book1",&p,&e) && !p.empty_web_record);
     }
     m.reset({{"getProgress",R"({"data":{"book":{"bookId":"book1","recordReadingTime":"0"}}})"}});
-    assert(c.FetchProgress("book1",&p,&e)&&!p.has_offset&&p.has_reading_time&&p.reading_seconds==0);
+    assert(!c.FetchProgress("book1",&p,&e) && !p.empty_web_record);
     for (const char* split : {
         R"({"bookId":"book1","readingTime":31,"book":{"chapterUid":"c1","chapterOffset":12}})",
         R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","readingTime":31}})",
         R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12},"data":{"bookId":"book1","recordReadingTime":31}})"}) {
         m.reset({{"getProgress",split}});
-        assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12&&p.reading_seconds==31);
-        assert(p.time_from_record==(std::strstr(split,"recordReadingTime")!=nullptr));
+        assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12);
     }
     for (const char* unbound : {R"({"readingTime":123})",R"({"data":{"bookId":"other","book":{"readingTime":123,"chapterUid":"c1","chapterOffset":12}}})"}) {
         m.reset({{"getProgress",unbound}});assert(!c.FetchProgress("book1",&p,&e));
+    }
+    for (const char* split : {
+        R"({"bookId":"book1","readingTime":31,"book":{"chapterUid":"c1","chapterOffset":12,"recordReadingTime":0}})",
+        R"({"book":{"bookId":"book1","chapterUid":"c1","chapterOffset":12,"recordReadingTime":0},"data":{"bookId":"book1","readingTime":31}})"}) {
+        m.reset({{"getProgress",split}});
+        assert(c.FetchProgress("book1",&p,&e) && p.has_offset && p.chapter_offset==12);
     }
     m.reset({{"getProgress",progress0},{"/web/reader/",tokens},{"/web/book/read","{\"succ\":1}"},{"getProgress",progress12}});
     assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Confirmed && m.index==4 && m.posts.size()==1);
@@ -170,22 +217,6 @@ int main(int argc, char** argv) {
         m.reset({{"getProgress",progress0},{"/web/book/read","{\"succ\":1}"},{"getProgress","",status}});
         assert(c.WritePosition("book1",ch,12,10,&p,&e)==Submission::Unknown && e.http_status==status && m.posts.size()==1);
     }
-    // Position validation already fetched this book's tokens. A time upload
-    // reuses them and performs exactly one POST, without another reader GET.
-    m.reset({{"/web/book/read","{\"succ\":1}"}});
-    assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Confirmed&&m.posts.size()==1&&m.posts[0].find("\"rt\":60")!=std::string::npos);
-    assert(m.index==1);
-    for (auto failure : {ErrorCode::Timeout,ErrorCode::Transport,ErrorCode::Cancelled}) {
-        c.Disconnect();m.reset({{"/web/reader/",tokens},{"/web/book/read","",200,failure,true}});
-        assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Unknown&&m.index==2&&m.posts.size()==1);
-    }
-    for (auto body : {"", "{}", "broken"}) {
-        c.Disconnect();m.reset({{"/web/reader/",tokens},{"/web/book/read",body}}); assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Unknown);
-    }
-    c.Disconnect();m.reset({{"/web/reader/",tokens},{"/web/book/read","{\"succ\":0}"}}); assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Rejected);
-    c.Disconnect();m.reset({{"/web/reader/",tokens},{"/web/book/read","",403}}); assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Rejected);
-    m.reset({}); assert(c.SubmitReadingTime("book1",ch,12,10,301,&e)==Submission::Rejected&&m.index==0);
-    c.SetCancelCheck({[](void*){return true;},nullptr}); assert(c.SubmitReadingTime("book1",ch,12,10,60,&e)==Submission::Rejected&&m.index==0); c.SetCancelCheck({});
     ChapterContent content;
     for (bool txt : {false,true}) {
         c.Disconnect();
@@ -225,5 +256,5 @@ int main(int argc, char** argv) {
     m.throw_oom=true; assert(!fetch_shelf(c,&shelf,&e)&&e.code==ErrorCode::NoMemory); m.throw_oom=false;
     c.Logout(); assert(!c.LoggedIn()&&!*c.AccountId());
     assert(crypto::EncodeId("123456789")==load(dir+"/id_expected"));
-    std::printf("WeRead client: login/OTP, bounded parsing, raw XHTML/TXT, signature, readback, uncertain-time, cancellation, account isolation and OOM tests passed\n");
+    std::printf("WeRead client: login/OTP, bounded parsing, raw XHTML/TXT, signature, position-only writes, readback, cancellation, account isolation and OOM tests passed\n");
 }

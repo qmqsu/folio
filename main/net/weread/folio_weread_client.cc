@@ -129,6 +129,15 @@ int error_code(cJSON* j) {
     if (cJSON_IsNumber(f) && f->valuedouble >= INT32_MIN && f->valuedouble <= INT32_MAX) return f->valueint;
     return 0;
 }
+// Preserve missing and malformed acknowledgement flags as distinct outcomes.
+enum class AckFlag { Missing, No, Yes, Invalid };
+AckFlag ack_flag(cJSON* value) {
+    if (!value) return AckFlag::Missing;
+    if (cJSON_IsBool(value)) return cJSON_IsTrue(value) ? AckFlag::Yes : AckFlag::No;
+    uint32_t flag;
+    if (!number(value, &flag) || flag > 1) return AckFlag::Invalid;
+    return flag ? AckFlag::Yes : AckFlag::No;
+}
 std::string string(cJSON* j, const char* k, size_t limit) {
     cJSON* v = field(j, k);
     if (cJSON_IsString(v) && v->valuestring) {
@@ -196,7 +205,7 @@ std::string params_json(const Params& params) {
     for (const auto& p : params) {
         if (s.size() > 1) s += ',';
         const bool numeric = p.first == "ct" || p.first == "sc" || p.first == "st" || p.first == "r" ||
-            p.first == "ci" || p.first == "co" || p.first == "pr" || p.first == "rt" || p.first == "ts" || p.first == "rn";
+            p.first == "ci" || p.first == "co" || p.first == "pr" || p.first == "ts" || p.first == "rn";
         s += "\"" + p.first + "\":";
         s += numeric ? p.second : "\"" + escape(p.second) + "\"";
     }
@@ -215,22 +224,20 @@ std::string app_id() {
     return "wb" + prefix + "h" + std::to_string(hash);
 }
 bool clock_ready(Error* e) { return std::time(nullptr) >= 1704067200 || fail(e, ErrorCode::Clock, "请先联网校准时间"); }
-bool progress(cJSON* item, const std::string& id, bool parent_matches, Progress* out) {
+bool progress(cJSON* item, const std::string& id, Progress* out) {
     if (!cJSON_IsObject(item)) return false;
     const std::string got = string(item, "bookId", 63);
     if (field(item, "bookId") && got != id) return false;
     Progress p; p.book_id = id; p.chapter_uid = string(item, "chapterUid", 63);
     p.has_offset = safe_id(p.chapter_uid) && number(field(item, "chapterOffset"), &p.chapter_offset);
     number(field(item, "updateTime"), &p.update_time);
-    p.has_reading_time = number(field(item, "readingTime"), &p.reading_seconds);
-    if (!p.has_reading_time) {
-        p.time_from_record = number(field(item, "recordReadingTime"), &p.reading_seconds);
-        p.has_reading_time = p.time_from_record;
-    }
-    if (!p.has_offset && !(p.has_reading_time && (got == id || parent_matches))) return false;
+    number(field(item, "synckey"), &p.sync_key);
+    if (!p.has_offset) return false;
     cJSON* percent = field(item, "progress");
-    if (cJSON_IsNumber(percent) && std::isfinite(percent->valuedouble) && percent->valuedouble >= 0 && percent->valuedouble <= 100)
+    if (cJSON_IsNumber(percent) && std::isfinite(percent->valuedouble) && percent->valuedouble >= 0 && percent->valuedouble <= 100) {
         p.percent = static_cast<int>(percent->valuedouble);
+        p.has_percent = percent->valuedouble == p.percent;
+    }
     *out = std::move(p); return true;
 }
 #define WR_CATCH_BOOL(e) catch (const std::bad_alloc&) { return fail(e, ErrorCode::NoMemory, "运行内存不足"); } catch (const std::length_error&) { return fail(e, ErrorCode::Limit, "响应字段超过设备限制"); } catch (...) { return fail(e, ErrorCode::Malformed, "微信读书响应无法解析"); }
@@ -239,7 +246,7 @@ bool progress(cJSON* item, const std::string& id, bool parent_matches, Progress*
 bool Progress::SamePosition(const Progress& other) const noexcept {
     return book_id == other.book_id && has_offset == other.has_offset && empty_web_record == other.empty_web_record &&
         chapter_uid == other.chapter_uid && chapter_offset == other.chapter_offset &&
-        update_time == other.update_time;
+        update_time == other.update_time && (!sync_key || !other.sync_key || sync_key == other.sync_key);
 }
 
 Session::~Session(){wipe(this,sizeof(*this));}
@@ -269,14 +276,15 @@ bool Client::RestoreSession(const Session& saved) noexcept {
 }
 HttpRequest::~HttpRequest() { wipe(cookie); }
 HttpResponse::~HttpResponse() { wipe(body); for (auto& c : set_cookies) wipe(c); }
-Client::Client(Transport t, void* ctx) noexcept : transport_(t), transport_context_(ctx) {}
+Client::Client(Transport t, void* ctx, bool (*save_rotation)(const Session&)) noexcept
+    : transport_(t), transport_context_(ctx), save_rotation_(save_rotation) {}
 Client::~Client() { Logout(); }
-bool Client::LoggedIn() const noexcept { return auth_.vid[0] && (auth_.skey[0] || auth_.gid[0]); }
+bool Client::LoggedIn() const noexcept { return !qr_pending_ && auth_.vid[0] && (auth_.skey[0] || auth_.gid[0]); }
 void Client::Disconnect() noexcept {
     wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
     if (transport_ == EspTransport) EspTransportDisconnect();
 }
-void Client::Logout() noexcept { Disconnect(); wipe(&auth_, sizeof(auth_)); }
+void Client::Logout() noexcept { Disconnect(); wipe(&auth_, sizeof(auth_)); rotation_pending_ = false; qr_pending_ = false; }
 bool Client::Ready(const std::string& id, Error* e) {
     if (!LoggedIn()) return fail(e, ErrorCode::NotLoggedIn, "请先扫码登录微信读书");
     if (!safe_id(id)) return fail(e, ErrorCode::InvalidArgument, "书籍编号无效");
@@ -321,6 +329,7 @@ bool Client::AbsorbCookies(const HttpResponse& r, Error* e) {
     if (auth_.vid[0] && std::strcmp(auth_.vid, next.vid) != 0) {
         wipe(&next, sizeof(next)); Logout(); return fail(e, ErrorCode::SessionExpired, "登录账户发生变化，请重新扫码");
     }
+    if (LoggedIn() && std::memcmp(&auth_, &next, sizeof(next)) != 0) rotation_pending_ = true;
     auth_ = next; wipe(&next, sizeof(next)); return true;
 }
 // Frame top-level fields and individual array elements across HTTP reads.
@@ -515,7 +524,7 @@ HttpResponse Client::Request(const char* method, const std::string& path, const 
     if (!budget_ms) { r.failure = ErrorCode::Timeout; response_ok(r, e); return r; }
     HttpRequest q; q.method = method; q.url = std::string(kHost) + path; q.body = body; q.referer = referer;
     q.reader_tokens = tokens;
-    if(path.rfind("/api/auth/getLoginInfo?",0)==0)q.timeout_ms=30000;
+    if(path.rfind("/api/auth/getLoginInfo?",0)==0)q.timeout_ms=kQrWindowMs;
     if(tokens || path.rfind("/web/book/chapter/",0)==0)q.timeout_ms=60000;
     if (shelf) {
         q.timeout_ms = budget_ms;
@@ -527,16 +536,31 @@ HttpResponse Client::Request(const char* method, const std::string& path, const 
     q.timeout_ms=std::min(q.timeout_ms,budget_ms);
     q.max_response = path.find("/chapter/") != std::string::npos ? (kMaxChapterBytes + 2) / 3 * 4 + 128 : kMaxChapterBytes;
     if (path == "/web/shelf/sync") q.max_response = kMaxShelfBytes;
+    if (path == "/web/book/read") q.max_response = 8192;
     auto add = [&](const char* name, const char* value) { if (!*value) return; if (!q.cookie.empty()) q.cookie += "; "; q.cookie += name; q.cookie += '='; q.cookie += value; };
     add("wr_vid", auth_.vid); add("wr_skey", auth_.skey); add("wr_gid", auth_.gid); add("wr_rt", auth_.rt);
     transport_(q, &r, cancelled_, transport_context_);
     if (r.body.size() > q.max_response || r.set_cookies.size() > 16) r.failure = ErrorCode::Limit;
-    if (response_ok(r, e) && !AbsorbCookies(r, e)) r.failure = e ? e->code : ErrorCode::Malformed;
+    const bool ok = response_ok(r, e);
+    const bool authenticated = LoggedIn() && path.rfind("/api/auth/", 0) != 0;
+    // Cookies belong to the complete same-origin headers. Local body/consumer errors
+    // (including a full card or a parser limit) do not undo a server-side rotation.
+    const bool usable_headers = r.status >= 200 && r.status < 300 && r.set_cookies.size() <= 16 &&
+        (ok || (authenticated && (r.phase == RequestPhase::Body || r.phase == RequestPhase::Complete) &&
+         (r.failure == ErrorCode::Timeout || r.failure == ErrorCode::Transport || r.failure == ErrorCode::Cancelled ||
+          r.failure == ErrorCode::Storage || r.failure == ErrorCode::Limit ||
+          r.failure == ErrorCode::NoMemory || r.failure == ErrorCode::Malformed)));
+    if (usable_headers && !r.set_cookies.empty()) {
+        if (!AbsorbCookies(r, ok ? e : nullptr) && ok) r.failure = e ? e->code : ErrorCode::Malformed;
+    }
+    // Keep the operation's receipt and error independent of local flash I/O.
+    if (authenticated && usable_headers && rotation_pending_ && save_rotation_ &&
+        auth_.Valid() && save_rotation_(auth_)) rotation_pending_ = false;
     return r; // Never retry POST or GET implicitly.
 }
 bool Client::BeginQrLogin(QrSession* qr, Error* e) noexcept { try {
     clear(e); if (!qr) return fail(e, ErrorCode::InvalidArgument, "登录参数无效");
-    *qr = {}; Logout();
+    *qr = {}; Logout(); qr_pending_ = true;
     auto r = Request("GET", "/api/auth/getLoginUid", {}, kHost, e);
     if (!response_ok(r, e)) return false;
     auto j = parse(r.body); if (!j || !server_ok(j.get(), e)) return j ? false : fail(e, ErrorCode::Malformed, "登录二维码响应无效");
@@ -544,11 +568,16 @@ bool Client::BeginQrLogin(QrSession* qr, Error* e) noexcept { try {
     if (!safe_id(uid)) return fail(e, ErrorCode::Malformed, "登录二维码编号无效");
     qr->uid = std::move(uid); qr->url = std::string(kHost) + "/web/confirm?uid=" + qr->uid; return true;
 } WR_CATCH_BOOL(e) }
-bool Client::PollQrLogin(const QrSession& qr, const std::string& otp, QrState* state, Error* e) noexcept { try {
-    clear(e); if (!state || !safe_id(qr.uid) || (!otp.empty() && (otp.size() != 4 || !std::all_of(otp.begin(), otp.end(), [](char c) { return c >= '0' && c <= '9'; }))))
+bool Client::PollQrLogin(const QrSession& qr, const std::string& otp, QrState* state, Error* e,
+                         uint32_t remaining_ms) noexcept { try {
+    clear(e); if (!qr_pending_ || !state || !safe_id(qr.uid) || (!otp.empty() && (otp.size() != 4 || !std::all_of(otp.begin(), otp.end(), [](char c) { return c >= '0' && c <= '9'; }))))
         return fail(e, ErrorCode::InvalidArgument, "二维码或四位验证码无效");
     *state = QrState::Pending;
-    auto r = Request("GET", "/api/auth/getLoginInfo?uid=" + qr.uid + "&otp" + (otp.empty() ? "" : "=" + otp), {}, kHost, e);
+    // Await the same long poll until this QR expires. An OTP submission retains
+    // its shorter deadline and is never repeated automatically.
+    const uint32_t budget = otp.empty() ? remaining_ms : std::min<uint32_t>(remaining_ms, 30000);
+    auto r = Request("GET", "/api/auth/getLoginInfo?uid=" + qr.uid + "&otp" + (otp.empty() ? "" : "=" + otp),
+                     {}, kHost, e, false, budget);
     if (!response_ok(r, e)) return false;
     auto j = parse(r.body); if (!j) return fail(e, ErrorCode::Malformed, "扫码登录响应无效");
     if (!server_ok(j.get(), e)) return false;
@@ -556,7 +585,8 @@ bool Client::PollQrLogin(const QrSession& qr, const std::string& otp, QrState* s
     if (cJSON_IsTrue(field(data, "succeed"))) {
         if (!auth_.vid[0]) { std::string vid = string(data, "webLoginVid", 63); if (vid.empty()) vid = string(data, "vid", 63); if (safe_id(vid)) std::snprintf(auth_.vid, sizeof(auth_.vid), "%s", vid.c_str()); }
         if (!auth_.skey[0]) { std::string token = string(data, "accessToken", 511); if (safe_token(token, sizeof(auth_.skey))) std::snprintf(auth_.skey, sizeof(auth_.skey), "%s", token.c_str()); wipe(token); }
-        if (!LoggedIn()) { Logout(); return fail(e, ErrorCode::Malformed, "扫码完成但登录凭据不完整"); }
+        if (!auth_.Valid()) { Logout(); return fail(e, ErrorCode::Malformed, "扫码完成但登录凭据不完整"); }
+        qr_pending_ = false;
         *state = QrState::Complete; return true;
     }
     const std::string logic = string(data, "logicCode", 64);
@@ -683,54 +713,34 @@ bool Client::FetchProgress(const std::string& id, Progress* out, Error* e) noexc
     const std::string path = "/web/book/getProgress?bookId=" + id + "&_=" + std::to_string(static_cast<uint64_t>(std::time(nullptr)) * 1000 + random_value() % 1000);
     auto r = Request("GET", path, {}, kHost, e); if (!response_ok(r, e)) return false;
     auto j = parse(r.body); if (!j) return fail(e, ErrorCode::Malformed, "云端进度响应无效"); if (!server_ok(j.get(), e)) return false;
-    Progress precise, time_only;
-    auto take = [&](cJSON* item, bool parent_matches = false) {
-        Progress candidate;
-        if (!progress(item, id, parent_matches, &candidate)) return false;
-        if (!candidate.has_offset) {
-            if (!time_only.has_reading_time) time_only = std::move(candidate);
-        } else if (!precise.has_offset) {
-            precise = std::move(candidate);
-        }
-        return precise.has_offset && (precise.has_reading_time || time_only.has_reading_time);
-    };
     if (field(j.get(), "bookId") && string(j.get(), "bookId", 63) != id)
         return fail(e, ErrorCode::Malformed, "云端返回的书籍不匹配");
     const bool root_matches = string(j.get(), "bookId", 63) == id;
-    take(j.get());
+    if (progress(j.get(), id, out)) return true;
     for (const char* name : {"book", "progress", "bookProgress", "data"}) {
         cJSON* obj = field(j.get(), name);
         if (cJSON_IsObject(obj) && field(obj, "bookId") && string(obj, "bookId", 63) != id) continue;
-        if (take(obj, root_matches)) break;
+        if (progress(obj, id, out)) return true;
         if (cJSON_IsArray(obj)) { cJSON* item; cJSON_ArrayForEach(item, obj) {
-            if (string(item, "bookId", 63) == id && take(item)) break;
+            if (string(item, "bookId", 63) == id && progress(item, id, out)) return true;
         } }
-        if (cJSON_IsObject(obj) && take(field(obj, "book"), root_matches || string(obj, "bookId", 63) == id)) break;
+        if (cJSON_IsObject(obj) && progress(field(obj, "book"), id, out)) return true;
     }
-    if (precise.has_offset) {
-        if (!precise.has_reading_time && time_only.has_reading_time) {
-            precise.has_reading_time = true;
-            precise.reading_seconds = time_only.reading_seconds;
-            precise.time_from_record = time_only.time_from_record;
-        }
-        *out = std::move(precise);
+    // The Web service uses this exact shape for a book without a position.
+    cJSON* book = field(j.get(), "book");
+    uint32_t marker;
+    if (root_matches && cJSON_IsObject(book) && cJSON_GetArraySize(book) == 1 &&
+        number(field(book, "recordReadingTime"), &marker) && marker == 0 &&
+        !field(j.get(), "chapterUid") && !field(j.get(), "chapterOffset") && !field(j.get(), "progress") &&
+        !field(j.get(), "data") && !field(j.get(), "bookProgress") && !field(j.get(), "readingTime")) {
+        out->book_id = id;
+        out->empty_web_record = true;
         return true;
-    }
-    if (time_only.has_reading_time) {
-        // Web returns exactly this book object for a book never opened there.
-        // Incomplete positions and other time-only replies remain read-only.
-        cJSON* book = field(j.get(), "book");
-        uint32_t seconds;
-        time_only.empty_web_record = root_matches && cJSON_IsObject(book) && cJSON_GetArraySize(book) == 1 &&
-            number(field(book, "recordReadingTime"), &seconds) && seconds == 0 && time_only.reading_seconds == 0 &&
-            !field(j.get(), "chapterUid") && !field(j.get(), "chapterOffset") && !field(j.get(), "progress") &&
-            !field(j.get(), "data") && !field(j.get(), "bookProgress");
-        *out = std::move(time_only); return true;
     }
     return fail(e, ErrorCode::Malformed, "云端没有可精确定位的阅读位置");
 } WR_CATCH_BOOL(e) }
-Submission Client::SendRead(const std::string& id, const Chapter& chapter, uint32_t offset, int percent,
-                            int seconds, bool report, Error* e) {
+Submission Client::SendPosition(const std::string& id, const Chapter& chapter, uint32_t offset,
+                                int percent, Error* e) {
     bool possible = false;
     try {
         if (!Ready(id, e) || !clock_ready(e)) return Submission::Rejected;
@@ -741,31 +751,34 @@ Submission Client::SendRead(const std::string& id, const Chapter& chapter, uint3
         const uint32_t rn = random_value() % 1000;
         Params params = {{"appId", app_id()}, {"b", crypto::EncodeId(id)}, {"c", crypto::EncodeId(chapter.uid)},
             {"ci", std::to_string(chapter.index)}, {"co", std::to_string(offset)}, {"sm", ""},
-            {"pr", std::to_string(percent)}, {"ct", std::to_string(now)}, {"ps", psvts_},
-            {"pc", pclts_.empty() || pclts_ == "0" ? crypto::EncodeId(std::to_string(now)) : pclts_}};
-        // Position-only calls completely omit rt. Reading-time uploads explicitly add it.
-        if (seconds > 0) params.emplace_back("rt", std::to_string(seconds));
-        if (report) {
-            params.emplace_back("ts", std::to_string(ts)); params.emplace_back("rn", std::to_string(rn));
-            params.emplace_back("sg", crypto::Sha256Hex(std::to_string(ts) + std::to_string(rn) + (reader_token_.empty() ? kDefaultToken : reader_token_)));
-        }
+            {"pr", std::to_string(percent)}, {"ct", std::to_string(now)}, {"ps", psvts_}};
+        params.emplace_back("pc",pclts_.empty() || pclts_=="0"?crypto::EncodeId(std::to_string(now)):pclts_);
+        params.emplace_back("ts", std::to_string(ts));
+        params.emplace_back("rn", std::to_string(rn));
+        params.emplace_back("sg", crypto::Sha256Hex(std::to_string(ts) + std::to_string(rn) + (reader_token_.empty() ? kDefaultToken : reader_token_)));
         params.emplace_back("s", crypto::Sign(crypto::SortedQuery(params)));
         const std::string body = params_json(params);
         if (cancelled_()) { fail(e, ErrorCode::Cancelled, "请求已取消"); return Submission::Rejected; }
         possible = true;
         auto r = Request("POST", "/web/book/read", body, referer, e);
+        auto j = parse(r.body);
+        const AckFlag succ = ack_flag(field(j.get(), "succ"));
+        const AckFlag succeed = ack_flag(field(j.get(), "succeed"));
         if (!response_ok(r, e)) {
             if (!r.sent || (r.status >= 400 && r.status < 500)) return Submission::Rejected;
-            fail(e, ErrorCode::Uncertain, "提交结果未知，请勿重复上传时长", r.status); return Submission::Unknown;
+            fail(e, ErrorCode::Uncertain, "位置提交结果未知，请重新核对", r.status); return Submission::Unknown;
         }
-        auto j = parse(r.body);
         if (!j) { fail(e, ErrorCode::Uncertain, "未收到明确确认，提交结果未知"); return Submission::Unknown; }
         if (!server_ok(j.get(), e)) return Submission::Rejected;
-        uint32_t succ = 0; number(field(j.get(), "succ"), &succ);
-        const bool acknowledged = succ == 1 || cJSON_IsTrue(field(j.get(), "succeed")) ||
-            (seconds < 0 && field(j.get(), "synckey") != nullptr);
-        if (acknowledged) return Submission::Confirmed;
-        if (field(j.get(), "succ") || field(j.get(), "succeed")) { fail(e, ErrorCode::Permission, "服务端未接受此次提交"); return Submission::Rejected; }
+        const bool accepted = succ == AckFlag::Yes || succeed == AckFlag::Yes;
+        const bool rejected = succ == AckFlag::No || succeed == AckFlag::No;
+        const bool malformed = succ == AckFlag::Invalid || succeed == AckFlag::Invalid;
+        uint32_t key = 0;
+        number(field(j.get(), "synckey"), &key);
+        if (!malformed && !rejected && (accepted || key)) {
+            return Submission::Confirmed;
+        }
+        if (!malformed && rejected && !accepted) { fail(e, ErrorCode::Permission, "服务端未接受此次提交"); return Submission::Rejected; }
         fail(e, ErrorCode::Uncertain, "未收到明确确认，提交结果未知"); return Submission::Unknown;
     } catch (const std::bad_alloc&) {
         fail(e, possible ? ErrorCode::Uncertain : ErrorCode::NoMemory, possible ? "内存不足，提交结果未知" : "运行内存不足");
@@ -790,7 +803,7 @@ Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32
         // Reuse the recently validated book token. Logout and the
         // bounded token lifetime invalidate it; uploads themselves do not.
         started = true;
-        const Submission write = SendRead(id, c, offset, percent, -1, true, e);
+        const Submission write = SendPosition(id, c, offset, percent, e);
         if (write == Submission::Rejected) return write;
         // One readback can reconcile a lost acknowledgement without replaying a write.
         if (!FetchProgress(id, readback, e)) return Submission::Unknown;
@@ -801,12 +814,5 @@ Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32
     } catch (const std::bad_alloc&) { fail(e, started ? ErrorCode::Uncertain : ErrorCode::NoMemory, started ? "内存不足，位置提交结果未知" : "运行内存不足"); }
     catch (...) { fail(e, started ? ErrorCode::Uncertain : ErrorCode::Malformed, "位置同步未完成"); }
     return started ? Submission::Unknown : Submission::Rejected;
-}
-Submission Client::SubmitReadingTime(const std::string& id, const Chapter& c, uint32_t offset, int percent,
-                                     uint32_t seconds, Error* e) noexcept {
-    clear(e);
-    if (!seconds || seconds > 300) { fail(e, ErrorCode::InvalidArgument, "每次仅支持提交 1 至 300 秒实际阅读时间"); return Submission::Rejected; }
-    // No retry, including renewal: service must explicitly re-authenticate and reconcile uncertainty.
-    return SendRead(id, c, offset, percent, static_cast<int>(seconds), true, e);
 }
 } // namespace folio::weread

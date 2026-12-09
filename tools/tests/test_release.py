@@ -138,10 +138,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError): pages.verify_public_release({name: files[name] for name in pages.PUBLIC_FILES}, self.public)
 
     def test_release_build_config_debug_and_mixed_sequence_rejected(self):
-        config = {"FOLIO_USB_DEBUG": False, "IDF_TARGET": "esp32s3", "ESPTOOLPY_FLASHSIZE": "16MB", "ESPTOOLPY_FLASHFREQ_120M": True, "SPIRAM_SPEED_120M": True}
+        config = {"FOLIO_USB_DEBUG": False, "IDF_TARGET": "esp32s3", "ESPTOOLPY_FLASHSIZE": "16MB", "ESPTOOLPY_FLASHFREQ_80M": True, "SPIRAM_SPEED_80M": True}
         built = {"version": "0.8.32-dev", "sequence": 8032000}
         bundle.validate_build_config(config, built, "0.8.32-dev", 8032000)
-        for field, value in (("FOLIO_USB_DEBUG", True), ("FOLIO_USB_DEBUG", None), ("ESPTOOLPY_FLASHSIZE", "8MB"), ("ESPTOOLPY_FLASHFREQ_120M", False), ("SECURE_BOOT", True)):
+        for field, value in (("FOLIO_USB_DEBUG", True), ("FOLIO_USB_DEBUG", None), ("ESPTOOLPY_FLASHSIZE", "8MB"), ("ESPTOOLPY_FLASHFREQ_80M", False), ("SPIRAM_SPEED_80M", False), ("SECURE_BOOT", True)):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bundle.validate_build_config(dict(config, **{field: value}), built, "0.8.32-dev", 8032000)
         with self.assertRaises(ValueError):

@@ -62,7 +62,7 @@ static void enter_wifi_for(view_t target) {
 static void enter_wifi(void) {enter_wifi_for(VIEW_DEVICE);}
 static void enter_wifi_from_weread(void) {enter_wifi_for(VIEW_WEREAD);}
 static void enter_time(void) {
-    snprintf(s_setup_message,sizeof(s_setup_message),"手动设置或通过 Wi-Fi 同步时间。\n长时间关机后建议联网校时。");show_view(VIEW_TIME,true);
+    snprintf(s_setup_message,sizeof(s_setup_message),"连接 Wi-Fi 后会自动校时，也可手动设置。");show_view(VIEW_TIME,true);
 }
 static void draw_time_card(void) {
     EpdRect card={48,240,588,208};epd_fill_rect(card,PAPER,fb());panel(card);

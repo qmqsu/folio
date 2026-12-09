@@ -5,7 +5,7 @@
 #include "folio_gfx.h"
 
 #define WIDTH 684
-#define HEIGHT 400
+#define HEIGHT (16 + 96 * ((FOLIO_ICON_COUNT + 3) / 4))
 static uint8_t screen[WIDTH * HEIGHT];
 static unsigned outside;
 int epd_rotated_display_width(void) { return WIDTH; }
@@ -63,7 +63,8 @@ int main(int argc, char** argv) {
     }
 
     if (argc == 2) {
-        static const char* labels[] = {"BACK", "CHEVRON LEFT", "CHEVRON RIGHT", "GRID", "LIST", "BOOK", "BOOKMARK", "TYPE", "SETTINGS", "REFRESH", "POWER", "LOCK", "CHECK", "PLUS", "MINUS", "CLOSE", "HOME"};
+        static const char* labels[] = {"BACK", "CHEVRON LEFT", "CHEVRON RIGHT", "GRID", "LIST", "BOOK", "BOOKMARK", "TYPE", "SETTINGS", "REFRESH", "POWER", "LOCK", "CHECK", "PLUS", "MINUS", "CLOSE", "HOME", "WI-FI"};
+        _Static_assert(sizeof(labels)/sizeof(labels[0])==FOLIO_ICON_COUNT,"preview label for each icon");
         memset(screen, 255, sizeof(screen));
         for (int i = 0; i < FOLIO_ICON_COUNT; ++i) {
             int x = 16 + (i % 4) * 164, y = 12 + (i / 4) * 96;

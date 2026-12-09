@@ -33,6 +33,9 @@ _Static_assert(CONFIG_LWIP_SNTP_MAX_SERVERS>=3,"Folio requires three SNTP server
 #endif
 static atomic_bool s_scan_done;
 static bool s_time_sync;
+static int64_t s_next_auto_sync;
+static void start_time_sync(void);
+static void stop_time_sync(bool discard_pending);
 
 static httpd_handle_t s_server;
 static esp_netif_t *s_ap, *s_sta;
@@ -52,6 +55,7 @@ typedef struct { char ssid[33], password[65]; } credentials_t;
 static credentials_t s_ram_credentials;
 static bool s_have_credentials, s_network_running, s_connecting;
 static uint32_t s_pending_utc;
+static folio_utc_source_t s_pending_source;
 static int64_t s_connect_deadline, s_pending_utc_at;
 #define FOLIO_UTC_MIN UINT32_C(1704067200)
 #define FOLIO_UTC_MAX UINT32_C(4102444799)
@@ -83,21 +87,26 @@ void folio_network_get_status(folio_network_status_t* out) {
     snprintf(out->message,sizeof(out->message),"%s",s_status.message);
     portEXIT_CRITICAL(&s_mux);
 }
-bool folio_network_take_utc(uint32_t* utc) {
-    if(!utc)return false;
+folio_utc_source_t folio_network_take_utc(uint32_t* utc) {
+    if(!utc)return FOLIO_UTC_NONE;
     int64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&s_mux);
     uint64_t adjusted=s_pending_utc;
     if(adjusted && now>s_pending_utc_at)adjusted+=(uint64_t)(now-s_pending_utc_at)/1000000;
     *utc=adjusted<=FOLIO_UTC_MAX?(uint32_t)adjusted:0;s_pending_utc=0;
+    folio_utc_source_t source=*utc?s_pending_source:FOLIO_UTC_NONE;
+    // The UI task owns SNTP start/stop. Only use a station already online.
+    bool start = !adjusted && s_status.sta_connected && !s_time_sync &&
+        !atomic_load(&s_stopping) && now >= s_next_auto_sync;
     portEXIT_CRITICAL(&s_mux);
-    return *utc!=0;
+    if(start) start_time_sync();
+    return source;
 }
 static bool set_utc(uint32_t utc,bool pending) {
     if(utc<FOLIO_UTC_MIN || utc>FOLIO_UTC_MAX)return false;
     const struct timeval value={.tv_sec=(time_t)utc,.tv_usec=0};
     if(settimeofday(&value,NULL)!=0)return false;
-    if(pending){int64_t now=esp_timer_get_time();portENTER_CRITICAL(&s_mux);s_pending_utc=utc;s_pending_utc_at=now;portEXIT_CRITICAL(&s_mux);}
+    if(pending){int64_t now=esp_timer_get_time();portENTER_CRITICAL(&s_mux);s_pending_utc=utc;s_pending_utc_at=now;s_pending_source=FOLIO_UTC_BROWSER;portEXIT_CRITICAL(&s_mux);}
     return true;
 }
 static bool parse_utc(const char* value,uint32_t* utc) {
@@ -698,41 +707,53 @@ static void ntp_received(struct timeval* tv) {
     if(!tv || tv->tv_sec<FOLIO_UTC_MIN || tv->tv_sec>FOLIO_UTC_MAX)return;
     int64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&s_mux);
-    bool accepted=s_time_sync;
-    if(accepted){s_pending_utc=(uint32_t)tv->tv_sec;s_pending_utc_at=now;}
+    bool accepted=s_time_sync && s_status.sta_connected && !atomic_load(&s_stopping);
+    if(accepted){
+        s_pending_utc=(uint32_t)tv->tv_sec;s_pending_utc_at=now;s_pending_source=FOLIO_UTC_NTP;
+        s_next_auto_sync=now+INT64_C(3600000000);
+    }
     portEXIT_CRITICAL(&s_mux);
     if(accepted)ESP_LOGI("folio_wifi","Network time received");
 }
 #endif
-bool folio_network_sync_time(char* error,size_t cap) {
-    folio_network_status_t state;folio_network_get_status(&state);
-    if(!state.connected){snprintf(error,cap,"请先连接 Wi-Fi，再同步时间。");return false;}
+static void start_time_sync(void) {
 #ifdef ESP_PLATFORM
-    folio_network_cancel_time();
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0,"ntp.aliyun.com");
     esp_sntp_setservername(1,"ntp1.aliyun.com");
     esp_sntp_setservername(2,"time.cloudflare.com");
     esp_sntp_set_time_sync_notification_cb(ntp_received);
-    portENTER_CRITICAL(&s_mux);s_time_sync=true;portEXIT_CRITICAL(&s_mux);
-    esp_sntp_init();ESP_LOGI("folio_wifi","Network time request started");return true;
+    int64_t now=esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);s_time_sync=true;s_next_auto_sync=now+INT64_C(60000000);portEXIT_CRITICAL(&s_mux);
+    esp_sntp_init();ESP_LOGI("folio_wifi","Network time request started");
+#endif
+}
+bool folio_network_sync_time(char* error,size_t cap) {
+    folio_network_status_t state;folio_network_get_status(&state);
+    if(!state.connected){snprintf(error,cap,"请先连接 Wi-Fi，再同步时间。");return false;}
+#ifdef ESP_PLATFORM
+    // A manual request should not wait for the next periodic poll.
+    stop_time_sync(false);
+    start_time_sync();return true;
 #else
     snprintf(error,cap,"主机预览不执行网络校时。");return false;
 #endif
 }
-void folio_network_cancel_time(void) {
+static void stop_time_sync(bool discard_pending) {
     portENTER_CRITICAL(&s_mux);
     bool was_syncing=s_time_sync;s_time_sync=false;
-    if(was_syncing)s_pending_utc=0;
+    if(was_syncing && discard_pending)s_pending_utc=0;
     portEXIT_CRITICAL(&s_mux);
 #ifdef ESP_PLATFORM
     if(was_syncing)esp_sntp_stop();
 #endif
 }
+void folio_network_cancel_time(void) {stop_time_sync(true);}
 bool folio_network_stop(void) {return folio_transfer_stop();}
 bool folio_transfer_stop(void) {
-    folio_network_cancel_time();
     atomic_store(&s_stopping,true);s_sta_requested=false;
+    // The UI may consume a valid reply after the network owner has left.
+    stop_time_sync(false);
     portENTER_CRITICAL(&s_mux);s_connecting=false;portEXIT_CRITICAL(&s_mux);
     if(s_server){
         bool stopped=false;

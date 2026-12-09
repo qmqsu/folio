@@ -59,8 +59,8 @@ if __name__ == "__main__":
         "56-weread-network-setup", "57-weread-qr-login", "59-weread-cloud-shelf",
         "61-weread-chapters", "63-weread-sync", "69-weread-offline-reader"))
     write_sheet(directory, "weread-confirmations", (
-        "58-weread-otp", "64-weread-time-enable-confirm", "66-weread-time-upload-confirm",
-        "67-weread-position-upload-confirm", "60-weread-logout-confirm", "65-weread-time-enabled"))
+        "58-weread-otp", "103-weread-relogin-confirm",
+        "67-weread-position-upload-confirm", "60-weread-logout-confirm"))
     write_sheet(directory, "weread-states", (
         "62-weread-downloading", "68-weread-closing", "70-weread-error", "71-weread-connecting"))
     write_sheet(directory, "rounded-overview", ("28-home-heatmap", "01-library-grid", "13-system"))

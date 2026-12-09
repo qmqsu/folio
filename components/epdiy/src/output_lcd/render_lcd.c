@@ -75,12 +75,44 @@ static void IRAM_ATTR handle_lcd_frame_done(RenderContext_t* ctx) {
     portYIELD_FROM_ISR();
 }
 
+// All segments use the same byte-aligned difference format as a full scan line.
+static void IRAM_ATTR convert_phase_columns(RenderContext_t* ctx,int l,const uint8_t* ptr,uint8_t* buf) {
+    // Inactive bands hold at zero voltage; active bands use their GL16 phase.
+    memset(buf, 0x00, ctx->display_width / 4);
+    const int8_t* phases = ctx->col_band_phase;
+    if (ctx->col_line_groups) phases += ctx->col_line_groups[l] * ctx->col_band_n;
+    for (int band = 0; band < ctx->col_band_n; ++band) {
+        int8_t phase = phases[band];
+        if (phase < 0) continue;
+        int x0 = ctx->col_band_x0[band];
+        int x1 = ctx->col_band_x1[band];
+        if (x0 < 0 || x1 > ctx->display_width || x0 >= x1 ||
+            (x0 & 15) || (x1 & 15)) continue;
+        ctx->lut_lookup_func((const uint32_t*)(ptr + x0), buf + x0 / 4,
+                             ctx->phase_luts[phase], (uint32_t)(x1 - x0));
+    }
+}
+
+// Dense vertical effects would otherwise perform up to 32 lookups per row
+// while DMA is consuming it. Finish conversion before starting that scan.
+static void prepare_phase_frame(RenderContext_t* ctx) {
+    int pitch=ctx->display_width/4;
+    uint8_t line[pitch] __attribute__((aligned(16)));
+    for(int row=0;row<ctx->display_height;++row) {
+        const uint8_t* source=ctx->data_ptr+(size_t)row*ctx->display_width;
+        convert_phase_columns(ctx,row,source,line);
+        memcpy(ctx->phase_frame+(size_t)row*pitch,line,pitch);
+    }
+}
+
 void lcd_do_update(RenderContext_t* ctx) {
     epd_set_mode(1);
 
     for (uint8_t k = 0; k < ctx->cycle_frames; k++) {
         epd_lcd_frame_done_cb((frame_done_func_t)handle_lcd_frame_done, ctx);
         prepare_context_for_next_frame(ctx);
+
+        if(ctx->phase_frame)prepare_phase_frame(ctx);
 
         // start both feeder tasks
         xTaskNotifyGive(ctx->feed_tasks[!xPortGetCoreID()]);
@@ -255,7 +287,7 @@ lcd_calculate_frame(RenderContext_t* ctx, int thread_id) {
         uint32_t* lp = (uint32_t*)input_line;
         const uint8_t* ptr = ptr_start + bytes_per_line * (l - min_y);
 
-        Cache_Start_DCache_Preload((uint32_t)ptr, ctx->display_width, 0);
+        if(!ctx->phase_frame)Cache_Start_DCache_Preload((uint32_t)ptr, ctx->display_width, 0);
 
         lp = (uint32_t*)ptr;
 
@@ -270,20 +302,12 @@ lcd_calculate_frame(RenderContext_t* ctx, int thread_id) {
             buf = lq_current(lq);
         }
 
-        if (ctx->col_band_n > 0 && ctx->phase_luts && ctx->col_band_x0 &&
+        if(ctx->phase_frame) {
+            int pitch=ctx->display_width/4;
+            memcpy(buf,ctx->phase_frame+(size_t)l*pitch,pitch);
+        } else if (ctx->col_band_n > 0 && ctx->phase_luts && ctx->col_band_x0 &&
             ctx->col_band_x1 && ctx->col_band_phase) {
-            // Inactive bands hold at zero voltage; active bands use their GL16 phase.
-            memset(buf, 0x00, ctx->display_width / 4);
-            for (int band = 0; band < ctx->col_band_n; ++band) {
-                int8_t phase = ctx->col_band_phase[band];
-                if (phase < 0) continue;
-                int x0 = ctx->col_band_x0[band];
-                int x1 = ctx->col_band_x1[band];
-                if (x0 < 0 || x1 > ctx->display_width || x0 >= x1 ||
-                    (x0 & 15) || (x1 & 15)) continue;
-                ctx->lut_lookup_func((const uint32_t*)(ptr + x0), buf + x0 / 4,
-                                     ctx->phase_luts[phase], (uint32_t)(x1 - x0));
-            }
+            convert_phase_columns(ctx,l,ptr,buf);
         } else {
             const uint8_t* lut = ctx->conversion_lut;
             if (ctx->line_phase && ctx->phase_luts && l < ctx->display_height) {

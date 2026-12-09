@@ -16,9 +16,10 @@ void folio_network_get_status(folio_network_status_t* status);
 // Same ownership/failed-stop contract as folio_transfer_stop. RAM credentials
 // Saved native Wi-Fi profiles survive restart; forgetting removes them.
 bool folio_network_stop(void);
-// Browser time is authenticated, bounded UTC. HTTP sets the system clock;
-// the UI takes this pending value to update the PMU without cross-task I2C.
-bool folio_network_take_utc(uint32_t* utc);
+// UI task only. Poll SNTP on an already connected station and consume bounded
+// UTC from SNTP or the transfer page; PMU I2C stays on the UI task.
+typedef enum { FOLIO_UTC_NONE, FOLIO_UTC_BROWSER, FOLIO_UTC_NTP } folio_utc_source_t;
+folio_utc_source_t folio_network_take_utc(uint32_t* utc);
 typedef struct {char ssid[33];int8_t signal;bool secured;} folio_network_ap_t;
 // Native settings persist up to eight profiles in internal NVS, never on TF.
 bool folio_network_saved_password(const char* ssid,char* password,size_t capacity);

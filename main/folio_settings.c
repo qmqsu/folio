@@ -1,4 +1,5 @@
 #include "folio_settings.h"
+#include "folio_clock.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -38,9 +39,38 @@ _Static_assert(offsetof(settings_record_t, settings) == 8, "preserve record head
 _Static_assert(offsetof(folio_settings_t, footer_hidden) == 276, "preserve v2 settings");
 _Static_assert(offsetof(folio_settings_t, auto_shutdown_enabled) == 280, "preserve v3 settings");
 _Static_assert(offsetof(folio_settings_t, tap_layout) == 284, "preserve v4/v5 settings");
-_Static_assert(sizeof(settings_record_t) == 300, "v6 record size");
+_Static_assert(sizeof(settings_record_t) == 300, "v6/v7 record size");
+
+_Static_assert(offsetof(folio_settings_t, read_orientation) == 287, "preserve v6 settings");
 
 static bool s_nvs_ready;
+
+bool folio_clock_load_fit(folio_rtc_fit_t* fit) {
+    *fit=(folio_rtc_fit_t){0};
+    if(!s_nvs_ready)return false;
+    nvs_handle_t handle;
+    esp_err_t err=nvs_open("folio",NVS_READONLY,&handle);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(err!=ESP_OK)return false;
+    folio_rtc_fit_t record={0};
+    size_t size=sizeof(record);
+    err=nvs_get_blob(handle,"rtc_fit_v1",&record,&size);
+    nvs_close(handle);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(err!=ESP_OK || size!=sizeof(record))return false;
+    if(record.rate_ppm>=-30000 && record.rate_ppm<=30000 && record.ntp_anchor<=1 &&
+       (!record.epoch || (record.epoch>=1704067200u && record.epoch<=4102444799u))) *fit=record;
+    return true;
+}
+
+bool folio_clock_save_fit(const folio_rtc_fit_t* fit) {
+    nvs_handle_t handle;
+    if(!s_nvs_ready || nvs_open("folio",NVS_READWRITE,&handle)!=ESP_OK)return false;
+    esp_err_t err=nvs_set_blob(handle,"rtc_fit_v1",fit,sizeof(*fit));
+    if(err==ESP_OK)err=nvs_commit(handle);
+    nvs_close(handle);
+    return err==ESP_OK;
+}
 
 static bool valid_auto_shutdown_minutes(uint16_t minutes) {
     return minutes == 30 || minutes == 180 || minutes == 360;
@@ -82,7 +112,7 @@ static bool valid_settings(const folio_settings_t* value) {
            value->progress_chapter <= 1 && value->underline <= 2 && value->underline_shade <= 2 &&
            value->weight_step >= -2 && value->weight_step <= 2 && value->auto_shutdown_enabled <= 1 && valid_auto_shutdown_minutes(value->auto_shutdown_minutes) &&
            value->tap_layout >= FOLIO_TAP_NEXT_RIGHT && value->tap_layout <= FOLIO_TAP_NEXT_TOP && value->shake_next <= 1 &&
-           value->page_animation <= 1 &&
+           value->page_animation < FOLIO_TURN_COUNT && value->read_orientation < FOLIO_READ_ORIENTATION_COUNT &&
            memchr(value->font_path, '\0', sizeof(value->font_path)) != NULL;
 }
 
@@ -135,12 +165,13 @@ bool folio_settings_load(folio_settings_t* settings) {
             if (loaded.progress_chapter) loaded.reserved[0] &= (uint8_t)~0x60u;
         }
     } else {
-        if (record.version != 6 || size != sizeof(record) ||
+        if ((record.version != 6 && record.version != 7) || size != sizeof(record) ||
             record.checksum != checksum(&record, offsetof(settings_record_t, checksum))) return false;
         loaded = record.settings;
         if (loaded.tap_layout == 0) loaded.tap_layout = FOLIO_TAP_NEXT_RIGHT;
     }
     // Verify the original bytes above before migrating, without resetting other preferences.
+    if (record.version < 7) loaded.read_orientation = FOLIO_READ_UPRIGHT;
     if (record.version < 5) loaded.weight_step = 0;
     loaded.auto_shutdown_minutes = migrate_auto_shutdown_minutes(loaded.auto_shutdown_minutes);
     loaded.idle_minutes = migrate_idle_minutes(loaded.idle_minutes);
@@ -153,7 +184,7 @@ bool folio_settings_save(const folio_settings_t* settings) {
     if (!s_nvs_ready || settings == NULL || !valid_settings(settings)) return false;
     settings_record_t record = {0};
     record.magic = SETTINGS_MAGIC;
-    record.version = 6;
+    record.version = 7;
     record.settings = *settings;
     record.checksum = checksum(&record, offsetof(settings_record_t, checksum));
     nvs_handle_t handle;

@@ -38,6 +38,7 @@ static esp_app_desc_t mock_app_description = {.version=FOLIO_TEST_APP_VERSION};
 const esp_app_desc_t* esp_app_get_description(void) { return &mock_app_description; }
 // The clock implementation is linked separately on hardware.
 bool folio_power_rtc_time(uint32_t* utc);
+int32_t folio_power_rtc_rate(uint32_t* span) { *span=0;return 0; }
 #define CONFIG_FOLIO_USB_DEBUG 1
 #define app_main folio_firmware_main
 // Inject failures only at the application boundary; real font loading, resource
@@ -212,7 +213,8 @@ bool folio_network_start_station(char* error,size_t cap) {
 }
 void folio_network_get_status(folio_network_status_t* out){*out=mock_network;}
 bool folio_network_stop(void){if(!folio_transfer_stop())return false;mock_network.running=mock_network.connected=mock_network.connecting=false;return true;}
-bool folio_network_take_utc(uint32_t* utc){(void)utc;return false;}
+folio_utc_source_t folio_network_take_utc(uint32_t* utc){(void)utc;return FOLIO_UTC_NONE;}
+bool folio_power_set_ntp_time(uint32_t utc){return folio_power_set_time(utc);}
 bool folio_network_configure(const char* s,const char* p,char* e,size_t c){(void)s;(void)p;(void)e;(void)c;mock_network.has_credentials=true;return true;}
 bool folio_network_connect(char* e,size_t c){++mock_native_connect_calls;return mock_network_start_transport(e,c);}
 bool folio_network_scan_start(char* e,size_t c){(void)e;(void)c;return true;}
@@ -244,8 +246,8 @@ bool folio_weread_command(folio_weread_action_t action,size_t index,const char* 
     ++wr_commands;wr_last_action=action;wr_last_index=index;
     snprintf(wr_last_value,sizeof(wr_last_value),"%s",value?value:"");return true;
 }
-void folio_weread_record(const char* path,uint32_t position,uint32_t percent,uint32_t seconds){
-    (void)percent;(void)seconds;
+void folio_weread_record(const char* path,uint32_t position,uint32_t percent){
+    (void)percent;
     if(mock_wr_path[0] && !strcmp(path,mock_wr_path)){mock_wr_saved_position=position;mock_wr_saved=true;}
 }
 static unsigned wr_flush_calls;
@@ -366,10 +368,17 @@ static bool hide_embedded_cover;
 static bool mock_empty_cover, mock_numbered_sections;
 static const char* copyright_fixture = "版权信息\n书名：一页微光\n作者：页间\n版权所有，未经许可请勿转载。\n";
 
-int epd_rotated_display_width(void) { return SCREEN_W; }
-int epd_rotated_display_height(void) { return SCREEN_H; }
+static enum EpdRotation mock_rotation=EPD_ROT_INVERTED_PORTRAIT;
+void epd_set_rotation(enum EpdRotation rotation) { mock_rotation=rotation; }
+int epd_get_rotation(void) { return mock_rotation; }
+int epd_rotated_display_width(void) { return mock_rotation%2?SCREEN_W:SCREEN_H; }
+int epd_rotated_display_height(void) { return mock_rotation%2?SCREEN_H:SCREEN_W; }
 void epd_draw_pixel(int x, int y, uint8_t color, uint8_t* target) {
-    if (x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H) { ++pixels_clipped; return; }
+    if (x < 0 || x >= width() || y < 0 || y >= height()) { ++pixels_clipped; return; }
+    int ox=x;
+    if(mock_rotation==EPD_ROT_PORTRAIT){x=SCREEN_W-1-x;y=SCREEN_H-1-y;}
+    if(mock_rotation==EPD_ROT_LANDSCAPE){x=SCREEN_W-1-y;y=ox;}
+    if(mock_rotation==EPD_ROT_INVERTED_LANDSCAPE){x=y;y=SCREEN_H-1-ox;}
     target[(size_t)y * SCREEN_W + x] = (uint8_t)((color >> 4) * 17);
     if (inside_wallpaper_draw && shutdown_draw_pixels && !--shutdown_draw_pixels)
         inject_wallpaper_shutdown();
@@ -399,9 +408,12 @@ enum EpdDrawError epd_hl_update_screen(EpdiyHighlevelState* state, int mode, int
 }
 enum EpdDrawError epd_hl_update_area(EpdiyHighlevelState* state,int mode,int temperature,EpdRect r) {
     (void)mode;(void)temperature;++frames;++region_frames;last_region=r;
-    for(int y=0;y<SCREEN_H;++y)for(int x=0;x<SCREEN_W;++x)
-        if(x<r.x || x>=r.x+r.width || y<r.y || y>=r.y+r.height)
+    for(int y=0;y<SCREEN_H;++y)for(int x=0;x<SCREEN_W;++x) {
+        int vx=x,vy=y;
+        screen_to_view(&vx,&vy);
+        if(!hit(r,vx,vy))
             assert(displayed[y*SCREEN_W+x]==state->framebuffer[y*SCREEN_W+x]);
+    }
     memcpy(displayed,state->framebuffer,sizeof(displayed));return EPD_DRAW_SUCCESS;
 }
 enum EpdDrawError epd_hl_update_screen_full(EpdiyHighlevelState* state, int mode, int temperature) {
@@ -895,6 +907,52 @@ static void motion_events(int64_t* now, unsigned polls, uint8_t source) {
     }
 }
 
+static void tap_reading_point(int x,int y) {
+    int px=x,py=y;
+    switch(s_settings.read_orientation) {
+        case FOLIO_READ_INVERTED: px=SCREEN_W-1-x;py=SCREEN_H-1-y;break;
+        case FOLIO_READ_LEFT: px=SCREEN_W-1-y;py=x;break;
+        case FOLIO_READ_RIGHT: px=y;py=SCREEN_H-1-x;break;
+        default:break;
+    }
+    handle_tap(px,py);
+}
+static void test_reading_orientations(const char* directory) {
+    const unsigned modes[]={FOLIO_READ_LEFT,FOLIO_READ_INVERTED,FOLIO_READ_RIGHT,FOLIO_READ_UPRIGHT};
+    uint32_t anchor=folio_reader_anchor(s_reader);
+    for(unsigned i=0;i<4;++i) {
+        handle_key(1,false);
+        EpdRect tools=tool_rect(4);
+        tap_reading_point(tools.x+tools.width/2,tools.y+tools.height/2);
+        assert(s_view==VIEW_SETTINGS && width()==SCREEN_W);
+        tap_rect(reading_choice(216,2));
+        tap_rect(orientation_choice(modes[i]));
+        assert(persisted_settings.read_orientation==modes[i]);
+        if(!i)save_pgm(directory,"orientation-settings");
+        tap_rect(back_rect());
+        assert(s_view==VIEW_TOOLS && width()==(modes[i]>=FOLIO_READ_LEFT?SCREEN_H:SCREEN_W));
+        EpdRect resume=tool_bottom(2);
+        tap_reading_point(resume.x+resume.width/2,resume.y+resume.height/2);
+        assert(s_view==VIEW_READING && folio_reader_anchor(s_reader)==anchor);
+        unsigned regions=region_frames;
+        advance_clock(60);
+        refresh_home_clock();
+        assert(region_frames==regions+1 && last_region.y==height()-56);
+        char name[32];
+        snprintf(name,sizeof(name),"reader-rotation-%u",modes[i]);save_pgm(directory,name);
+        uint32_t start=folio_reader_position(s_reader);
+        tap_reading_point(width()-55,height()/2);
+        assert(folio_reader_position(s_reader)>start);
+        tap_reading_point(55,height()/2);
+        assert(folio_reader_position(s_reader)==start);
+        anchor=folio_reader_anchor(s_reader);
+        tap_reading_point(width()/2,height()/2);
+        assert(s_view==VIEW_TOOLS);
+        handle_key(1,false);
+        assert(s_view==VIEW_READING);
+    }
+}
+
 static void test_page_controls(const char* directory) {
     uint32_t start=folio_reader_position(s_reader);
     accel_registers[0x0f] = 0x11;
@@ -940,11 +998,13 @@ static void test_page_controls(const char* directory) {
         tap_rect(done_rect());
     }
     handle_key(1,false);tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));
-    tap_rect(turn_choice(0,0));tap_rect(turn_choice(1,1));tap_rect(toggle_rect(800,true));
-    tap_rect(toggle_rect(968,true));
-    assert(s_settings.page_animation==1 && persisted_settings.page_animation==1);
+    tap_rect(turn_choice(0,0));tap_rect(turn_choice(1,1));tap_rect(toggle_rect(702,true));
+    for(unsigned i=FOLIO_TURN_RIPPLE;i<FOLIO_TURN_COUNT;++i){
+        tap_rect(animation_choice(i));
+        assert(s_settings.page_animation==i && persisted_settings.page_animation==i);
+    }
     save_pgm(directory,"reading-page-animation");
-    tap_rect(toggle_rect(968,false));assert(s_settings.page_animation==0);
+    tap_rect(animation_choice(FOLIO_TURN_NORMAL));assert(s_settings.page_animation==0);
     save_pgm(directory,"reading-shake-directions");
     tap_rect(back_rect());tap_rect(done_rect());
     assert(s_settings.tap_layout==FOLIO_TAP_NEXT_RIGHT && s_settings.shake_next);
@@ -991,7 +1051,7 @@ static void test_page_controls(const char* directory) {
     now=esp_timer_get_time();motion_events(&now,140,0);
     motion_events(&now,1,0x41);assert(folio_reader_position(s_reader)==start);
     open_tools();refresh_shake(false,now+=10000);
-    tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(800,false));
+    tap_rect(tool_rect(4));tap_rect(reading_choice(216,1));tap_rect(toggle_rect(702,false));
     tap_rect(back_rect());tap_rect(done_rect());
     unsigned disabled_status_reads=accel_status_reads;
     motion_events(&now,48,0);
@@ -1005,9 +1065,9 @@ static void test_page_controls(const char* directory) {
     puts("Shake recovery: missing boot sensor, rate-limited probe, lost ODR, menu return and wake handoff passed");
     int64_t last=s_last_activity;
     unsigned regions=region_frames;
-    uint32_t clock=screen_hash(reader_clock_rect);
+    uint32_t clock=screen_hash(reader_clock_rect());
     advance_clock(60);refresh_home_clock();
-    assert(s_last_activity==last && region_frames==regions+1 && screen_hash(reader_clock_rect)!=clock);
+    assert(s_last_activity==last && region_frames==regions+1 && screen_hash(reader_clock_rect())!=clock);
     refresh_home_clock();assert(region_frames==regions+1);
     puts("four half-screen directions, fixed center tap menu and boundaries, long press, shake gating and minute clock tick passed");
 }
@@ -2038,27 +2098,18 @@ static void test_weread(const char* directory,const char* font_path) {
     mock_wr.busy=false;show_view(VIEW_WEREAD,false);
     tap_rect((EpdRect){48,984,588,96});assert(!s_wr_confirm && wr_commands==commands);
 
-    mock_wr.cloud_total_seconds=7200;mock_wr.cloud_time_available=true;
-    mock_wr.sync_local=mock_wr.sync_cloud=true;mock_wr.pending_seconds=128;mock_wr.uncertain_seconds=60;
+    mock_wr.sync_local=mock_wr.sync_cloud=true;
     snprintf(mock_wr.local_position,sizeof(mock_wr.local_position),"第 2 章 · 第 5 页 · 37%%");
     snprintf(mock_wr.cloud_position,sizeof(mock_wr.cloud_position),"第 3 章 · 手机端更新于刚才");
-    char duration[80];
-    wr_duration(duration,sizeof(duration),"云端累计",59);assert(!strcmp(duration,"云端累计 59 秒"));
-    wr_duration(duration,sizeof(duration),"云端累计",60);assert(!strcmp(duration,"云端累计 1 分钟"));
-    wr_duration(duration,sizeof(duration),"云端累计",61);assert(!strcmp(duration,"云端累计 1 分钟 1 秒"));
     wr_state(FOLIO_WR_SYNC,"请核对两端位置，再选择同步方向。没有确认时不会修改云端。");assert(!wr_can_relogin());save_pgm(directory,"63-weread-sync");
     uint64_t active_before=folio_activity_total_seconds(s_activity);advance_clock(20);activity_track(false,false);
     assert(folio_activity_total_seconds(s_activity)==active_before);
     commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_CHECK_SYNC,commands,0);commands=wr_commands;
     handle_tap(342,911);handle_tap(342,1008);assert(!s_wr_confirm && wr_commands==commands);
-    handle_tap(342,912);assert(s_wr_confirm==1);tap_rect(back_rect());
-    handle_tap(342,1007);assert(s_wr_confirm==1);tap_rect(back_rect());
-    handle_tap(342,960);assert(s_wr_confirm==1);save_pgm(directory,"64-weread-time-enable-confirm");
-    tap_rect(done_rect());wr_command_is(FOLIO_WR_ENABLE_TIME,commands,0);
-    mock_wr.time_enabled=true;show_view(VIEW_WEREAD,false);save_pgm(directory,"65-weread-time-enabled");
+    tap_rect(wr_left(912));tap_rect(wr_right(912));
+    assert(!s_wr_confirm && wr_commands==commands);
     tap_rect(wr_left(804));assert(s_wr_confirm==4);save_pgm(directory,"67-weread-position-upload-confirm");
-    commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_UPLOAD_SYNC,commands,0);
-    commands=wr_commands;handle_tap(342,960);wr_command_is(FOLIO_WR_DISABLE_TIME,commands,0);
+    commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_UPLOAD_POSITION,commands,0);
     commands=wr_commands;tap_rect(wr_right(804));wr_command_is(FOLIO_WR_USE_CLOUD,commands,0);
 
     // A cloud handoff must remain pending while the worker still owns the SD.
@@ -2168,6 +2219,12 @@ static void test_setup(const char* directory) {
     tap_rect(done_rect());assert(s_view==VIEW_WIFI && s_wifi_connecting && !s_wifi_password[0]);
     refresh_setup();assert(!s_wifi_connecting);go_back();assert(s_view==VIEW_DEVICE && mock_network.connected);
     enter_wifi();assert(mock_network.connected && !s_wifi_scanning && !strstr(s_setup_message,"校时"));go_back();assert(mock_network.connected);
+    assert(s_view==VIEW_DEVICE && s_rail_clock_visible);
+    uint32_t rail_before=screen_hash((EpdRect){328,8,324,96});
+    unsigned rail_frames=frames;int64_t rail_idle=s_last_activity;
+    advance_clock(61);refresh_home_clock();
+    assert(screen_hash((EpdRect){328,8,324,96})!=rail_before && frames==rail_frames+1 && s_last_activity==rail_idle);
+    refresh_home_clock();assert(frames==rail_frames+1);
     enter_wifi_from_weread();assert(s_wifi_return==VIEW_WEREAD && strstr(s_setup_message,"微信读书"));
     s_wifi_return=VIEW_SYSTEM;go_back();
     enter_time();save_pgm(directory,"74-time");
@@ -2541,6 +2598,13 @@ static void test_native_font_selection(const char* directory) {
 #include "test_online_ui.inc"
 
 static void test_shelf_paging(const char* directory) {
+    char size[32];
+    book_size(size,sizeof(size),0);assert(!strcmp(size,"0 KB"));
+    book_size(size,sizeof(size),1);assert(!strcmp(size,"1 KB"));
+    book_size(size,sizeof(size),1024*1024-1);assert(!strcmp(size,"1023 KB"));
+    book_size(size,sizeof(size),1024*1024);assert(!strcmp(size,"1.0 MB"));
+    book_size(size,sizeof(size),1572864);assert(!strcmp(size,"1.5 MB"));
+    book_size(size,sizeof(size),UINT64_C(1073741824));assert(!strcmp(size,"1024.0 MB"));
     static uint8_t settled[sizeof(screen)];
     void* prior_task=s_ui_task;
     bool touch_ready=s_hw.touch_ready;
@@ -2548,27 +2612,30 @@ static void test_shelf_paging(const char* directory) {
     s_ui_task=xTaskGetCurrentTaskHandle();s_hw.touch_ready=true;
     for(unsigned list=0;list<=1;++list) {
         s_settings.library_list=list;s_shelf_page=0;show_view(VIEW_LIBRARY,true);
+        unsigned per_page=list?7:6;
+        assert(library_page_size()==per_page && s_shelf_count==12);
+        unsigned first_mask=(1u<<per_page)-1,second_mask=(1u<<(12-per_page))-1;
         folio_cover_clear_cache();
         unsigned before=frames;
         handle_key(2,false);
-        assert(s_shelf_page==1 && frames==before+1 && s_shelf_pending_covers==63);
+        assert(s_shelf_page==1 && frames==before+1 && s_shelf_pending_covers==second_mask);
         refresh_library_covers();
-        assert(s_shelf_pending_covers==63);
+        assert(s_shelf_pending_covers==second_mask);
         mock_us+=250000;mock_shelf_touch=true;refresh_library_covers();
         cst836u_touch_t tap={0};
-        assert(s_shelf_pending_covers==63 && read_ui_touch(&tap)==ESP_OK && tap.touched && tap.count==1 && tap.x==588);
+        assert(s_shelf_pending_covers==second_mask && read_ui_touch(&tap)==ESP_OK && tap.touched && tap.count==1 && tap.x==588);
         assert(read_ui_touch(&tap)==ESP_OK && !tap.touched);
         handle_tap(96,1052);
-        assert(!s_shelf_page && s_shelf_pending_covers==63);
+        assert(!s_shelf_page && s_shelf_pending_covers==first_mask);
         mock_us+=250000;mock_media_lost=true;refresh_library_covers();mock_media_lost=false;
-        assert(s_shelf_pending_covers==63);
+        assert(s_shelf_pending_covers==first_mask);
         touch_during_png=true;refresh_library_covers();
-        assert(!touch_during_png && !mock_shelf_touch && s_shelf_pending_covers==63);
+        assert(!touch_during_png && !mock_shelf_touch && s_shelf_pending_covers==first_mask);
         assert(read_ui_touch(&tap)==ESP_OK && tap.touched);
         before=frames;
-        for(unsigned row=0;row<6;++row) {
+        for(unsigned row=0;row<per_page;++row) {
             refresh_library_covers();
-            if(row<5)assert(frames==before);
+            if(row+1<per_page)assert(frames==before);
         }
         assert(!s_shelf_pending_covers && frames==before+1);
         memcpy(settled,displayed,sizeof(settled));
@@ -2580,6 +2647,15 @@ static void test_shelf_paging(const char* directory) {
         assert(!s_shelf_page && !s_shelf_pending_covers);
         before=frames;handle_key(0,false);refresh_library_covers();assert(frames==before);
     }
+    EpdRect seventh=library_item(6);
+    assert(library_hit(seventh.x+50,seventh.y+95)==6 && seventh.y+96<1004);
+    assert(library_hit(seventh.x+50,seventh.y+96)==-1);
+    size_t total=s_shelf_count;s_shelf_count=7;
+    assert(library_pages()==1);move_list(1);assert(s_shelf_page==0);
+    s_shelf_count=8;move_list(1);assert(s_shelf_page==1 && library_pages()==2);
+    tap_rect(library_tool(1));assert(s_shelf_page==1 && library_page_size()==6);
+    s_shelf_count=7;tap_rect(library_tool(2));assert(s_shelf_page==0 && library_pages()==1);
+    s_shelf_count=total;
     s_settings.library_list=layout;s_ui_task=prior_task;s_hw.touch_ready=touch_ready;
     show_view(VIEW_LIBRARY,true);
     puts("Shelf paging: one first frame, touch interruption and retry, card loss, one cover refresh, warm return, grid/list settled pixels equal synchronous rendering");
@@ -2598,13 +2674,13 @@ int main(int argc, char** argv) {
     test_weread_wrapping();
     s_card_ready = true;
     s_library_capacity=FOLIO_LIBRARY_INITIAL_CAPACITY; s_books=calloc(s_library_capacity,sizeof(*s_books)); s_shelf_indexes=calloc(s_library_capacity,sizeof(*s_shelf_indexes)); assert(s_books && s_shelf_indexes);
-    refresh_library(); assert(s_book_count == 12 && list_rows() == 7 && LIBRARY_PAGE_SIZE == 6);
+    refresh_library(); assert(s_book_count == 12 && list_rows() == 7 && library_page_size() == 6);
     for(unsigned i=0;i<257;++i){
         char path[256];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/books/large-shelf-%03u.txt",i);
         FILE* f=fopen(path,"wb");assert(f && fclose(f)==0);
     }
     refresh_library();assert(s_book_count==269 && s_shelf_count==269 && !s_library_incomplete);
-    s_shelf_page=(s_shelf_count-1)/LIBRARY_PAGE_SIZE;draw_library(false);
+    s_shelf_page=(s_shelf_count-1)/library_page_size();draw_library(false);
     assert(s_shelf_indexes[268]<s_book_count);
     for(unsigned i=0;i<257;++i){
         char path[256];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/books/large-shelf-%03u.txt",i);assert(unlink(path)==0);
@@ -2664,8 +2740,17 @@ int main(int argc, char** argv) {
     draw_lock(false); save_pgm(argv[2], "18-lockscreen"); show_view(VIEW_READING, false);
     if(s_reader_cover)turn_page(true);
     uint32_t first = folio_reader_position(s_reader);
-    handle_tap(600, 600); assert(folio_reader_position(s_reader) > first);
-    handle_key(0, false); assert(folio_reader_position(s_reader) == first);
+    const unsigned previous_animation=s_settings.page_animation;
+    for(unsigned style=FOLIO_TURN_RIPPLE;style<FOLIO_TURN_COUNT;++style){
+        s_settings.page_animation=style;s_partial_updates=0;
+        const unsigned calls=mock_ripple_calls;
+        handle_tap(600, 600); assert(folio_reader_position(s_reader) > first);
+        assert(mock_ripple_calls==calls+1 && mock_ripple_right_to_left && mock_animation_style==style);
+        handle_key(0, false); assert(folio_reader_position(s_reader) == first);
+        assert(mock_ripple_calls==calls+2 && !mock_ripple_right_to_left && mock_animation_style==style);
+    }
+    s_settings.page_animation=previous_animation;
+    test_reading_orientations(argv[2]);
     test_page_controls(argv[2]);
     open_tools();
     const folio_catalog_metadata_t* timed_book=folio_catalog_metadata(s_catalog,s_current_book);

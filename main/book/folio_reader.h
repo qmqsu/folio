@@ -27,6 +27,7 @@ typedef struct {
     bool hide_footer;
     uint8_t underline; // off / solid / dashed
     uint8_t underline_shade;
+    uint16_t viewport_width, viewport_height; // Zero uses the display dimensions.
 
 } folio_reader_options_t;
 

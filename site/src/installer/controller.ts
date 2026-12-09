@@ -112,7 +112,7 @@ export class Installer {
       signal.throwIfAborted();
       const table = await this.device.read(0x8000, 4096, signal, () => {});
       this.#layout = assessInstalledLayout(table);
-      if (!this.#supportedFlash) this.#layout = { ...this.#layout, compatible: false, label: `Flash RDID 0x${info.flashId.toString(16)} 尚不支持当前 120MHz profile；仅允许备份。${this.#layout.label}` };
+      if (!this.#supportedFlash) this.#layout = { ...this.#layout, compatible: false, label: `Flash RDID 0x${info.flashId.toString(16)} 不在本板型支持清单内，仅允许备份。${this.#layout.label}` };
       this.#status('backing-up', '正在读取完整 16MiB Flash；备份可能含凭据，请妥善保管。', 0, FLASH_SIZE);
       const backup = await readFlashBackup(this.device, signal, n => this.#status('backing-up', '读取完整 Flash 备份', n, FLASH_SIZE));
       if (backup.length !== FLASH_SIZE) throw new Error('备份长度不是完整 16MiB。');

@@ -17,7 +17,7 @@ idf_component_register(
         "net/folio_upload.c"
         "net/folio_transfer_validate.c"
         "net/folio_weread.cpp"
-        "net/folio_weread_time.c"
+        "net/folio_weread_bookmark.c"
         "net/weread/folio_weread_client.cc"
         "net/weread/folio_weread_crypto.cc"
         "net/weread/folio_weread_session.cc"

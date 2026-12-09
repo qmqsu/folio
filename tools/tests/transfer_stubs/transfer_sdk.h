@@ -13,8 +13,8 @@ typedef int esp_err_t;
 #define HTTPD_SOCK_ERR_TIMEOUT -3
 #define HTTP_GET 0
 #define HTTP_POST 1
-#define WIFI_EVENT "wifi"
-#define IP_EVENT "ip"
+extern const char WIFI_EVENT[];
+extern const char IP_EVENT[];
 #define ESP_EVENT_ANY_ID -1
 #define WIFI_EVENT_STA_START 1
 #define WIFI_EVENT_STA_DISCONNECTED 2

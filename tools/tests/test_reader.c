@@ -252,6 +252,13 @@ static void test_reflow_seek_epub(void) {
     font.height = 24;
     assert(folio_reader_set_options(reader, &options));
     assert(reader->page->start <= exact && reader->page->end > exact && folio_reader_anchor(reader) == exact);
+    folio_reader_options_t wide=options;
+    wide.viewport_width=screen_height;
+    wide.viewport_height=screen_width;
+    assert(folio_reader_set_options(reader,&wide) && folio_reader_anchor(reader)==exact);
+    folio_reader_close(reader);
+    reader=folio_reader_open_with_options(&book,&font,&wide);
+    assert(reader && reader->page->start<=exact && exact<reader->page->end && folio_reader_anchor(reader)==exact);
     assert(folio_reader_next(reader) && folio_reader_anchor(reader) == folio_reader_position(reader));
     assert(folio_reader_previous(reader) && folio_reader_anchor(reader) == folio_reader_position(reader));
     assert(folio_reader_seek_percent(reader, 100));
@@ -485,6 +492,10 @@ int main(void) {
     uint32_t unknown; assert(!folio_reader_word_count(pdf,&unknown));
     assert(pdf->scan.count == 2 && pdf->scan.pixels && !pdf->file);
     assert(folio_reader_next(pdf) && !folio_reader_next(pdf));
+    folio_reader_options_t wide=pdf->options;
+    wide.viewport_width=screen_height;wide.viewport_height=screen_width;
+    assert(folio_reader_set_options(pdf,&wide) && pdf->scan.pixels && pdf->page->number==1);
+    assert(pdf->scan.width<=wide.viewport_width && pdf->scan.height<=(unsigned)wide.viewport_height-BOTTOM_MARGIN);
     folio_reader_close(pdf);
     pdf = open_book(&book);
     assert(pdf->page->number == 1 && folio_reader_previous(pdf) && pdf->page->number == 0);

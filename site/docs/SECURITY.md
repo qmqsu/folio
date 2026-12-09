@@ -38,7 +38,7 @@ WebCrypto ECDSA-P256 / SHA-256 对 **原始 payload 字节**验签，不重新�
 
 ## 硬件与原始布局
 
-物理型号必须由用户独立确认，串口探测不能证明整机是 RDP-G01-W。读取 S3、16MiB 与 JEDEC；当前实验性 Flash/PSRAM120MHz profile 仅允许 Zbit ZB25VQ128（RDID little-endian integer `0x18405e`）。未知厂牌/布局只能备份，不能写入。加密、Secure Boot、Secure Download 拒绝支持，不解锁、不擦除 eFuse。
+物理型号必须由用户独立确认，串口探测不能证明整机是 RDP-G01-W。刷写前核对 S3、16 MiB 容量和 JEDEC，仅允许 Zbit ZB25VQ128（RDID little-endian integer `0x18405e`）。未知厂牌/布局只能备份，不能写入。加密、Secure Boot、Secure Download 拒绝支持，不解锁、不擦除 eFuse。
 
 实际读取分区表整个4096字节，验证条目/MD5/尾FF（包括3072字节镜像之外的1024字节，不忽略已有内容）。允许：
 

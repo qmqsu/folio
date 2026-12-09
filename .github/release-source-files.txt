@@ -17,6 +17,8 @@
 .github/release-notes/1.0.2.md
 .github/release-notes/1.0.6.md
 .github/release-notes/1.0.7.md
+.github/release-notes/1.1.0.md
+.github/release-notes/1.1.0.ota.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release
@@ -348,8 +350,8 @@ main/net/folio_upload.h
 main/net/folio_weread.cpp
 main/net/folio_weread.h
 main/net/folio_weread_images.inc
-main/net/folio_weread_time.c
-main/net/folio_weread_time.h
+main/net/folio_weread_bookmark.c
+main/net/folio_weread_bookmark.h
 main/net/weread/LICENSE.CrossMux
 main/net/weread/LICENSE.wxBook
 main/net/weread/NOTICE.sources.txt
@@ -495,6 +497,7 @@ tools/tests/run_gfx_tests.sh
 tools/tests/run_online_update_guard_tests.sh
 tools/tests/run_online_update_tests.sh
 tools/tests/run_pmu_time_tests.sh
+tools/tests/run_page_turn_tests.sh
 tools/tests/run_power_tests.sh
 tools/tests/run_reader_tests.sh
 tools/tests/run_release_tests.sh

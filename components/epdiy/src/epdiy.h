@@ -543,6 +543,12 @@ void epd_set_col_phase_luts(
 /// Discard a staged phase configuration that was not consumed by a scan.
 void epd_clear_phase_luts(void);
 
+/// Select a row of the column phase table for each physical display line.
+/// Call after epd_set_col_phase_luts. Each group contains band_count phases.
+/* Optional aligned width*height/4 scratch for the next full-screen column-phase scan. */
+void epd_set_col_phase_buffer(uint8_t* drive);
+void epd_set_col_phase_groups(const uint8_t* line_groups);
+
 /// 把波形第 `frame` 相展开成 1ppB / S3 VE 用的 1K 表（256 × uint32）。
 void epd_build_1ppB_lut_1k(uint8_t* lut, const EpdWaveformPhases* phases, int frame);
 

@@ -11,6 +11,7 @@ constexpr size_t kMaxChapterBytes = 512 * 1024;
 constexpr size_t kMaxShelfBooks = 10000;
 constexpr size_t kMaxShelfBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxChapters = 512;
+constexpr uint32_t kQrWindowMs = 180000;
 
 enum class ErrorCode : uint8_t {
     None, InvalidArgument, NotLoggedIn, SessionExpired, Cancelled, Timeout,
@@ -33,12 +34,11 @@ struct Progress {
     std::string book_id, chapter_uid;
     uint32_t chapter_offset = 0; // WeRead source UTF-16 offset, NOT cache byte offset.
     uint32_t update_time = 0;
-    uint32_t reading_seconds = 0; // Cloud book total; never a local active delta.
+    uint32_t sync_key = 0; // Optional server revision of this book's position.
     int percent = 0;
+    bool has_percent = false;
     bool has_offset = false;
     bool empty_web_record = false; // Identified book with an explicit, uninitialized Web record.
-    bool has_reading_time = false; // Missing fields are not a zero-second total.
-    bool time_from_record = false; // Keep the same counter across upload readbacks.
     bool SamePosition(const Progress& other) const noexcept;
 };
 struct Book {
@@ -67,9 +67,8 @@ enum class QrState : uint8_t { Pending, Complete, NeedOtp, OtpMismatch, Expired 
 enum class Submission : uint8_t {
     Confirmed, // Explicit server acknowledgement; position also requires GET readback.
     Rejected,  // Definitely not sent, or explicit rejection. No automatic retry.
-    Unknown    // May have been applied. NEVER blindly retry reading-time submissions.
+    Unknown    // May have been applied. Read back the position before deciding again.
 };
-
 // Public transport seam for deterministic host tests, not a generic HTTP API.
 // ESP transport permits exactly https://weread.qq.com and never follows redirects.
 struct HttpRequest {
@@ -115,34 +114,35 @@ struct Session {
 // All public operations catch allocation failures. Build with C++ exceptions enabled.
 class Client {
 public:
-    explicit Client(Transport transport = EspTransport, void* context = nullptr) noexcept;
+    explicit Client(Transport transport = EspTransport, void* context = nullptr,
+                    bool (*save_rotation)(const Session&) = nullptr) noexcept;
     ~Client();
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
     void SetCancelCheck(CancelCheck check) noexcept { cancelled_ = check; }
     bool LoggedIn() const noexcept;
-    const char* AccountId() const noexcept { return auth_.vid; }
+    const char* AccountId() const noexcept { return LoggedIn() ? auth_.vid : ""; }
     bool ExportSession(Session* out) const noexcept;
     bool RestoreSession(const Session& saved) noexcept;
     void Logout() noexcept; // local logout + best-effort memory wipe, no network request
     void Disconnect() noexcept; // closes ESP keep-alive and clears reader tokens
     bool BeginQrLogin(QrSession*, Error*) noexcept; // clears previous account first
-    bool PollQrLogin(const QrSession&, const std::string& otp, QrState*, Error*) noexcept;
+    bool PollQrLogin(const QrSession&, const std::string& otp, QrState*, Error*,
+                     uint32_t remaining_ms = kQrWindowMs) noexcept;
     bool FetchShelf(ShelfSink&, std::vector<uint16_t>* order, Error*) noexcept;
     bool FetchChapters(const std::string& book_id, std::vector<Chapter>*, Error*) noexcept;
     bool FetchChapter(const std::string& book_id, const Chapter&, ChapterContent*, Error*) noexcept;
     bool FetchProgress(const std::string& book_id, Progress*, Error*) noexcept;
     Submission WritePosition(const std::string& book_id, const Chapter&, uint32_t utf16_offset,
                              int percent, Progress* readback, Error*, const Progress* expected = nullptr) noexcept;
-    // One explicit upload of caller-measured foreground seconds (1..300), bound to
-    // caller-confirmed book/position. This endpoint also sends that position. No auto retry.
-    Submission SubmitReadingTime(const std::string& book_id, const Chapter&, uint32_t utf16_offset,
-                                 int percent, uint32_t seconds, Error*) noexcept;
 private:
     using Auth = Session;
     Auth auth_;
     Transport transport_;
     void* transport_context_;
+    bool (*save_rotation_)(const Session&);
+    bool rotation_pending_ = false;
+    bool qr_pending_ = false; // QR cookies are provisional until the user confirms.
     CancelCheck cancelled_;
     std::string token_book_, psvts_, pclts_, reader_token_;
     uint32_t token_acquired_at_ = 0;
@@ -153,7 +153,6 @@ private:
     bool AbsorbCookies(const HttpResponse&, Error*);
     bool ReaderTokens(const std::string& book_id, const std::string& chapter_uid,
                       std::string* referer, Error*, uint32_t budget_ms = 60000);
-    Submission SendRead(const std::string& book_id, const Chapter&, uint32_t offset,
-                        int percent, int seconds, bool report, Error*);
+    Submission SendPosition(const std::string& book_id, const Chapter&, uint32_t offset, int percent, Error*);
 };
 } // namespace folio::weread

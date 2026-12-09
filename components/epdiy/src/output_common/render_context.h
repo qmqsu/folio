@@ -70,7 +70,9 @@ typedef struct {
     const int* col_band_x0;
     const int* col_band_x1;
     const int8_t* col_band_phase;
+    const uint8_t* col_line_groups;
     int col_band_n;
+    uint8_t* phase_frame; // Optional preconverted full-screen 2bpp drive data.
 
     /// Queue of lines prepared for output to the display,
     /// one for each thread.

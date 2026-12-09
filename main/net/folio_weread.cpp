@@ -1,5 +1,5 @@
 #include "folio_weread.h"
-#include "folio_weread_time.h"
+#include "folio_weread_bookmark.h"
 #include "../book/folio_weread_paths.h"
 #include "weread/folio_weread_client.h"
 #include "weread/folio_weread_crypto.h"
@@ -226,7 +226,7 @@ static folio_weread_status_t status;
 static std::atomic<bool> stopping{false}, worker_alive{false};
 static std::atomic<TaskHandle_t> worker_task{nullptr};
 static QueueHandle_t commands;
-static Client client;
+static Client client(EspTransport, nullptr, SaveSession);
 static QrSession qr;
 static int64_t qr_started;
 
@@ -238,7 +238,6 @@ static Progress cloud;
 static folio_weread_position_t local_anchor{},cloud_anchor{};
 static int local_percent;
 static uint32_t cloud_byte;
-static bool cloud_position_ready;
 static char book_path[256],open_path[256],requested_sync_path[256];
 static bool login_required, shelf_cached;
 static AccessPause access_pause = AccessPause::None;
@@ -251,12 +250,10 @@ static size_t retry_book=SIZE_MAX;
 static bool retry_sync_only;
 static std::atomic<bool> relogin_requested{false};
 static uint32_t open_byte;
-// UI-thread-only active-reading record. The worker starts only after flushing it.
+// UI-thread-only reading position. The worker starts only after flushing it.
 static char record_path[256];
-static folio_weread_time_t record;
+static folio_weread_bookmark_t record;
 static bool record_loaded,record_dirty,record_error;
-static bool record_owner_matches;
-
 template<size_t N> void copy(char (&out)[N],const char* input) {
     if(!input)input="";
     size_t n=strlen(input);if(n>=N){n=N-1;while(n && ((unsigned char)input[n]&0xc0)==0x80)--n;}
@@ -280,7 +277,7 @@ static void show_access_pause(bool saved = true) {
     status.sync_local = status.sync_cloud = false;
     status.qr_url[0] = open_path[0] = 0;
     portEXIT_CRITICAL(&status_mux);
-    const char* message = login_required ? "登录已过期。请在官方客户端核查账号，再重新扫码。" :
+    const char* message = login_required ? "微信读书未接受这台设备的网页登录。请重新扫码授权。" :
         access_pause == AccessPause::RateLimited ? "微信读书已限制请求频率。请等待平台解除限制，再手动恢复。" :
         "微信读书已拒绝访问。请在官方客户端核查账号状态及本书权限。";
     publish(FOLIO_WR_PAUSED, saved ? message : "本次访问已暂停，但未能保存暂停状态。请先在官方客户端核查账号。");
@@ -311,20 +308,10 @@ static bool account_digest(const char* account,uint8_t out[32]) {
 static bool owner_digest(uint8_t out[32]) {
     return client.LoggedIn() && account_digest(client.AccountId(),out);
 }
-static bool load_time(folio_weread_time_t* out,bool require_owner) {
-    StorageLock lock;if(!lock.held || !folio_weread_time_load(book_path,out))return false;
-    if(require_owner){uint8_t digest[32];if(!owner_digest(digest) || !folio_weread_time_bind(out,digest))return false;}
+static bool load_bookmark(folio_weread_bookmark_t* out,bool require_owner) {
+    StorageLock lock;if(!lock.held || !folio_weread_bookmark_load(book_path,out))return false;
+    if(require_owner){uint8_t digest[32];if(!owner_digest(digest) || !folio_weread_bookmark_bind(out,digest))return false;}
     return true;
-}
-static void time_status() {
-    folio_weread_time_t t{};bool okay=book_path[0] && load_time(&t,false);
-    uint8_t owner[32];bool eligible=okay && owner_digest(owner) && folio_weread_time_bind(&t,owner);
-    portENTER_CRITICAL(&status_mux);
-    status.time_enabled=eligible && t.enabled;
-    status.cloud_time_saved=eligible && t.cloud_valid;status.saved_cloud_seconds=eligible?t.cloud_seconds:0;
-    status.pending_seconds=eligible?(uint32_t)std::min<uint64_t>(t.pending,UINT32_MAX):0;
-    status.uncertain_seconds=eligible?(uint32_t)std::min<uint64_t>(t.uncertain,UINT32_MAX):0;
-    ++status.revision;portEXIT_CRITICAL(&status_mux);
 }
 static void shelf_page(size_t page, const char* notice = nullptr) {
     const auto& visible = visible_books();
@@ -392,7 +379,7 @@ static void book_page(size_t page,const char* message=nullptr) {
     portENTER_CRITICAL(&status_mux);status.page=page;status.count=chapters.size();status.item_count=count;
     memcpy(status.items,items,sizeof(items));copy(status.title,active_book.title.c_str());
     status.can_read=readable;copy(status.local_path,readable?book_path:"");portEXIT_CRITICAL(&status_mux);
-    time_status();publish(FOLIO_WR_BOOK,message?message:"已下载章节可从本地书架打开。");
+    publish(FOLIO_WR_BOOK,message?message:"已下载章节可从本地书架打开。");
 }
 static bool session_loaded;
 static bool persist_login(){
@@ -402,6 +389,8 @@ static bool persist_login(){
 }
 static bool restore_login(){
     if(session_loaded)return true;
+    // Discard any abandoned QR transaction before restoring the last confirmed account.
+    client.Logout();
     Session saved;SessionLoad result=LoadSession(&saved);
     if(result==SessionLoad::Failed){fail("无法读取已保存的登录，请重试。");return false;}
     if(result==SessionLoad::Invalid){
@@ -436,11 +425,11 @@ static void forget_shelf_files() {
 static void begin_login() {
     retry_task=RetryTask::Login;
     if(!connected())return;
-    if(!EraseSession()){fail("登录记录无法清除，请重试。");return;}
-    session_loaded=true;login_required=false;shelf_cached=false;client.Logout();reset_shelf();chapters.clear();chapters_book.clear();chapters_owner.clear();selected=SIZE_MAX;book_path[0]=0;
-    forget_shelf_files();
+    // A voluntary replacement is committed only after QR confirmation. Cancelling
+    // or powering down here must leave the previously confirmed login on flash.
+    session_loaded=false;login_required=false;shelf_cached=false;reset_shelf();chapters.clear();chapters_book.clear();chapters_owner.clear();selected=SIZE_MAX;book_path[0]=0;
     portENTER_CRITICAL(&status_mux);status.item_count=status.count=0;status.can_read=status.sync_local=status.sync_cloud=false;
-    status.local_path[0]=open_path[0]=0;status.cloud_time_available=false;portEXIT_CRITICAL(&status_mux);
+    status.local_path[0]=open_path[0]=0;portEXIT_CRITICAL(&status_mux);
     work("正在获取登录二维码");Error error;
     if(!client.BeginQrLogin(&qr,&error)){fail(error);return;}
     qr_started=esp_timer_get_time();
@@ -486,12 +475,26 @@ static void fetch_shelf() {
 static void open_requested_sync();
 static void poll_login(const char* otp) {
     if(stopping)return;
-    if(esp_timer_get_time()-qr_started>INT64_C(180000000)){fail("二维码已过期，请重新获取后扫码。");return;}
+    const int64_t remaining_us=qr_started+INT64_C(1000)*kQrWindowMs-esp_timer_get_time();
+    if(remaining_us<=0){fail("二维码已过期，请重新获取后扫码。");return;}
     QrState state;Error error;
-    if(!client.PollQrLogin(qr,otp?otp:"",&state,&error)) {
+    if(!client.PollQrLogin(qr,otp?otp:"",&state,&error,(uint32_t)((remaining_us+999)/1000))) {
+        if(error.code==ErrorCode::Cancelled && cancelled(nullptr))return;
+        if(error.code==ErrorCode::Timeout && esp_timer_get_time()-qr_started>=INT64_C(1000)*kQrWindowMs){
+            fail("二维码已过期，请重新获取后扫码。");return;
+        }
         fail(error);return;
     }
-    if(state==QrState::Complete){if(!persist_login())return;portENTER_CRITICAL(&status_mux);status.qr_url[0]=0;portEXIT_CRITICAL(&status_mux);if(requested_sync_path[0])open_requested_sync();else fetch_shelf();}
+    if(state==QrState::Complete){
+        Session confirmed;
+        if(!client.ExportSession(&confirmed) || !SaveSession(confirmed)){
+            client.Logout();fail("新登录未能保存，请重新扫码。");return;
+        }
+        session_loaded=true;
+        forget_shelf_files();
+        portENTER_CRITICAL(&status_mux);status.qr_url[0]=0;portEXIT_CRITICAL(&status_mux);
+        if(requested_sync_path[0])open_requested_sync();else fetch_shelf();
+    }
     else if(state==QrState::NeedOtp || state==QrState::OtpMismatch)publish(FOLIO_WR_OTP,state==QrState::OtpMismatch?"验证码不匹配，请重新输入。":"请按手机提示输入登录验证码。");
     else if(state==QrState::Expired)fail("二维码已过期，请重新获取后扫码。");
     else if(state==QrState::Pending) {
@@ -511,7 +514,7 @@ static void choose_book(size_t index,bool sync_only=false) {
         File f = lock.held ? open_file(SHELF_FILE, "rb") : File(nullptr, fclose);
         if (!f || !read_slot(f.get(), visible[index], &active_book)) { fail("无法读取书架，请刷新。"); return; }
     }
-    selected=index;book_path[0]=0;cloud={};local_anchor={};cloud_anchor={};cloud_position_ready=false;
+    selected=index;book_path[0]=0;cloud={};local_anchor={};cloud_anchor={};
     work("正在获取章节目录");Error error;
     bool reused=chapters_book==active_book.id && chapters_owner==client.AccountId() && !chapters.empty() &&
         esp_timer_get_time()>=chapters_fetched && esp_timer_get_time()-chapters_fetched<INT64_C(300000000);
@@ -632,9 +635,9 @@ static void download(size_t first,bool all) {
     std::unique_ptr<folio_weread_cache_writer_t,WriterCloser> writer(folio_weread_cache_begin(
         active_book.id.c_str(),active_book.title.c_str(),active_book.author.c_str(),toc.data(),toc.size(),error_text,sizeof(error_text)));
     if(!writer){publish(FOLIO_WR_DOWNLOAD_ERROR,error_text);return;}
-    folio_weread_time_t old_time{};folio_weread_position_t previous{};
-    bool restore=load_time(&old_time,false) && old_time.book_revision && old_time.book_revision==folio_weread_cache_revision(book_path) &&
-        folio_weread_cache_local_to_cloud(book_path,old_time.position,&previous,error_text,sizeof(error_text));
+    folio_weread_bookmark_t previous_bookmark{};folio_weread_position_t previous{};
+    bool restore=load_bookmark(&previous_bookmark,false) && previous_bookmark.book_revision && previous_bookmark.book_revision==folio_weread_cache_revision(book_path) &&
+        folio_weread_cache_local_to_cloud(book_path,previous_bookmark.position,&previous,error_text,sizeof(error_text));
     size_t end=all?chapters.size():first+1;if(all)first=0;
     portENTER_CRITICAL(&status_mux);status.completed=0;status.total=(uint32_t)(end-first);portEXIT_CRITICAL(&status_mux);
     publish(FOLIO_WR_WORK,all?"正在下载整书，可返回取消":"正在下载选中的章节",true);
@@ -685,7 +688,7 @@ static void download(size_t first,bool all) {
         copy(book_path,published);
         uint32_t new_position=0;
         if(restore && folio_weread_cache_cloud_to_local(book_path,&previous,&new_position,publish_error,sizeof(publish_error))){
-            StorageLock lock;if(lock.held){old_time.position=new_position;old_time.book_revision=folio_weread_cache_revision(book_path);folio_weread_time_save(book_path,&old_time);}
+            StorageLock lock;if(lock.held){previous_bookmark.position=new_position;previous_bookmark.book_revision=folio_weread_cache_revision(book_path);folio_weread_bookmark_save(book_path,&previous_bookmark);}
         }
         if(okay){publish(FOLIO_WR_WORK,"正文已保存，正在获取封面",true);cover_saved=fetch_cover(active_book);}
         if(access_pause!=AccessPause::None)return;
@@ -748,10 +751,11 @@ static void check_sync() {
     if(selected==SIZE_MAX || !connected())return;
     work("正在核对云端位置与正文版本");
     portENTER_CRITICAL(&status_mux);status.sync_local=status.sync_cloud=false;portEXIT_CRITICAL(&status_mux);
-    Error error;char message[192]{};folio_weread_time_t t{};
+    Error error;char message[192]{};folio_weread_bookmark_t t{};
     if(!client.FetchProgress(active_book.id,&cloud,&error)){fail(error);return;}
     login_required=false;
-    bool local=load_time(&t,true) && t.book_revision && t.book_revision==folio_weread_cache_revision(book_path) &&
+    bool owned=load_bookmark(&t,true);
+    bool local=owned && t.book_revision && t.book_revision==folio_weread_cache_revision(book_path) &&
         folio_weread_cache_local_to_cloud(book_path,t.position,&local_anchor,message,sizeof(message));
     local_percent=local?book_percent(local_anchor,t.position):-1;
     local=local_percent>=0;
@@ -763,16 +767,17 @@ static void check_sync() {
     char local_text[128],cloud_text[128];
     const Chapter* lc=local?find_chapter(local_anchor.chapter_uid):nullptr;
     const Chapter* cc=find_chapter(cloud.chapter_uid.c_str());
+    local=local && lc;
     if(local)snprintf(local_text,sizeof(local_text),"%s · 约 %d%%",lc->title.c_str(),local_percent);
     else copy(local_text,"请先打开本地书籍阅读，或重新下载正文。");
-    if(cloud.has_offset)snprintf(cloud_text,sizeof(cloud_text),"%s · %d%%",cc?cc->title.c_str():"云端章节",cloud.percent);
+    if(cloud.has_offset && !cloud.has_percent)copy(cloud_text,cc?cc->title.c_str():"云端章节");
+    else if(cloud.has_offset)snprintf(cloud_text,sizeof(cloud_text),"%s · %d%%",cc?cc->title.c_str():"云端章节",cloud.percent);
     else copy(cloud_text,cloud.empty_web_record?"本书还没有网页版阅读位置。":"云端暂时没有可核对的阅读位置。");
-    cloud_position_ready=remote;
-    portENTER_CRITICAL(&status_mux);status.sync_local=local && (cloud.has_offset || cloud.empty_web_record);status.sync_cloud=remote || cloud.has_reading_time;
-    status.cloud_time_available=cloud.has_reading_time;status.cloud_total_seconds=cloud.reading_seconds;
+    portENTER_CRITICAL(&status_mux);status.sync_local=local && (cloud.has_offset || cloud.empty_web_record);status.sync_cloud=remote && owned;
     copy(status.local_position,local_text);copy(status.cloud_position,cloud_text);portEXIT_CRITICAL(&status_mux);
-    time_status();publish(FOLIO_WR_SYNC,cloud.empty_web_record && local?"可用本机位置建立首次进度，读回确认后再提交时长。":!cloud.has_offset?"可下载云端累计时长，本机阅读位置会保留。":local && remote?"请选择同步方向，确认时将核对正文版本。":!local?
-        "请先打开已下载章节阅读。目录缺少字数时，上传需完整下载。":
+    publish(FOLIO_WR_SYNC,cloud.empty_web_record && local?"可用本机位置建立首次云端进度。":
+        !owned?"无法读取本账号的本机进度，请检查账号与 TF 卡。":
+        local && remote?"请选择要使用的阅读位置。":!local?"请先打开已下载章节阅读。目录缺少字数时，上传需完整下载。":
         "仅开放可精确定位的位置，确认时核对正文版本。");
 }
 static void open_requested_sync() {
@@ -793,159 +798,52 @@ static bool fresh_preview() {
     cloud=std::move(latest);return true;
 }
 static void show_uploaded_position(const Chapter& chapter) {
-    cloud_anchor=local_anchor;cloud_position_ready=true;
-    char location[128];snprintf(location,sizeof(location),"%s · %d%%",chapter.title.c_str(),cloud.percent);
+    cloud_anchor=local_anchor;
+    char location[128];
+    if(!cloud.has_percent)copy(location,chapter.title.c_str());
+    else snprintf(location,sizeof(location),"%s · %d%%",chapter.title.c_str(),cloud.percent);
     portENTER_CRITICAL(&status_mux);
     copy(status.cloud_position,location);status.sync_cloud=true;
-    status.cloud_time_available=cloud.has_reading_time;status.cloud_total_seconds=cloud.reading_seconds;
     portEXIT_CRITICAL(&status_mux);
-}
-static bool prepare_time_upload(const Chapter& chapter) {
-    // WritePosition rechecks the preview and skips the POST for an exact match.
-    Progress readback;Error error;
-    if(client.WritePosition(active_book.id,chapter,local_anchor.offset_utf16,local_percent,&readback,&error,&cloud)!=Submission::Confirmed){
-        fail(error);return false;
-    }
-    cloud=std::move(readback);
-    show_uploaded_position(chapter);
-    return true;
 }
 static void use_cloud() {
     bool valid;portENTER_CRITICAL(&status_mux);valid=status.sync_cloud;portEXIT_CRITICAL(&status_mux);
     if(!valid || selected==SIZE_MAX || !connected())return;
     work("正在确认云端阅读位置");Error error;char message[192];uint32_t position;
-    if(cloud_position_ready){
-        if(!verify_source(cloud_anchor,&error)){if(error.code!=ErrorCode::None)fail(error);else fail("正文已变化，请重新下载并核对。");return;}
-        if(!folio_weread_cache_cloud_to_local(book_path,&cloud_anchor,&position,message,sizeof(message))){fail("正文已变化或无法定位，请重新下载并核对。");return;}
-    }
+    if(!verify_source(cloud_anchor,&error)){if(error.code!=ErrorCode::None)fail(error);else fail("正文已变化，请重新下载并核对。");return;}
+    if(!folio_weread_cache_cloud_to_local(book_path,&cloud_anchor,&position,message,sizeof(message))){fail("正文已变化或无法定位，请重新下载并核对。");return;}
     if(!fresh_preview())return;
-    folio_weread_time_t t{};
-    if(!load_time(&t,true)){fail("阅读记录属于其他账号或已损坏，未覆盖本地记录。");return;}
-    if(cloud_position_ready){
-        t.book_revision=folio_weread_cache_revision(book_path);
-        if(!t.book_revision){fail("无法核对本地正文，请检查 TF 卡。");return;}
-        t.position=position;t.percent=cloud.percent;
-    }
-    if(cloud.has_reading_time){
-        t.cloud_valid=true;t.cloud_seconds=cloud.reading_seconds;t.cloud_updated_at=cloud.update_time;
-    }
+    folio_weread_bookmark_t t{};
+    if(!load_bookmark(&t,true)){fail("阅读记录属于其他账号或已损坏，未覆盖本地记录。");return;}
+    t.book_revision=folio_weread_cache_revision(book_path);
+    if(!t.book_revision){fail("无法核对本地正文，请检查 TF 卡。");return;}
+    t.position=position;t.percent=cloud.percent;
     {
         StorageLock lock;
-        if(!lock.held || !folio_weread_time_save(book_path,&t)){fail("云端阅读记录未能保存，请检查 TF 卡。");return;}
-    }
-    if(!cloud_position_ready){
-        time_status();publish(FOLIO_WR_SYNC,"已下载云端累计时长；阅读位置无法精确定位，已保留本机位置。");return;
+        if(!lock.held || !folio_weread_bookmark_save(book_path,&t)){fail("云端阅读记录未能保存，请检查 TF 卡。");return;}
     }
     portENTER_CRITICAL(&status_mux);copy(open_path,book_path);open_byte=position;portEXIT_CRITICAL(&status_mux);
-    publish(FOLIO_WR_BOOK,cloud.has_reading_time?"已下载云端位置和累计时长，即将继续阅读。":"已下载云端位置；服务器未提供累计时长。");
+    publish(FOLIO_WR_BOOK,"已下载云端位置，即将继续阅读。");
 }
-// Confirm a chunk from one readback. A missing or delayed acknowledgement
-// leaves it in the uncertain ledger and ends the upload.
-static bool verify_time_credit(const Chapter& chapter, folio_weread_time_t& t, Error& error) {
-    const uint32_t before=cloud.reading_seconds;
-    const bool from_record=cloud.time_from_record;
-    Progress latest;
-    if(cancelled(nullptr) || !client.FetchProgress(active_book.id,&latest,&error))return false;
-    if(!latest.has_offset || latest.chapter_uid!=chapter.uid || latest.chapter_offset!=local_anchor.offset_utf16){
-        error.code=ErrorCode::Conflict;
-        copy(error.message,"云端位置已变化，本段时长结果未知，请重新核对。");
-        return false;
-    }
-    cloud=std::move(latest);
-    show_uploaded_position(chapter);
-    if(!cloud.has_reading_time || cloud.time_from_record!=from_record)return false;
-    t.cloud_valid=true;
-    t.cloud_seconds=cloud.reading_seconds;
-    t.cloud_updated_at=cloud.update_time;
-    return (uint64_t)before+t.inflight==t.cloud_seconds;
-}
-static void upload_time(const Chapter& chapter, folio_weread_time_t& t, bool all_chunks) {
-    if(!prepare_time_upload(chapter))return;
-    if(!cloud.has_reading_time){
-        time_status();publish(FOLIO_WR_SYNC,"进度已核对。云端暂未返回本书时长，待提交秒数已保留。");return;
-    }
-    const int64_t deadline=esp_timer_get_time()+INT64_C(60000000);
-    uint64_t verified=0;
-    while(t.pending && !cancelled(nullptr) && esp_timer_get_time()<deadline){
-        char progress[144];
-        snprintf(progress,sizeof(progress),"进度已核对。已确认 %llu 秒，正在提交 %u 秒。",
-            (unsigned long long)verified,(unsigned)std::min<uint64_t>(t.pending,300));
-        publish(FOLIO_WR_WORK,progress,true);
-        {
-            StorageLock lock;
-            if(!lock.held || !folio_weread_time_begin(book_path,&t)){fail("新增时长未能安全保存，已停止上传。");return;}
-        }
-        const uint32_t seconds=t.inflight;
-        Error error;
-        Submission result=client.SubmitReadingTime(active_book.id,chapter,local_anchor.offset_utf16,local_percent,seconds,&error);
-        if(result==Submission::Confirmed && !verify_time_credit(chapter,t,error))result=Submission::Unknown;
-        const bool paused=pause_reason(error)!=AccessPause::None;
-        if(paused)fail(error);
-        const folio_wr_time_result_t outcome=result==Submission::Confirmed?FOLIO_WR_TIME_ACCEPTED:
-            result==Submission::Rejected?FOLIO_WR_TIME_REJECTED:FOLIO_WR_TIME_UNKNOWN;
-        {
-            StorageLock lock;
-            if(!lock.held || !folio_weread_time_finish(book_path,&t,outcome)){
-                if(!paused)fail("请求结果未能写回 TF 卡，本段时长已隔离，请勿重复上传。");
-                return;
-            }
-        }
-        if(paused)return;
-        if(result!=Submission::Confirmed){
-            time_status();
-            if(error.code==ErrorCode::Conflict)fail(error);
-            else if(result==Submission::Rejected)publish(FOLIO_WR_SYNC,error.message);
-            else {
-                char message[160];
-                snprintf(message,sizeof(message),"进度已核对。%u 秒未确认，已停止重发。待提交 %llu 秒。",
-                    (unsigned)seconds,(unsigned long long)t.pending);
-                publish(FOLIO_WR_SYNC,message);
-            }
-            return;
-        }
-        verified+=seconds;
-        if(!all_chunks)break;
-    }
-    char message[160];
-    if(verified)snprintf(message,sizeof(message),"已核对本书云端累计增加 %llu 秒，待提交 %llu 秒。",
-        (unsigned long long)verified,(unsigned long long)t.pending);
-    else copy(message,"本次未提交时长，待提交记录已保留。");
-    time_status();publish(FOLIO_WR_SYNC,message);
-}
-static void upload(bool time, bool combined=false) {
+static void upload_position() {
     bool valid;portENTER_CRITICAL(&status_mux);valid=status.sync_local;portEXIT_CRITICAL(&status_mux);
     if(!valid || selected==SIZE_MAX || !connected())return;
-    work(time?"正在核对本书云端进度与时长":"正在上传本机位置并读回核对");
-    folio_weread_time_t t;Error error;
-    if(!load_time(&t,true)){fail("记录损坏或属于其他账号，已停止上传。");return;}
-    const char* no_time=t.enabled?"本书没有待提交的新增时长。":"本书时长记录已关闭。";
-    if(time && !combined && (!t.enabled || !t.pending)){time_status();publish(FOLIO_WR_SYNC,no_time);return;}
+    work("正在上传本机位置并读回核对");
+    folio_weread_bookmark_t t;Error error;
+    if(!load_bookmark(&t,true)){fail("记录损坏或属于其他账号，已停止上传。");return;}
     if(t.book_revision!=folio_weread_cache_revision(book_path)){fail("正文版本已变化，请重新下载并核对。");return;}
     if(!verify_source(local_anchor,&error)){if(error.code!=ErrorCode::None)fail(error);else fail("正文版本已变化，请重新下载并核对。");return;}
     const Chapter* chapter=find_chapter(local_anchor.chapter_uid);if(!chapter){fail("未找到对应章节。");return;}
-    if(time && t.enabled && t.pending){upload_time(*chapter,t,combined);return;}
     Progress readback;
     Submission result=client.WritePosition(active_book.id,*chapter,local_anchor.offset_utf16,local_percent,&readback,&error,&cloud);
     if(result==Submission::Confirmed){
         cloud=std::move(readback);
         show_uploaded_position(*chapter);
-        char message[160]="已读回微信读书位置，与本机一致。";
-        if(combined)snprintf(message,sizeof(message),"已核对进度。%s",no_time);
-        time_status();publish(FOLIO_WR_SYNC,message);
+        publish(FOLIO_WR_SYNC,"已读回微信读书位置，与本机一致。");
     }else if(pause_reason(error)!=AccessPause::None)fail(error);
     else if(result==Submission::Unknown)book_page(0,"位置提交结果未知，请重新查询后再决定。");
     else if(error.code==ErrorCode::Conflict)fail(error);
     else book_page(0,error.message);
-}
-static void upload_sync() {
-    upload(true,true);
-}
-static void enable_time(bool enabled) {
-    folio_weread_time_t t;
-    if(!load_time(&t,true)){fail("记录损坏或属于其他账号，不能改变时长同步设置。");return;}
-    StorageLock lock;t.enabled=enabled;
-    if(!lock.held || !folio_weread_time_save(book_path,&t)){fail("时长设置未保存，请检查 TF 卡。");return;}
-    time_status();publish(FOLIO_WR_SYNC,enabled?"已开启：仅记录今后的有效阅读，提交仍需手动确认。":"已关闭新增时长记录；已有待提交记录仍保留。");
 }
 static void execute(const Command& command) {
     if (access_pause != AccessPause::None) {
@@ -953,6 +851,12 @@ static void execute(const Command& command) {
         if (retry_after_utc && std::time(nullptr) < retry_after_utc) {
             publish(FOLIO_WR_PAUSED,"平台指定的等待时间尚未结束。请稍后手动恢复。");
             return;
+        }
+        // A server-rejected session must not be resurrected if the next QR is
+        // cancelled or power is lost between clearing the pause and confirmation.
+        if (access_pause == AccessPause::Expired) {
+            if (!EraseSession()) { publish(FOLIO_WR_PAUSED,"失效登录未能清除，账号访问仍已暂停。"); return; }
+            client.Logout();
         }
         if (!SaveAccessPause(AccessPause::None, 0)) {
             publish(FOLIO_WR_PAUSED,"无法保存恢复状态，账号访问仍已暂停。");
@@ -1002,11 +906,7 @@ static void execute(const Command& command) {
             break;
         case FOLIO_WR_CHECK_SYNC:check_sync();break;
         case FOLIO_WR_USE_CLOUD:use_cloud();break;
-        case FOLIO_WR_UPLOAD_POSITION:upload(false);break;
-        case FOLIO_WR_ENABLE_TIME:enable_time(true);break;
-        case FOLIO_WR_DISABLE_TIME:enable_time(false);break;
-        case FOLIO_WR_UPLOAD_TIME:upload(true);break;
-        case FOLIO_WR_UPLOAD_SYNC:upload_sync();break;
+        case FOLIO_WR_UPLOAD_POSITION:upload_position();break;
         case FOLIO_WR_LOGOUT:
             if(!EraseSession()){fail("退出未完成，登录记录未能清除，请重试。");break;}
             session_loaded=true;login_required=false;shelf_cached=false;requested_sync_path[0]=0;client.Logout();reset_shelf();chapters.clear();chapters_book.clear();chapters_owner.clear();selected=SIZE_MAX;book_path[0]=0;
@@ -1142,12 +1042,12 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
     if(!worker_alive || stopping || !commands)return false;
     portENTER_CRITICAL(&status_mux);bool paused=status.state==FOLIO_WR_PAUSED;portEXIT_CRITICAL(&status_mux);
     if(paused && action!=FOLIO_WR_RESUME)return false;
-    if(action==FOLIO_WR_RELOGIN){relogin_requested=true;return true;}
+    if(action==FOLIO_WR_RELOGIN || action==FOLIO_WR_NEW_QR){relogin_requested=true;return true;}
     bool busy;portENTER_CRITICAL(&status_mux);busy=status.busy;portEXIT_CRITICAL(&status_mux);if(busy)return false;
     Command command{action,index,{0}};copy(command.value,value);
     portENTER_CRITICAL(&status_mux);status.busy=true;
     if(action==FOLIO_WR_DOWNLOAD_CHAPTER || action==FOLIO_WR_DOWNLOAD_ALL || action==FOLIO_WR_RETRY_DOWNLOAD)copy(status.message,"正在准备下载，可返回取消");
-    if(action==FOLIO_WR_UPLOAD_SYNC || action==FOLIO_WR_UPLOAD_TIME){
+    if(action==FOLIO_WR_UPLOAD_POSITION){
         status.completed=status.total=0;
         copy(status.message,"正在核对本机和微信读书进度");
     }
@@ -1158,13 +1058,13 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
 extern "C" bool folio_weread_flush(void) {
     if(record_error)return false;
     if(!record_loaded || !record_dirty)return true;
-    StorageLock lock;if(!lock.held || !folio_weread_time_save(record_path,&record))return false;
+    StorageLock lock;if(!lock.held || !folio_weread_bookmark_save(record_path,&record))return false;
     record_dirty=false;return true;
 }
 extern "C" void folio_weread_forget_card(void) {
     record_path[0]=0;
     record={};
-    record_loaded=record_dirty=record_error=record_owner_matches=false;
+    record_loaded=record_dirty=record_error=false;
     portENTER_CRITICAL(&status_mux);
     open_path[0]=status.local_path[0]=0;
     portEXIT_CRITICAL(&status_mux);
@@ -1191,17 +1091,7 @@ static bool missing_sync_cache(const char* path) {
     }
     return false;
 }
-static bool reader_matches_owner(const folio_weread_time_t& time) {
-    if(!time.enabled)return false;
-    uint8_t digest[32];
-    if(client.LoggedIn())return owner_digest(digest) && !memcmp(time.owner,digest,sizeof(digest));
-    if(session_loaded)return false;
-    // Opening a local book can precede the first network service start after boot.
-    Session saved;
-    return LoadSession(&saved)==SessionLoad::Loaded && account_digest(saved.vid,digest) &&
-        !memcmp(time.owner,digest,sizeof(digest));
-}
-extern "C" void folio_weread_record(const char* path,uint32_t byte,uint32_t percent,uint32_t seconds) {
+extern "C" void folio_weread_record(const char* path,uint32_t byte,uint32_t percent) {
     if(worker_alive || !path)return;
     const char* source=path;
     char stable[256];if(folio_wr_identity(path,stable,sizeof(stable)))path=stable;
@@ -1210,12 +1100,11 @@ extern "C" void folio_weread_record(const char* path,uint32_t byte,uint32_t perc
         if(!folio_weread_flush())return;
         StorageLock lock;if(!lock.held)return;
         if(strcmp(source,path) && missing_sync_cache(path))return;
-        copy(record_path,path);record_loaded=folio_weread_time_load(path,&record);record_error=!record_loaded;
+        copy(record_path,path);record_loaded=folio_weread_bookmark_load(path,&record);record_error=!record_loaded;
         if(!record_loaded)return;
         uint64_t revision=folio_weread_cache_revision(path);
         record_dirty=revision!=record.book_revision;
         record.book_revision=revision;
-        record_owner_matches=reader_matches_owner(record);
     }
     if(!record_loaded)return;
     percent=std::min<uint32_t>(percent,100);
@@ -1225,10 +1114,7 @@ extern "C" void folio_weread_record(const char* path,uint32_t byte,uint32_t perc
         record.book_revision=folio_weread_cache_revision(path);
         if(record.book_revision)record_dirty=true;
     }
-    if(seconds && record_owner_matches){
-        folio_weread_time_add(&record,seconds);
-        record_dirty=true;
-    }
+
 }
 extern "C" bool folio_weread_take_open(char* path,size_t cap,uint32_t* position) {
     if(!path || !cap || !position)return false;
@@ -1238,7 +1124,7 @@ extern "C" bool folio_weread_take_open(char* path,size_t cap,uint32_t* position)
 }
 extern "C" bool folio_weread_local_position(const char* path,uint32_t* position) {
     if(!path || !position)return false;
-    StorageLock lock;folio_weread_time_t t{};
-    if(!lock.held || !folio_weread_time_load(path,&t) || !t.book_revision || t.book_revision!=folio_weread_cache_revision(path))return false;
+    StorageLock lock;folio_weread_bookmark_t t{};
+    if(!lock.held || !folio_weread_bookmark_load(path,&t) || !t.book_revision || t.book_revision!=folio_weread_cache_revision(path))return false;
     *position=t.position;return true;
 }
