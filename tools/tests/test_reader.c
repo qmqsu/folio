@@ -27,7 +27,7 @@ static unsigned underline_pixels;
 static int underline_min_x,underline_max_x;
 void epd_draw_pixel(int x,int y,uint8_t color,uint8_t* frame) {
     (void)frame;assert(x>=0 && x<screen_width && y>=0 && y<screen_height);
-    assert(color==0xB0 || color==0x80 || color==0x40);
+    assert(color==0x00 || color==0xB0 || color==0x80 || color==0x40);
     if(!underline_pixels || x<underline_min_x)underline_min_x=x;
     if(!underline_pixels || x>underline_max_x)underline_max_x=x;
     ++underline_pixels;
@@ -50,6 +50,24 @@ void folio_epub_free(folio_epub_t* epub) { free(epub->chapters); memset(epub, 0,
 
 // Access internal layout for geometry and transactional-failure assertions.
 #include "../../main/book/folio_reader.c"
+bool folio_font_set_size(folio_font_t* font, int pixel_height) { font->height = pixel_height; return true; }
+int folio_font_draw_utf8(folio_font_t* font, uint8_t* frame, int x, int baseline, const char* text, uint8_t color) {
+    (void)color; (void)frame;
+    int drawn = 0;
+    while (*text) {
+        const char* next = text;
+        uint32_t cp = folio_utf8_next(&next);
+        folio_font_draw_glyph(font, NULL, x, baseline, cp);
+        x += folio_font_advance(font, cp, 0);
+        text = next; ++drawn;
+    }
+    return drawn;
+}
+bool folio_epub_note_text(const char* text_path, const char* key, char* out, size_t cap) {
+    (void)text_path; (void)key;
+    if (out && cap) out[0] = 0;
+    return false;
+}
 
 static folio_book_t write_book(const char* filename, const void* data, size_t length) {
     folio_book_t book = {0};
@@ -375,8 +393,11 @@ static void test_empty_frontmatter_boundary(void) {
     assert(folio_reader_page_total(reader, true) == 1);
     assert(folio_reader_next(reader));
     assert(folio_reader_current_chapter(reader) == 3);
-    assert(reader->page->lines[0].heading && !reader->page->lines[1].heading && !reader->page->title_index);
-    assert(reader->page->placements[reader->page->lines[1].first].baseline-reader->page->placements[0].baseline>folio_font_line_height(reader->font));
+    // The numbered chapter opener replaces its duplicate source heading.
+    assert(reader->page->title_index == 4);
+    assert(!reader->page->lines[0].heading);
+    assert(reader->page->placements[0].codepoint == 0x6b63); // 正
+    assert(reader->page->placements[0].baseline > TOP_MARGIN + folio_font_line_height(reader->font));
     assert(folio_reader_page_number(reader) == 2);
     assert(folio_reader_chapter_page_number(reader) == 1);
     assert(!folio_reader_next(reader));

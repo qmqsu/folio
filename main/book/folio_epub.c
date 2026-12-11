@@ -50,6 +50,17 @@ typedef struct string_block {
     char bytes[4096];
 } string_block_t;
 
+#define FOLIO_NOTE_TEXT_CAP 4096u
+#define FOLIO_NOTE_LIMIT 256u
+#define FOLIO_NOTE_REFS 24u
+#define NOTE_MAGIC 0x544F4E46u /* "FNOT" */
+typedef struct note_node_t {
+    struct note_node_t* next;
+    uint64_t key;
+    uint16_t length;
+    char text[];
+} note_node_t;
+
 typedef struct {
     folio_zip_t zip;
     string_block_t* strings;
@@ -70,6 +81,9 @@ typedef struct {
     bool pending_space, line_start, last_newline;
     int manifest_depth, spine_depth, metadata_depth, title_depth, layout_depth;
     char layout[32];
+    note_node_t* notes;
+    size_t note_count;
+    char* note_buffer;
 } epub_context_t;
 
 static bool failure(epub_context_t* context, const char* message) {
@@ -93,6 +107,35 @@ static const char* save_string(epub_context_t* book, const char* value) {
     char* copy = block->bytes + block->used;
     memcpy(copy, value, bytes); block->used += bytes;
     return copy;
+}
+static uint64_t note_key_bytes(const char* text, size_t length) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < length; ++i) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+static void note_hex(char out[17], uint64_t key) {
+    snprintf(out, 17, "%016llx", (unsigned long long)key);
+}
+/* Footnote targets are captured once; text beyond the cap is truncated on a
+ * UTF-8 boundary by folio_xml_append, and the popup paginates what remains. */
+static void note_add(epub_context_t* book, uint64_t key, const char* text) {
+    if (!book || !text || !*text || book->note_count >= FOLIO_NOTE_LIMIT) return;
+    const char* start = text;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') ++start;
+    size_t length = strlen(start);
+    while (length && (start[length - 1] == ' ' || start[length - 1] == '\t' ||
+                      start[length - 1] == '\r' || start[length - 1] == '\n')) --length;
+    if (!length) return;
+    for (const note_node_t* old = book->notes; old; old = old->next) if (old->key == key) return;
+    if (length > FOLIO_NOTE_TEXT_CAP - 1) length = FOLIO_NOTE_TEXT_CAP - 1;
+    note_node_t* node = folio_epub_alloc(sizeof(*node) + length + 1);
+    if (!node) return;
+    node->key = key; node->length = (uint16_t)length;
+    memcpy(node->text, start, length); node->text[length] = 0;
+    node->next = book->notes; book->notes = node; ++book->note_count;
 }
 static manifest_item_t* manifest_at(epub_context_t* book, size_t i) {
     return &book->items[i / EPUB_INDEX_BLOCK][i % EPUB_INDEX_BLOCK];
@@ -468,7 +511,67 @@ typedef struct {
     int body_depth, skip_depth, heading_depth;
     bool body_found;
     char heading[FOLIO_EPUB_TITLE_CAP];
+    int note_depth, capture_depth;
+    char note_key[17];
+    uint64_t capture_key;
+    uint64_t refs[FOLIO_NOTE_REFS];
+    size_t ref_count;
 } body_context_t;
+
+/* Illustrations inside an EPUB are addressed by the raw src of an <img>.
+ * Generic books use member paths relative to the chapter (for example
+ * ../Images/cover.jpg) or an archive-root path; only Folio's own exports use
+ * the img-<key> form. Both resolve to a 16-hex presentation key so the reader
+ * can ask for the bytes later without keeping the source document in memory. */
+static uint64_t image_key(const char* member) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char* p = (const unsigned char*)member; *p; ++p) {
+        hash ^= *p; hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+static bool image_suffix(const char* name) {
+    static const char* const exts[] = {".png", ".jpg", ".jpeg"};
+    size_t n = strlen(name);
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
+        size_t m = strlen(exts[i]);
+        if (n < m) continue;
+        size_t at = n - m, same = 1;
+        for (size_t j = 0; j < m; ++j) {
+            char c = name[at + j];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != exts[i][j]) { same = 0; break; }
+        }
+        if (same) return true;
+    }
+    return false;
+}
+static const folio_zip_entry_t* image_entry(const folio_zip_t* zip, const char* name) {
+    const folio_zip_entry_t* found = folio_zip_find(zip, name);
+    if (found) return found;
+    /* Some producers change the case of a directory name between the manifest
+       and the chapter; a case-insensitive member match is still unambiguous. */
+    for (size_t i = 0; i < zip->count; ++i) {
+        const folio_zip_entry_t* entry = &zip->entries[i];
+        if (!image_suffix(entry->name)) continue;
+        const char* a = entry->name, *b = name;
+        while (*a && *b) {
+            char ca = *a++, cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+            if (ca != cb) break;
+        }
+        if (!*a && !*b) return entry;
+    }
+    return NULL;
+}
+static bool emit_image(epub_context_t* book, const folio_zip_entry_t* entry) {
+    char key[17];
+    snprintf(key, sizeof(key), "%016llx", (unsigned long long)image_key(entry->name));
+    if (!newline(book) || !write_bytes(book, "\x1e", 1) || !write_bytes(book, key, 16)) return false;
+    book->line_start = false; book->last_newline = false;
+    return newline(book);
+}
 
 static bool body_token(void* userdata, const folio_xml_token_t* token) {
     body_context_t* parser = userdata;
@@ -497,18 +600,53 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
                 }
             }
         }
+        /* A note target is captured when its id was referenced above. */
+        if (parser->capture_depth < 0 && has_id && parser->ref_count) {
+            uint64_t key = note_key_bytes(id, strlen(id));
+            for (size_t i = 0; i < parser->ref_count; ++i) if (parser->refs[i] == key) {
+                if (!book->note_buffer) book->note_buffer = folio_epub_alloc(FOLIO_NOTE_TEXT_CAP);
+                if (!book->note_buffer) return false;
+                book->note_buffer[0] = 0;
+                parser->capture_depth = (int)token->depth;
+                parser->capture_key = key;
+                break;
+            }
+        }
+        /* Same-document <a href="#frag"> is a footnote/annotation reference. */
+        if (folio_xml_name(token->name, "a") && parser->capture_depth < 0 && parser->note_depth < 0) {
+            char href[256];
+            if (folio_xml_attr(token, "href", href, sizeof(href)) && href[0] == '#' && href[1]) {
+                uint64_t key = note_key_bytes(href + 1, strlen(href + 1));
+                if (parser->ref_count < FOLIO_NOTE_REFS) parser->refs[parser->ref_count++] = key;
+                char hex[17]; note_hex(hex, key);
+                if (!write_bytes(book, "\x1f", 1) || !write_bytes(book, hex, 16)) return false;
+                parser->note_depth = (int)token->depth;
+                memcpy(parser->note_key, hex, 17);
+                book->line_start = false; book->last_newline = false;
+            }
+        }
         if (!parser->heading[0] && parser->heading_depth < 0 &&
             (folio_xml_name(token->name, "h1") || folio_xml_name(token->name, "h2") || folio_xml_name(token->name, "h3"))) {
             parser->heading_depth = (int)token->depth;
         }
         if (folio_xml_name(token->name, "img")) {
             char src[32];
+            /* Folio's own WeRead export embeds images at the OEBPS root. */
             if(folio_xml_attr(token,"src",src,sizeof(src)) && !strncmp(src,"img-",4) &&
                strspn(src+4,"0123456789abcdef")==16 && (!strcmp(src+20,".png") || !strcmp(src+20,".jpg"))){
                 char member[48];snprintf(member,sizeof(member),"OEBPS/%s",src);
                 if(folio_zip_find(&book->zip,member)){
                     if(!newline(book) || !write_bytes(book,"\x1e",1) || !write_bytes(book,src+4,16))return false;
                     book->line_start=false;book->last_newline=false;return newline(book);
+                }
+            }
+            /* Every other EPUB keeps the original src relative to its chapter. */
+            char full_src[256];
+            if(folio_xml_attr(token,"src",full_src,sizeof(full_src))){
+                char member[512];
+                if(resolve_path(parser->item->path,full_src,member,NULL)){
+                    const folio_zip_entry_t* entry=image_entry(&book->zip,member);
+                    if(entry && entry->size>8 && entry->size<=EPUB_COVER_LIMIT)return emit_image(book,entry);
                 }
             }
             if (!newline(book) || !write_bytes(book, "[图片]", strlen("[图片]"))) return false;
@@ -522,8 +660,18 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
     } else if (token->kind == FOLIO_XML_TEXT) {
         if (parser->body_depth < 0 || parser->skip_depth >= 0) return true;
         if (parser->heading_depth >= 0 && !folio_xml_append(token->text, token->literal, parser->heading, sizeof(parser->heading))) return false;
+        if (parser->capture_depth >= 0 && book->note_buffer)
+            (void)folio_xml_append(token->text, token->literal, book->note_buffer, FOLIO_NOTE_TEXT_CAP);
         return folio_xml_emit(token->text, token->literal, text_codepoint, book);
     } else if (token->kind == FOLIO_XML_END) {
+        if (parser->capture_depth == (int)token->depth) {
+            note_add(book, parser->capture_key, book->note_buffer ? book->note_buffer : "");
+            parser->capture_depth = -1;
+        }
+        if (parser->note_depth == (int)token->depth) {
+            if (!write_bytes(book, "\x1c", 1)) return false;
+            parser->note_depth = -1;
+        }
         if ((int)token->depth == parser->skip_depth) { parser->skip_depth = -1; return true; }
         if (parser->skip_depth >= 0 || parser->body_depth < 0) return true;
         if (block_tag(token->name) && !newline(book)) return false;
@@ -548,7 +696,9 @@ static bool existing_cache_matches(const char* path, uint32_t length, uint32_t c
     fclose(file); return okay;
 }
 
-// Cache only fixed-size metadata; all filesystem paths are derived from the source.
+/* Cache only fixed-size metadata; all filesystem paths are derived from the
+ * source. Bump this magic whenever the text converter changes meaning: an old
+ * index must not keep serving text produced by an older layout or image rule. */
 typedef struct {
     uint32_t magic, source_crc, source_size, text_size, text_crc, count;
     char title[FOLIO_EPUB_TITLE_CAP];
@@ -592,7 +742,7 @@ static bool load_contents(const char* index_path, const folio_zip_t* zip, folio_
     if (!index) return false;
     contents_header_t h;
     uint32_t expected_crc;
-    bool okay = fread(&h, sizeof(h), 1, index) == 1 && h.magic == 0x31434f54 &&
+    bool okay = fread(&h, sizeof(h), 1, index) == 1 && h.magic == 0x33434f54 &&
         h.source_crc == zip->source_crc && h.source_size == zip->source_size &&
         h.count <= EPUB_TOC_LIMIT && h.text_size > 0 && h.text_size <= EPUB_TEXT_LIMIT &&
         memchr(h.title, 0, sizeof(h.title)) != NULL;
@@ -624,7 +774,7 @@ static bool load_contents(const char* index_path, const folio_zip_t* zip, folio_
 }
 
 static void save_contents(const char* path, const epub_context_t* book, const folio_epub_t* result) {
-    contents_header_t h = { .magic = 0x31434f54, .source_crc = book->zip.source_crc,
+    contents_header_t h = { .magic = 0x33434f54, .source_crc = book->zip.source_crc,
         .source_size = book->zip.source_size, .text_size = book->written,
         .text_crc = book->text_crc, .count = (uint32_t)result->chapter_count };
     memcpy(h.title, result->title, sizeof(h.title));
@@ -992,7 +1142,80 @@ uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size) 
         if(entry && entry->compressed<=EPUB_COVER_LIMIT && entry->size<=EPUB_COVER_LIMIT)
             data=folio_zip_read(&zip,entry,EPUB_COVER_LIMIT,size,error,sizeof(error));
     }
+    /* A generic EPUB names its images itself; the key is a hash of the member. */
+    for(size_t i=0;i<zip.count && !data;++i){
+        const folio_zip_entry_t* entry=&zip.entries[i];
+        if(!image_suffix(entry->name))continue;
+        char candidate[17];
+        snprintf(candidate,sizeof(candidate),"%016llx",(unsigned long long)image_key(entry->name));
+        if(strcmp(candidate,key))continue;
+        if(entry->compressed<=EPUB_COVER_LIMIT && entry->size<=EPUB_COVER_LIMIT)
+            data=folio_zip_read(&zip,entry,EPUB_COVER_LIMIT,size,error,sizeof(error));
+        break;
+    }
     folio_zip_close(&zip);return data;
+}
+/* Sidecar layout: magic+count, then key/length/text records. It lives beside
+ * the text cache, so a source change (new text cache name) discards it. */
+static bool notes_save(epub_context_t* book, const char* text_path) {
+    char path[300], temp[316];
+    int n = snprintf(path, sizeof(path), "%s.notes", text_path);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    n = snprintf(temp, sizeof(temp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(temp)) return false;
+    if (!book->notes) { (void)remove(path); return true; }
+    FILE* file = fopen(temp, "wb");
+    if (!file) return false;
+    struct { uint32_t magic, count; } header = {NOTE_MAGIC, (uint32_t)book->note_count};
+    bool okay = fwrite(&header, sizeof(header), 1, file) == 1;
+    for (note_node_t* node = book->notes; okay && node; node = node->next) {
+        uint64_t key = node->key;
+        uint32_t length = node->length;
+        okay = fwrite(&key, sizeof(key), 1, file) == 1 &&
+               fwrite(&length, sizeof(length), 1, file) == 1 &&
+               fwrite(node->text, 1, length, file) == length;
+    }
+    if (fclose(file)) okay = false;
+    if (!okay) { (void)remove(temp); return false; }
+    (void)remove(path);
+    if (rename(temp, path)) { (void)remove(temp); return false; }
+    return true;
+}
+bool folio_epub_note_text(const char* text_path, const char* key, char* out, size_t cap) {
+    if (!text_path || !key || strlen(key) != 16 || !out || cap < 2) return false;
+    uint64_t want = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        char c = key[i];
+        unsigned digit = c >= '0' && c <= '9' ? (unsigned)(c - '0') :
+                         c >= 'a' && c <= 'f' ? (unsigned)(c - 'a' + 10) : 99;
+        if (digit > 15) return false;
+        want = (want << 4) | digit;
+    }
+    char path[300];
+    int n = snprintf(path, sizeof(path), "%s.notes", text_path);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    struct { uint32_t magic, count; } header;
+    bool okay = fread(&header, sizeof(header), 1, file) == 1 && header.magic == NOTE_MAGIC;
+    bool found = false;
+    for (uint32_t i = 0; okay && !found && i < header.count; ++i) {
+        uint64_t record_key;
+        uint32_t length;
+        if (fread(&record_key, sizeof(record_key), 1, file) != 1 ||
+            fread(&length, sizeof(length), 1, file) != 1 || length >= FOLIO_NOTE_TEXT_CAP) { okay = false; break; }
+        if (record_key == want) {
+            size_t take = length < cap - 1 ? length : cap - 1;
+            okay = fread(out, 1, take, file) == take;
+            out[take] = 0;
+            found = okay && take > 0;
+        } else if (fseek(file, (long)length, SEEK_CUR)) {
+            okay = false;
+        }
+    }
+    if (fclose(file)) okay = false;
+    if (!found) out[0] = 0;
+    return found;
 }
 bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, size_t error_cap) {
     if (result == NULL || path == NULL) return false;
@@ -1068,8 +1291,11 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
         for (size_t j = 0; j < book->nav_count; ++j) {
             if (strcmp(nav_at(book, j)->path, item->path) == 0) { nav_at(book, j)->offset = item->offset; ++matching; }
         }
-        body_context_t parser = {.book = book, .item = item, .body_depth = -1, .skip_depth = -1, .heading_depth = -1};
+        body_context_t parser = {.book = book, .item = item, .body_depth = -1, .skip_depth = -1, .heading_depth = -1,
+                                 .note_depth = -1, .capture_depth = -1};
         if (!parse_resource(book, item->path, body_token, &parser) || !parser.body_found) goto cleanup;
+        if (parser.capture_depth >= 0) note_add(book, parser.capture_key, book->note_buffer ? book->note_buffer : "");
+        if (parser.note_depth >= 0 && !write_bytes(book, "\x1c", 1)) goto cleanup;
         if (matching == 0) {
             navigation_item_t* nav = add_navigation(book, "", item->path);
             if (nav == NULL) goto cleanup;
@@ -1110,6 +1336,7 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
         if (rename(temporary, result->text_path) != 0) { failure(book, "Cannot commit EPUB text cache"); goto cleanup; }
     }
     temporary[0] = '\0';
+    (void)notes_save(book, result->text_path);
     save_contents(index_path, book, result);
     okay = true;
 cleanup:
@@ -1118,6 +1345,8 @@ cleanup:
     if (book->output != NULL) fclose(book->output);
     if (temporary[0]) (void)remove(temporary);
     folio_zip_close(&book->zip);
+    while (book->notes) { note_node_t* next = book->notes->next; free(book->notes); book->notes = next; }
+    free(book->note_buffer);
     free_index(book); free(book->spine);
     if (!okay) {
         folio_epub_free(result);

@@ -607,10 +607,94 @@ static void draw_reader_body(folio_reader_t* reader,const char* book) {
     const char* key=folio_reader_image_key(reader);
     if(!key){folio_reader_draw(reader,fb());return;}
     int m=s_settings.margin;EpdRect area={m,48,width()-2*m,height()-120};
-    if(folio_weread_image_file(book,key,path,sizeof(path)) && folio_cover_draw_image(path,fb(),area))return;
+    if(folio_weread_image_file(book,key,path,sizeof(path)) && folio_cover_draw_image_fit(path,fb(),area))return;
     size_t size=0;uint8_t* bytes=folio_epub_illustration(book,key,&size);
-    bool drawn=folio_cover_draw_bytes(bytes,size,fb(),area);free(bytes);
+    bool drawn=folio_cover_draw_bytes_fit(bytes,size,fb(),area);free(bytes);
     if(!drawn)centered_in(area,28,MUTED,"插图暂不可用，可重新下载本章");
+}
+/* Inline annotation popup. The page stays visible around a paper panel; the
+ * note body is paginated by measured lines, taps on either half flip pages and
+ * a tap outside closes it. */
+#define NOTE_LINE_CAP 512
+static EpdRect note_panel_rect(void) { return (EpdRect){32, 72, width() - 64, height() - 144}; }
+static void note_layout(void) {
+    s_note_line_count = 0; s_note_pages = 1; s_note_page = 0;
+    if (!s_font || !s_note_text[0]) return;
+    (void)folio_font_set_size(s_font, 30);
+    EpdRect box = note_panel_rect();
+    int max = box.width - 56, used = 0;
+    const char* p = s_note_text;
+    size_t start = 0;
+    while (*p) {
+        const char* at = p;
+        uint32_t cp = folio_utf8_next(&p);
+        if (cp == '\n') {
+            if (s_note_line_count < NOTE_LINE_CAP) s_note_line_start[s_note_line_count++] = (uint16_t)start;
+            start = (size_t)(p - s_note_text); used = 0; continue;
+        }
+        int advance = folio_font_advance(s_font, cp, 0);
+        if (used > 0 && used + advance > max) {
+            if (s_note_line_count < NOTE_LINE_CAP) s_note_line_start[s_note_line_count++] = (uint16_t)start;
+            start = (size_t)(at - s_note_text); used = 0;
+        }
+        used += advance;
+    }
+    if (start < (size_t)(p - s_note_text) && s_note_line_count < NOTE_LINE_CAP)
+        s_note_line_start[s_note_line_count++] = (uint16_t)start;
+    int line_height = folio_font_line_height(s_font) + 8;
+    int per_page = (box.height - 210) / line_height;
+    if (per_page < 1) per_page = 1;
+    s_note_pages = (uint16_t)((s_note_line_count + per_page - 1) / per_page);
+    if (!s_note_pages) s_note_pages = 1;
+}
+static bool note_open(const char* key) {
+    if (!s_reader || !key || !key[0]) return false;
+    if (!folio_reader_note_text(s_reader, key, s_note_text, sizeof(s_note_text))) return false;
+    memcpy(s_note_key, key, 17);
+    note_layout();
+    s_note_open = true;
+    return true;
+}
+static void draw_note_popup(void) {
+    EpdRect box = note_panel_rect();
+    epd_fill_rect(box, PAPER, fb());
+    panel(box);
+    (void)folio_font_set_size(s_font, 30);
+    label(box.x + 28, box.y + 58, box.width - 56, 34, INK, "注释");
+    epd_fill_rect((EpdRect){box.x + 24, box.y + 84, box.width - 48, 1}, RULE, fb());
+    int line_height = folio_font_line_height(s_font) + 8;
+    int per_page = (box.height - 210) / line_height;
+    if (per_page < 1) per_page = 1;
+    size_t first = (size_t)s_note_page * (size_t)per_page;
+    int baseline = box.y + 132;
+    for (size_t i = first; i < s_note_line_count && i < first + (size_t)per_page; ++i) {
+        size_t start = s_note_line_start[i];
+        size_t end = (i + 1 < s_note_line_count) ? s_note_line_start[i + 1] : strlen(s_note_text);
+        char line[512];
+        size_t length = end > start ? end - start : 0;
+        if (length >= sizeof(line)) length = sizeof(line) - 1;
+        memcpy(line, s_note_text + start, length); line[length] = 0;
+        while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = 0;
+        if (line[0]) label(box.x + 28, baseline, box.width - 56, 30, INK, line);
+        baseline += line_height;
+    }
+    char footer[96];
+    if (s_note_pages > 1) snprintf(footer, sizeof(footer), "%u / %u　点两侧翻页，点框外关闭",
+        (unsigned)s_note_page + 1, (unsigned)s_note_pages);
+    else snprintf(footer, sizeof(footer), "点框外关闭");
+    label(box.x + 28, box.y + box.height - 42, box.width - 56, 24, MUTED, footer);
+}
+static void note_tap(int x, int y) {
+    EpdRect box = note_panel_rect();
+    if (x < box.x || x >= box.x + box.width || y < box.y || y >= box.y + box.height) {
+        s_note_open = false;
+        show_view(VIEW_READING, false);
+        return;
+    }
+    if (s_note_pages <= 1) return;
+    if (x >= box.x + box.width / 2) s_note_page = (uint16_t)(s_note_page + 1 < s_note_pages ? s_note_page + 1 : 0);
+    else if (s_note_page > 0) --s_note_page;
+    show_view(VIEW_READING, false);
 }
 static void draw_reader_notice(void) {
     if(!s_reader_notice)return;
@@ -632,6 +716,7 @@ static void draw_reader(void) {
     (void)folio_font_set_size(s_font,s_settings.font_size);draw_reader_body(s_reader,s_current_book);
     draw_reader_footer();
     draw_reader_notice();
+    if(s_note_open)draw_note_popup();
 }
 static void refresh_reader_pagination(void) {
     if(s_view!=VIEW_READING || !s_reader || s_reader_cover || s_reader_notice ||
@@ -1015,6 +1100,7 @@ static bool apply_pending_reflow(bool feedback) {
 }
 static void show_view(view_t view,bool full) {
     if(view!=VIEW_READING)s_reader_notice=NULL;
+    if(view!=VIEW_READING)s_note_open=false;
     if(s_reflow_pending && (view==VIEW_READING || view==VIEW_TOOLS || view==VIEW_TOC || view==VIEW_BOOKMARKS) &&
        !apply_pending_reflow(true)) {
         snprintf(s_error,sizeof(s_error),"%s","这次排版调整未能应用，请重试。");

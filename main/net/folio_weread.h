@@ -23,6 +23,10 @@ typedef struct {
     bool running, busy, logged_in, can_read, sync_local, sync_cloud;
     bool login_required;
     uint32_t completed, total;
+    /* Whole-book cache state for the book page: present chapters and whether a
+     * download was interrupted before every chapter was stored. */
+    uint32_t downloaded;
+    bool partial;
     size_t page, count, item_count;
     char query[128];
     char title[128], message[192], qr_url[256], local_path[256];

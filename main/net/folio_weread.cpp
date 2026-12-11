@@ -223,7 +223,7 @@ struct StageTimer {
 };
 static portMUX_TYPE status_mux=portMUX_INITIALIZER_UNLOCKED;
 static folio_weread_status_t status;
-static std::atomic<bool> stopping{false}, worker_alive{false};
+static std::atomic<bool> stopping{false}, worker_alive{false}, finishing{false};
 static std::atomic<TaskHandle_t> worker_task{nullptr};
 static QueueHandle_t commands;
 static Client client(EspTransport, nullptr, SaveSession);
@@ -376,10 +376,16 @@ static void book_page(size_t page,const char* message=nullptr) {
         items[count].cached=present[count];
         copy(items[count].subtitle,items[count].cached?"已下载 · 点击重新下载":"点击下载本章");
     }
+    size_t have=book_path[0]?folio_weread_cache_chapter_count(book_path):0;
+    char default_message[128];
+    if(have&&have<chapters.size())
+        snprintf(default_message,sizeof(default_message),"已下载 %u / %u 章，可继续下载剩余章节。",(unsigned)have,(unsigned)chapters.size());
+    else copy(default_message,"已下载章节可从本地书架打开。");
     portENTER_CRITICAL(&status_mux);status.page=page;status.count=chapters.size();status.item_count=count;
+    status.downloaded=(uint32_t)have;status.partial=have&&have<chapters.size();
     memcpy(status.items,items,sizeof(items));copy(status.title,active_book.title.c_str());
     status.can_read=readable;copy(status.local_path,readable?book_path:"");portEXIT_CRITICAL(&status_mux);
-    publish(FOLIO_WR_BOOK,message?message:"已下载章节可从本地书架打开。");
+    publish(FOLIO_WR_BOOK,message?message:default_message);
 }
 static bool session_loaded;
 static bool persist_login(){
@@ -541,7 +547,11 @@ static bool cover_host(const std::string& url) {
     if(host.empty() || host.size()>253 || host.find_first_of("@:#?\\")!=std::string::npos)return false;
     // WeRead serves covers from its own Tencent COS bucket as well as the QQ image
     // hosts; the allowlist has to cover those or every cover is skipped.
-    const char* domains[]={"qpic.cn","qq.com","qlogo.cn","myqcloud.com","gtimg.cn","weixin.qq.com"};
+    // The wrco/wrepub hosts answer with a redirect to a signed gfp CDN address
+    // on tencent-cloud.com; rejecting that host silently dropped every chapter
+    // illustration. None of these hosts ever receive session cookies.
+    const char* domains[]={"qpic.cn","qq.com","qlogo.cn","myqcloud.com","gtimg.cn","weixin.qq.com",
+                           "tencent-cloud.com","tencent-cloud.net","qcloud.com"};
     for(const char* domain:domains){size_t n=strlen(domain);if(host==domain || (host.size()>n && host[host.size()-n-1]=='.' && host.compare(host.size()-n,n,domain)==0))return true;}
     return false;
 }
@@ -628,7 +638,19 @@ static void download(size_t first,bool all) {
     if(selected==SIZE_MAX || !connected() || chapters.empty())return;
     if(!all && first>=chapters.size())return;
     download_first=first;download_all=all;
-    publish(FOLIO_WR_WORK,"正在准备下载，可返回取消",true);
+    reset_media_state();
+    size_t cached=0;
+    if(all){
+        std::unique_ptr<bool[]> present(new(std::nothrow) bool[chapters.size()]);
+        std::vector<const char*> uids;uids.reserve(chapters.size());
+        for(const auto& chapter:chapters)uids.push_back(chapter.uid.c_str());
+        if(present && folio_weread_cache_presence(book_path,uids.data(),chapters.size(),present.get()))
+            for(size_t i=0;i<chapters.size();++i)if(present[i])++cached;
+    }
+    char prepare_message[128];
+    if(cached)snprintf(prepare_message,sizeof(prepare_message),"继续下载：已完成 %u / %u 章",(unsigned)cached,(unsigned)chapters.size());
+    else copy(prepare_message,"正在准备下载，可返回取消");
+    publish(FOLIO_WR_WORK,prepare_message,true);
     std::vector<folio_weread_chapter_t> toc(chapters.size());
     for(size_t i=0;i<chapters.size();++i){copy(toc[i].uid,chapters[i].uid.c_str());copy(toc[i].title,chapters[i].title.c_str());}
     char error_text[192]{};
@@ -640,7 +662,7 @@ static void download(size_t first,bool all) {
         folio_weread_cache_local_to_cloud(book_path,previous_bookmark.position,&previous,error_text,sizeof(error_text));
     size_t end=all?chapters.size():first+1;if(all)first=0;
     portENTER_CRITICAL(&status_mux);status.completed=0;status.total=(uint32_t)(end-first);portEXIT_CRITICAL(&status_mux);
-    publish(FOLIO_WR_WORK,all?"正在下载整书，可返回取消":"正在下载选中的章节",true);
+    publish(FOLIO_WR_WORK,all?(cached?"继续下载剩余章节，可返回取消":"正在下载整书，可返回取消"):"正在下载选中的章节",true);
     bool okay=true;Error error;
     bool images_complete=true;
     unsigned failed=0;size_t failed_first=0;char first_error[128]{};
@@ -663,12 +685,12 @@ static void download(size_t first,bool all) {
                 if(transient_read_error(error.code) || error.code==ErrorCode::Http ||
                    error.code==ErrorCode::Permission || error.code==ErrorCode::Certificate || error.code==ErrorCode::NoMemory){
                     snprintf(error_text,sizeof(error_text),"第 %u 章：%s",(unsigned)i+1,error.message);
-                    okay=false;break;
+                    download_first=i;okay=false;break;
                 }
                 // One unavailable chapter must not discard the rest of the book:
                 // remember the gap, keep going, and report it after the export.
                 if(!failed){failed_first=i;copy(first_error,error.message);}
-                if(++failed>=kFailedLimit){snprintf(error_text,sizeof(error_text),"第 %u 章：%s",(unsigned)i+1,error.message);okay=false;break;}
+                if(++failed>=kFailedLimit){snprintf(error_text,sizeof(error_text),"第 %u 章：%s",(unsigned)i+1,error.message);download_first=failed_first;okay=false;break;}
                 portENTER_CRITICAL(&status_mux);status.completed=(uint32_t)(i-first+1);++status.revision;portEXIT_CRITICAL(&status_mux);
                 continue;
             }
@@ -679,7 +701,21 @@ static void download(size_t first,bool all) {
         if(access_pause!=AccessPause::None)return;
         portENTER_CRITICAL(&status_mux);status.completed=(uint32_t)(i-first+1);++status.revision;portEXIT_CRITICAL(&status_mux);
     }
-    if(cancelled(nullptr))return;
+    if(cancelled(nullptr)){
+        /* Leaving WeRead during a download must not hide the chapters that are
+           already on the card. Publish them once; the next visit shows the
+           progress and "继续下载" starts from the visible snapshot. */
+        finishing=true;
+        char partial[256],partial_error[192];
+        if(folio_weread_cache_publish(writer.get(),partial,sizeof(partial),partial_error,sizeof(partial_error))){
+            copy(book_path,partial);
+            unsigned have=folio_weread_cache_chapter_count(book_path);
+            portENTER_CRITICAL(&status_mux);status.downloaded=have;
+            status.partial=have&&have<chapters.size();portEXIT_CRITICAL(&status_mux);
+        }
+        finishing=false;
+        return;
+    }
     char published[256];char publish_error[192];
     bool committed;
     {StageTimer phase("publish");committed=folio_weread_cache_publish(writer.get(),published,sizeof(published),publish_error,sizeof(publish_error));}
@@ -695,7 +731,12 @@ static void download(size_t first,bool all) {
     }
     if(!okay){
         if(committed && folio_weread_cache_export(book_path,published,sizeof(published),publish_error,sizeof(publish_error)))copy(book_path,published);
-        publish(FOLIO_WR_DOWNLOAD_ERROR,error_text);return;
+        unsigned have=committed?folio_weread_cache_chapter_count(book_path):0;
+        char stopped[192];
+        snprintf(stopped,sizeof(stopped),"已保存 %u / %u 章。%s。网络或权限恢复后可继续下载。",
+            have,(unsigned)chapters.size(),error_text);
+        portENTER_CRITICAL(&status_mux);status.downloaded=have;status.partial=have&&have<chapters.size();portEXIT_CRITICAL(&status_mux);
+        publish(FOLIO_WR_DOWNLOAD_ERROR,stopped);return;
     }
     if(!committed){publish(FOLIO_WR_DOWNLOAD_ERROR,publish_error);return;}
     publish(FOLIO_WR_WORK,"正在生成 EPUB",true);
@@ -1031,7 +1072,7 @@ extern "C" bool folio_weread_stop(void) {
     return okay;
 }
 extern "C" bool folio_weread_io_cancelled(void) {
-    return cancelled(nullptr) && worker_task.load()==xTaskGetCurrentTaskHandle();
+    return cancelled(nullptr) && !finishing.load() && worker_task.load()==xTaskGetCurrentTaskHandle();
 }
 extern "C" void folio_weread_get_status(folio_weread_status_t* out) {
     if(!out)return;

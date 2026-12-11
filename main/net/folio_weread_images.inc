@@ -45,6 +45,9 @@ static bool fetch_media(std::string url,const Chapter& chapter,const char* targe
         }
         auto http=esp_http_client_init(&cfg);if(!http)return false;
         bool okay=esp_http_client_set_header(http,"Referer",referer.c_str())==ESP_OK &&
+            esp_http_client_set_header(http,"Accept","image/png,image/jpeg,*/*;q=0.8")==ESP_OK &&
+            esp_http_client_set_header(http,"Accept-Encoding","identity")==ESP_OK &&
+            esp_http_client_set_header(http,"Origin","https://weread.qq.com")==ESP_OK &&
             (headers.cookie.empty() || esp_http_client_set_header(http,"Cookie",headers.cookie.c_str())==ESP_OK) &&
             esp_http_client_open(http,0)==ESP_OK;
         int64_t length=-1;
@@ -72,6 +75,10 @@ static bool fetch_media(std::string url,const Chapter& chapter,const char* targe
         }
         esp_http_client_close(http);esp_http_client_cleanup(http);
         okay=okay && complete && total>8 && (length==0 || (uint64_t)length==total);
+#ifdef ESP_PLATFORM
+        if(!okay)ESP_LOGW("folio_wr_img","fetch failed code=%d len=%lld total=%u complete=%d url=%.72s",
+            code,(long long)length,(unsigned)total,(int)complete,url.c_str());
+#endif
         if(file){if(okay && (fflush(file) || fsync(fileno(file))))okay=false;if(fclose(file))okay=false;}
         if(!okay)unlink(target);
         return okay;
@@ -83,6 +90,10 @@ static bool install_illustration(const char* tmp,Illustration& image) {
     if(!file || fread(sig,1,sizeof(sig),file.get())!=sizeof(sig))return false;
     file.reset();
     const char* ext=!memcmp(sig,"\x89PNG\r\n\x1a\n",8)?"png":sig[0]==0xff && sig[1]==0xd8?"jpg":nullptr;
+#ifdef ESP_PLATFORM
+    if(!ext)ESP_LOGW("folio_wr_img","unsupported image signature %02x%02x%02x%02x key=%s",
+        sig[0],sig[1],sig[2],sig[3],image.key.c_str());
+#endif
     if(!ext)return false;
     char name[32],path[256];snprintf(name,sizeof(name),"img-%s.%s",image.key.c_str(),ext);
     image.saved=media_path(name,path) && rename(tmp,path)==0;
@@ -133,17 +144,29 @@ static void unpack_illustrations(const char* archive,const char* tmp,std::vector
         if(fseek(tar.get(),offset,SEEK_SET))return;
     }
 }
+/* The chapter resource tar is an optimization. When the server refuses it the
+ * direct image URLs still work, so stop paying for the failed request on every
+ * chapter of one download run. */
+static bool tar_blocked;
+static void reset_media_state(void){tar_blocked=false;}
 static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
     std::vector<Illustration> images;
     if(!folio_weread_cache_images(writer,index,remember_image,&images))return false;
-    if(std::all_of(images.begin(),images.end(),[](const Illustration& i){return i.saved;}))return true;
+    if(std::all_of(images.begin(),images.end(),[](const Illustration& i){return i.saved;})){
+        return folio_weread_cache_mark_images(writer,index);
+    }
     StorageLock lock;if(!lock.held)return false;
     char tmp[256],tar[256];if(!media_path("image.part",tmp) || !media_path("images.tar.part",tar))return false;
     unlink(tmp);unlink(tar);
     const Chapter& chapter=chapters[index];
-    if(!chapter.resource_tar.empty() && fetch_media(chapter.resource_tar,chapter,tar,
-            std::min<size_t>(folio_weread_cache_media_room(writer),16u*1024*1024))){
-        unpack_illustrations(tar,tmp,images,folio_weread_cache_media_room(writer));unlink(tar);
+    /* One directory scan per chapter instead of one per image. */
+    size_t room=folio_weread_cache_media_room(writer);
+    if(!tar_blocked && !chapter.resource_tar.empty()){
+        if(fetch_media(chapter.resource_tar,chapter,tar,std::min<size_t>(room,16u*1024*1024))){
+            unpack_illustrations(tar,tmp,images,room);unlink(tar);
+        }else{
+            tar_blocked=true;
+        }
     }
     bool okay=true;
     for(auto& image:images){
@@ -156,9 +179,12 @@ static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
             if(url.rfind("./",0)==0)url.erase(0,2);
             url="https://res.weread.qq.com/wrepub/web/"+active_book.id+"/"+url;
         }
-        if(!fetch_media(url,chapter,tmp,std::min<size_t>(folio_weread_cache_media_room(writer),2u*1024*1024)) ||
-           !install_illustration(tmp,image)){unlink(tmp);okay=false;}
+        struct stat st;uint64_t size=0;
+        if(stat(tmp,&st)==0 && st.st_size>0)size=(uint64_t)st.st_size;
+        if(!fetch_media(url,chapter,tmp,std::min<size_t>(room,2u*1024*1024)) ||
+           !install_illustration(tmp,image)){unlink(tmp);okay=false;continue;}
+        if(size && size<room)room-=(size_t)size;
     }
-    (void)folio_weread_cache_media_room(writer);
+    if(okay)okay=folio_weread_cache_mark_images(writer,index);
     return okay;
 }

@@ -35,6 +35,7 @@
 #define STATE_DIR FOLIO_SD_ROOT "/.folio"
 #define PROGRESS_DIR STATE_DIR "/progress"
 #define PAGE_GLYPHS 1400
+#define PAGE_NOTES 12
 #define PAGE_LINES 64
 #define PAGE_BYTES 65536
 #define CHECKPOINT_INTERVAL 64
@@ -48,6 +49,8 @@
 #define LAYOUT_MAGIC 0x3259414Cu
 
 typedef struct { uint32_t codepoint; int16_t x, baseline; } glyph_placement_t;
+/* Inline note reference: glyphs first..last are tappable in the converted text. */
+typedef struct { char key[17]; uint16_t first, last; } note_ref_t;
 typedef struct {
     uint16_t first, count;
     int16_t start_x, natural_width;
@@ -62,6 +65,9 @@ typedef struct {
     int16_t rule_baselines[PAGE_LINES];
     glyph_placement_t placements[PAGE_GLYPHS];
     line_layout_t lines[PAGE_LINES];
+    uint8_t note_count;
+    int8_t open_note;
+    note_ref_t notes[PAGE_NOTES];
 } page_layout_t;
 typedef struct { uint32_t offset; bool paragraph_start, valid; } checkpoint_t;
 typedef struct { uint32_t number; checkpoint_t position; } recent_page_t;
@@ -445,6 +451,139 @@ static bool heading_line(text_cursor_t* cursor) {
     }
     return false;
 }
+/* A chapter often repeats its TOC title as the first heading line(s). Skip
+ * those lines so the opening block is not printed twice. Only lines that are
+ * fully contained in the TOC title are consumed. */
+static int opening_title(folio_reader_t* reader, const char* title, int width, uint8_t* frame);
+static int chapter_block(folio_reader_t* reader, const char* title, int width, uint8_t* frame);
+static int chapter_heading(folio_reader_t* reader, const char* title, int width, uint8_t* frame);
+static bool chapter_label(const char* title, char* label, size_t label_cap, const char** rest);
+static bool skip_chapter_heading(text_cursor_t* cursor, const char* title) {
+    char flat[128];
+    size_t used = 0;
+    for (const char* p = title; *p && used + 4 < sizeof(flat);) {
+        const char* next = p;
+        uint32_t cp = folio_utf8_next(&next);
+        if (cp == ' ' || cp == 0x3000 || cp == 0xa0) { p = next; continue; }
+        size_t length = (size_t)(next - p);
+        memcpy(flat + used, p, length); used += length; p = next;
+    }
+    flat[used] = 0;
+    if (used < 7) return false;
+    bool consumed = false;
+    for (unsigned line = 0; line < 3; ++line) {
+        size_t i = 0;
+        bool marker = false;
+        const text_token_t* token = cursor_peek(cursor, i);
+        if (token && token->cp == 0x1d) { marker = true; ++i; }
+        char text[128];
+        size_t length = 0;
+        unsigned count = 0;
+        for (; i < 400; ++i) {
+            token = cursor_peek(cursor, i);
+            if (!token || token->cp == '\n') break;
+            if (token->cp == ' ' || token->cp == 0x3000 || token->cp == 0xa0) continue;
+            uint32_t cp = token->cp;
+            char utf8[4];
+            size_t bytes = 0;
+            if (cp < 0x80) { utf8[0] = (char)cp; bytes = 1; }
+            else if (cp < 0x800) { utf8[0] = (char)(0xC0 | (cp >> 6)); utf8[1] = (char)(0x80 | (cp & 0x3F)); bytes = 2; }
+            else if (cp < 0x10000) { utf8[0] = (char)(0xE0 | (cp >> 12)); utf8[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); utf8[2] = (char)(0x80 | (cp & 0x3F)); bytes = 3; }
+            else { utf8[0] = (char)(0xF0 | (cp >> 18)); utf8[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); utf8[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); utf8[3] = (char)(0x80 | (cp & 0x3F)); bytes = 4; }
+            if (length + bytes < sizeof(text)) { memcpy(text + length, utf8, bytes); length += bytes; }
+            ++count;
+        }
+        text[length] = 0;
+        if (count < 3 || count > 40 || !strstr(flat, text)) return consumed;
+        if (marker) cursor_consume(cursor);
+        for (;;) {
+            token = cursor_peek(cursor, 0);
+            if (!token || token->cp == '\n') break;
+            cursor_consume(cursor);
+        }
+        token = cursor_peek(cursor, 0);
+        if (token && token->cp == '\n') cursor_consume(cursor);
+        consumed = true;
+        if (!marker) return consumed;
+    }
+    return consumed;
+}
+static bool chapter_opening(folio_reader_t* reader, page_layout_t* page, uint32_t before,
+                            int width, int* baseline, text_cursor_t* cursor) {
+    if (!reader->is_epub || page->title_index || page->placement_count) return false;
+    size_t index = SIZE_MAX;
+    for (size_t i = 0; i < reader->epub.chapter_count; ++i)
+        if (reader->epub.chapters[i].offset == before) { index = i; break; }
+    if (index == SIZE_MAX) return false;
+    const char* title = reader->epub.chapters[index].title;
+    if (!title || !*title) return false;
+    char label[64]; const char* rest = title;
+    if (!chapter_label(title, label, sizeof(label), &rest)) return false;
+    const text_token_t* first = cursor_peek(cursor, 0);
+    if (!first) return false;
+    bool heading = first->cp == 0x1d;
+    if (!heading && heading_line(cursor)) heading = true;
+    if (heading && !skip_chapter_heading(cursor, title)) return false;
+    int extra = chapter_heading(reader, title, width, NULL);
+    if (extra <= 0) return heading;
+    page->title_index = (uint16_t)(index + 1);
+    *baseline += extra;
+    page->rule_count = 1;
+    page->rule_baselines[0] = (int16_t)*baseline;
+    return heading;
+}
+/* Split a numbered chapter title into its label and the remaining title.
+ * A non-numbered TOC entry keeps its whole title. */
+static bool chapter_label(const char* title, char* label, size_t label_cap, const char** rest) {
+    static const uint32_t units[] = {0x7ae0, 0x8282, 0x56de, 0x5377, 0x90e8};
+    const char* p = title;
+    while (*p == ' ') ++p;
+    if (!*p || folio_utf8_next(&p) != 0x7b2c) return false;
+    const char* number = p;
+    size_t chars = 0;
+    bool digits = true;
+    while (*p && chars < 12) {
+        const char* next = p;
+        uint32_t cp = folio_utf8_next(&next);
+        if (cp == ' ' || cp == 0x3000) { p = next; continue; }
+        bool unit = false;
+        for (size_t i = 0; i < sizeof(units) / sizeof(*units); ++i) if (cp == units[i]) unit = true;
+        if (unit) {
+            size_t length = (size_t)(p - number);
+            char unit_text[5] = {0};
+            const char* up = p; (void)folio_utf8_next(&up);
+            memcpy(unit_text, p, (size_t)(up - p));
+            int n = snprintf(label, label_cap, "\u7b2c%s%.*s%s%s", digits ? " " : "", (int)length,
+                             number, digits ? " " : "", unit_text);
+            if (n <= 0 || (size_t)n >= label_cap) return false;
+            p = up;
+            while (*p == ' ') ++p;
+            *rest = p;
+            return true;
+        }
+        if (cp > 0x7f) digits = false;
+        p = next;
+        ++chars;
+    }
+    return false;
+}
+static void chapter_fit(char* out, size_t cap, const char* text, folio_font_t* font, int width) {
+    size_t used = 0;
+    int advance = 0, previous = 0;
+    while (*text && used + 5 < cap) {
+        const char* next = text;
+        uint32_t cp = folio_utf8_next(&next);
+        int step = folio_font_advance(font, cp, previous);
+        if (advance + step > width) break;
+        advance += step; previous = cp;
+        size_t n = (size_t)(next - text);
+        memcpy(out + used, text, n); used += n; text = next;
+    }
+    out[used] = 0;
+}
+/* Chapter opening block: a vertical rule, the "第 N 章" label and the title.
+ * Called with frame == NULL to reserve the same height during layout. */
+/* Centered TOC title for chapters without a numbered label. */
 static int opening_title(folio_reader_t* reader,const char* title,int width,uint8_t* frame) {
     int height=folio_font_line_height(reader->font),lines=0;
     while(*title && lines<2){
@@ -470,6 +609,53 @@ static int opening_title(folio_reader_t* reader,const char* title,int width,uint
     }
     return lines?lines*height+height/2:0;
 }
+static int chapter_block(folio_reader_t* reader,const char* title,int width,uint8_t* frame);
+static int chapter_heading(folio_reader_t* reader,const char* title,int width,uint8_t* frame) {
+    char label[64]; const char* rest = title;
+    return chapter_label(title, label, sizeof(label), &rest) ? chapter_block(reader, title, width, frame)
+                                                            : opening_title(reader, title, width, frame);
+}
+static int chapter_block(folio_reader_t* reader,const char* title,int width,uint8_t* frame) {
+    if (!title || !*title) return 0;
+    int base = folio_font_pixel_height(reader->font);
+    int number_size = base + 6, title_size = base + 10;
+    if (number_size > 96) number_size = 96;
+    if (title_size > 104) title_size = 104;
+    char label[64]; const char* body = title;
+    bool numbered = chapter_label(title, label, sizeof(label), &body);
+    if (!numbered) body = title;
+    (void)folio_font_set_size(reader->font, number_size);
+    int number_height = folio_font_line_height(reader->font);
+    int number_ascent = folio_font_ascent(reader->font);
+    (void)folio_font_set_size(reader->font, title_size);
+    int title_height = folio_font_line_height(reader->font);
+    int title_ascent = folio_font_ascent(reader->font);
+    int height = (numbered ? number_height : 0) + (body && *body ? title_height : 0) + base / 2;
+    if (height <= base / 2) { (void)folio_font_set_size(reader->font, base); return 0; }
+    if (frame) {
+        int bar_width = base / 6; if (bar_width < 5) bar_width = 5;
+        int x = reader->options.margin;
+        int top = TOP_MARGIN + 2;
+        int bottom = top + height - base / 2 - 6;
+        for (int y = top; y < bottom; ++y)
+            for (int i = 0; i < bar_width; ++i) epd_draw_pixel(x + i, y, 0x00, frame);
+        int text_x = x + bar_width + 16;
+        char line[192];
+        if (numbered) {
+            (void)folio_font_set_size(reader->font, number_size);
+            chapter_fit(line, sizeof(line), label, reader->font, width - (text_x - x));
+            (void)folio_font_draw_utf8(reader->font, frame, text_x, TOP_MARGIN + number_ascent + 2, line, 0x00);
+        }
+        if (body && *body) {
+            (void)folio_font_set_size(reader->font, title_size);
+            chapter_fit(line, sizeof(line), body, reader->font, width - (text_x - x));
+            (void)folio_font_draw_utf8(reader->font, frame, text_x,
+                TOP_MARGIN + (numbered ? number_height : 0) + title_ascent + 2, line, 0x00);
+        }
+    }
+    (void)folio_font_set_size(reader->font, base);
+    return height;
+}
 // Keep opening punctuation with the following character and short closing runs
 // with the preceding character. Never let punctuation hang beyond the margin.
 static int break_group_width(text_cursor_t* cursor, uint32_t cp, int width) {
@@ -494,6 +680,7 @@ static uint32_t next_chapter_boundary(const folio_reader_t* reader, uint32_t off
 static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_start,
                        uint32_t number, page_layout_t* page) {
     memset(page, 0, sizeof(*page));
+    page->open_note = -1;
     page->start = offset;
     page->number = number;
     page->paragraph_start = paragraph_start;
@@ -538,6 +725,7 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
         const text_token_t* token = cursor_peek(&cursor, 0);
         if (token == NULL) break;
         uint32_t cp = token->cp;
+        if (chapter_opening(reader, page, before, right - left - 2, &baseline, &cursor)) continue;
         if(reader->is_weread && (cp==' '||cp==0xa0||cp==0x3000) && page->placement_count==line_first){cursor_consume(&cursor);continue;}
         if(cp==0x1e && reader->is_epub){
             if(page->placement_count)break;
@@ -554,12 +742,37 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
             }
             page->start=before;paragraph_start=true;break;
         }
+        if(cp==0x1f && reader->is_epub){
+            cursor_consume(&cursor);
+            char key[17];
+            for(size_t i=0;i<16;++i){
+                const text_token_t* digit=cursor_peek(&cursor,0);
+                if(!digit || digit->cp>127 || !strchr("0123456789abcdef",(int)digit->cp))return false;
+                key[i]=(char)digit->cp;cursor_consume(&cursor);
+            }
+            key[16]=0;
+            if(page->note_count<PAGE_NOTES){
+                note_ref_t* note=&page->notes[page->note_count];
+                memcpy(note->key,key,17);note->first=note->last=page->placement_count;
+                page->open_note=(int8_t)page->note_count;++page->note_count;
+            }
+            continue;
+        }
+        if(cp==0x1c && reader->is_epub){
+            cursor_consume(&cursor);
+            if(page->open_note>=0){
+                note_ref_t* note=&page->notes[page->open_note];
+                note->last=page->placement_count>note->first?(uint16_t)(page->placement_count-1):note->first;
+                page->open_note=-1;
+            }
+            continue;
+        }
         if(check_heading && cp!='\n'){
             heading=(reader->is_epub && cp==0x1d) || heading_line(&cursor);check_heading=false;
             if(!heading && !page->placement_count && !page->title_index && cp>' ' && cp!=0x3000 && cp!=0xa0){
                 for(size_t i=0;i<reader->epub.chapter_count;++i){
                     if(reader->epub.chapters[i].offset!=page->start)continue;
-                    int extra=opening_title(reader,reader->epub.chapters[i].title,right-left-2,NULL);
+                    int extra=chapter_heading(reader,reader->epub.chapters[i].title,right-left-2,NULL);
                     if(extra && baseline+extra+font_height-ascent<=bottom){
                         page->title_index=(uint16_t)(i+1);baseline+=extra;
                         page->rule_baselines[page->rule_count-1]=(int16_t)baseline;
@@ -607,10 +820,16 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
         if (x + advance > right) return false;
         glyph_placement_t* placement = &page->placements[page->placement_count++];
         *placement = (glyph_placement_t){.codepoint = cp, .x = (int16_t)x, .baseline = (int16_t)baseline};
+        if(page->open_note>=0)page->notes[page->open_note].last=(uint16_t)(page->placement_count-1);
         cursor_consume(&cursor);
         x += advance; previous = cp; paragraph_start = false;
     }
     if (cursor.failed || ferror(reader->file) || !close_line(page, line_first, line_x, x, false, heading)) return false;
+    if(page->open_note>=0){
+        note_ref_t* note=&page->notes[page->open_note];
+        note->last=page->placement_count>note->first?(uint16_t)(page->placement_count-1):note->first;
+        page->open_note=-1;
+    }
     if (cursor.offset <= offset || cursor.offset > reader->file_size) return false;
     page->end = cursor.offset;
     page->next_paragraph = paragraph_start;
@@ -1119,6 +1338,30 @@ bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options
     (void)folio_reader_save(reader);
     return true;
 }
+const char* folio_reader_note_at(const folio_reader_t* reader, int x, int y) {
+    if (!reader || !reader->is_epub || !reader->page) return NULL;
+    const page_layout_t* page = reader->page;
+    int ascent = folio_font_ascent(reader->font);
+    int height = folio_font_line_height(reader->font);
+    for (uint8_t n = 0; n < page->note_count; ++n) {
+        const note_ref_t* note = &page->notes[n];
+        for (uint16_t i = note->first; i <= note->last && i < page->placement_count; ++i) {
+            const glyph_placement_t* glyph = &page->placements[i];
+            int left = glyph->x;
+            int right = (i + 1 < page->placement_count) ? page->placements[i + 1].x
+                                                        : left + folio_font_advance(reader->font, glyph->codepoint, glyph->codepoint);
+            if (right <= left) right = left + height / 2;
+            if (x >= left - 8 && x < right + 8 &&
+                y >= glyph->baseline - ascent - 8 && y <= glyph->baseline + (height - ascent) + 8)
+                return note->key;
+        }
+    }
+    return NULL;
+}
+bool folio_reader_note_text(const folio_reader_t* reader, const char* key, char* out, size_t cap) {
+    if (!reader || !reader->is_epub || !out || !cap) return false;
+    return folio_epub_note_text(reader->epub.text_path, key, out, cap);
+}
 const char* folio_reader_image_key(const folio_reader_t* reader) {
     return reader && reader->ready && reader->page->image_key[0]?reader->page->image_key:NULL;
 }
@@ -1134,7 +1377,7 @@ void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
         return;
     }
     const page_layout_t* page = reader->page;
-    if(page->title_index)opening_title(reader,reader->epub.chapters[page->title_index-1].title,
+    if(page->title_index && !page->image_key[0])chapter_heading(reader,reader->epub.chapters[page->title_index-1].title,
         page_width(reader)-2*reader->options.margin-2,framebuffer);
     if(reader->options.underline && page->rule_count) {
         int start=reader->options.margin,end=page_width(reader)-reader->options.margin;

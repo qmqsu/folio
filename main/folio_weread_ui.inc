@@ -66,7 +66,7 @@ static void draw_weread(void) {
         centered_in((EpdRect){72,308,540,80},36,INK,"下载未完成");
         wr_paragraph(84,468,600,30,46,6,INK,s_wr_status.message);
         wr_message(800,1,"已保存的章节仍可离线阅读。");
-        action(wr_left(1096),"返回目录",false);action(wr_right(1096),"重试下载",true);return;
+        action(wr_left(1096),"返回目录",false);action(wr_right(1096),s_wr_status.partial?"继续下载":"重试下载",true);return;
     }
     if(s_wr_status.busy || s_wr_status.state==FOLIO_WR_WORK || s_wr_status.state==FOLIO_WR_CONNECTING){
         panel((EpdRect){48,280,588,520});icon((EpdRect){310,332,64,64},FOLIO_ICON_BOOK,INK);
@@ -99,7 +99,9 @@ static void draw_weread(void) {
         else {
             action_state((EpdRect){48,984,188,96},"离线阅读",true,s_wr_status.can_read && !s_wr_status.busy);
             action_state((EpdRect){248,984,188,96},"同步进度",false,s_wr_status.can_read && !s_wr_status.busy);
-            action_state((EpdRect){448,984,188,96},"下载整书",false,!s_wr_status.busy);
+            const char* book_action=s_wr_status.partial?"继续下载":
+                (s_wr_status.downloaded&&s_wr_status.downloaded==s_wr_status.count?"重新下载":"下载整书");
+            action_state((EpdRect){448,984,188,96},book_action,false,!s_wr_status.busy);
         }
         pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);return;
     }

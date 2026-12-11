@@ -6,9 +6,13 @@
 #include "folio_epub.h"
 
 #define FOLIO_WEREAD_ID_CAP 64
-#define FOLIO_WEREAD_CHAPTER_LIMIT 512
+/* Long serialized novels routinely pass 512 chapters; the limit only bounds
+ * one book's TOC and its fixed-size manifest. */
+#define FOLIO_WEREAD_CHAPTER_LIMIT 4096
 #define FOLIO_WEREAD_CHAPTER_BYTES (512u * 1024u)
-#define FOLIO_WEREAD_BOOK_BYTES (32u * 1024u * 1024u)
+#define FOLIO_WEREAD_BOOK_BYTES (64u * 1024u * 1024u)
+/* chapter_record_t.reserved bit: all illustration sources are present on disk. */
+#define FOLIO_WEREAD_RECORD_IMAGES 1u
 
 typedef enum { FOLIO_WEREAD_TEXT = 0, FOLIO_WEREAD_XHTML = 1 } folio_weread_content_kind_t;
 typedef struct {
@@ -41,6 +45,9 @@ typedef bool (*folio_wr_image_visitor_t)(void* context,const char* url,const cha
 /* Enumerate original image sources and upgrade legacy text-only chapter objects. */
 bool folio_weread_cache_images(folio_weread_cache_writer_t* writer,size_t index,
     folio_wr_image_visitor_t visit,void* context);
+/* Marks the illustrations as fetched so a resumed download does not re-read the
+ * chapter source for them. Cleared whenever the chapter is rewritten. */
+bool folio_weread_cache_mark_images(folio_weread_cache_writer_t* writer,size_t index);
 bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap);
 size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* writer);
 bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* writer, size_t index,

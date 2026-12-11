@@ -68,6 +68,12 @@ static folio_settings_t s_settings;
 static view_t s_view = VIEW_HOME, s_error_return = VIEW_HOME, s_settings_return = VIEW_SYSTEM;
 static view_t s_fonts_return = VIEW_TOOLS, s_power_return = VIEW_SYSTEM;
 static char s_error[192], s_active_font[256], s_current_book[256];
+/* Inline annotation popup: loaded from the EPUB note sidecar on demand. */
+static bool s_note_open;
+static char s_note_key[17], s_note_text[2048];
+static uint16_t s_note_line_start[512], s_note_line_count, s_note_page, s_note_pages;
+static bool note_open(const char* key);
+static void note_tap(int x, int y);
 static char (*s_fonts)[256];
 static size_t s_book_count, s_font_count, s_shelf_page, s_list_page, s_pending_bookmark;
 static unsigned s_jump_percent, s_settings_tab;
@@ -222,6 +228,15 @@ static void catalog_select(void) {
     if(s_catalog) s_shelf_count=folio_catalog_select(s_catalog,s_books,s_book_count,
         &s_catalog_options,s_shelf_indexes,s_library_capacity);
     else { s_shelf_count=s_book_count; for(size_t i=0;i<s_book_count;++i)s_shelf_indexes[i]=i; }
+    /* Card files can be renamed outside the app (WeRead public names, USB
+     * transfers). If the catalog no longer recognizes any of them, show the
+     * raw scan instead of an empty shelf and let the next sync repair it. */
+    if(!s_shelf_count && s_book_count && s_catalog &&
+       s_catalog_options.filter==FOLIO_CATALOG_ALL && !s_search[0]) {
+        s_shelf_count=s_book_count;
+        for(size_t i=0;i<s_book_count;++i)s_shelf_indexes[i]=i;
+        (void)folio_catalog_sync(s_catalog,s_books,s_book_count,folio_power_unix_time(),true);
+    }
 }
 static bool catalog_save(void) {
     return !s_catalog || !s_card_ready || !folio_catalog_dirty(s_catalog) ||
@@ -394,6 +409,22 @@ static const folio_book_t* resolve_book(const char* path, folio_book_t* download
     return downloaded;
 }
 static void open_book(const folio_book_t* book, bool feedback);
+static const folio_book_t* find_recent_book(const folio_recent_book_t* recent) {
+    if (!recent || !recent->title[0]) return NULL;
+    for (size_t i = 0; i < s_book_count; ++i)
+        if (!strcmp(s_books[i].title, recent->title)) return &s_books[i];
+    /* Public WeRead EPUBs append （author）; a renamed file still matches by
+     * the title prefix, so the reading history survives the rename. */
+    size_t n = strlen(recent->title);
+    for (size_t i = 0; i < s_book_count; ++i) {
+        const char* name = strrchr(s_books[i].path, '/');
+        name = name ? name + 1 : s_books[i].path;
+        if (strncmp(name, recent->title, n)) continue;
+        char next = name[n];
+        if (!next || next == '(' || next == '\xef' || next == ' ' || next == '.') return &s_books[i];
+    }
+    return NULL;
+}
 static void open_recent(size_t index) {
     const folio_recent_book_t* recent = folio_activity_recent(s_activity, index);
     if (!recent) { show_library(); return; }
@@ -407,6 +438,8 @@ static void open_recent(size_t index) {
         if (!s_library_fresh) break;
         refresh_library();
     }
+    const folio_book_t* renamed = find_recent_book(recent);
+    if (renamed) { open_book(renamed, true); return; }
     show_error("书架中没有找到这本书。请将原文件放回 books 目录，阅读记录会保留。", VIEW_HOME);
 }
 static void open_book_absolute(size_t index, bool feedback) {
@@ -1109,6 +1142,9 @@ static void handle_tap(int x,int y) {
         else { int row=library_hit(x,y);size_t i=s_shelf_page*library_page_size()+(size_t)(row<0?0:row);
             if(row>=0 && i<s_shelf_count)open_book_absolute(s_shelf_indexes[i],true); }
     } else if(s_view==VIEW_READING) {
+        if(s_note_open){note_tap(x,y);return;}
+        const char* note=folio_reader_note_at(s_reader,x,y);
+        if(note && note_open(note)){show_view(VIEW_READING,false);return;}
         int w=width(), h=height();
         if (x>=w/3 && x<2*w/3 && y>=h/3 && y<2*h/3) {
             show_view(VIEW_TOOLS,true);
@@ -1277,7 +1313,15 @@ static void handle_key(int key,bool held) {
     if(key==1 && (s_view==VIEW_OFF_CONFIRM || s_view==VIEW_BOOKMARK_DELETE)){go_back();return;}
     if(!s_font){if(s_view==VIEW_TRANSFER && key==1)manage_back();else load_card(true,true);return;}
     if(s_view==VIEW_HOME) {if(key==1)open_recent(0);else show_root(key==0?VIEW_LIBRARY:VIEW_SYSTEM);}
-    else if(s_view==VIEW_READING) {if(key==1)show_view(VIEW_TOOLS,true);else turn_page(key==2);}
+    else if(s_view==VIEW_READING) {
+        if(s_note_open){
+            if(key==1){s_note_open=false;show_view(VIEW_READING,false);}
+            else if(key==2){note_tap(width()*3/4,height()/2);}
+            else note_tap(width()/4,height()/2);
+            return;
+        }
+        if(key==1)show_view(VIEW_TOOLS,true);else turn_page(key==2);
+    }
     else if(s_view==VIEW_WEREAD){if(key==1)weread_back();else weread_page(key==0?-1:1);}
     else if(s_view==VIEW_LIBRARY || s_view==VIEW_TOC || s_view==VIEW_BOOKMARKS || s_view==VIEW_FONTS) {
         if(key==1){if(s_view==VIEW_LIBRARY)show_view(VIEW_SYSTEM,true);else go_back();}

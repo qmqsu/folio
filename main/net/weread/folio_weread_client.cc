@@ -610,7 +610,10 @@ bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Err
         list = field(book, "updated"); if (!cJSON_IsArray(list)) list = field(book, "chapterInfos"); break;
     }
     if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) == 0) return fail(e, ErrorCode::Permission, "这本书没有可读取的目录");
-    if (cJSON_GetArraySize(list) > static_cast<int>(kMaxChapters)) return fail(e, ErrorCode::Limit, "本书超过 512 章，暂不支持");
+    if (cJSON_GetArraySize(list) > static_cast<int>(kMaxChapters)) {
+        char message[96]; snprintf(message, sizeof(message), "本书超过 %u 章，暂不支持", (unsigned)kMaxChapters);
+        return fail(e, ErrorCode::Limit, message);
+    }
     std::vector<Chapter> result; result.reserve(cJSON_GetArraySize(list)); cJSON* item;
     cJSON_ArrayForEach(item, list) {
         Chapter c; c.uid = string(item, "chapterUid", 63); c.title = string(item, "title", 512);

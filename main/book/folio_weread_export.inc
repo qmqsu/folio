@@ -228,16 +228,59 @@ static bool wr_zip_finish(wr_zip_t *z) {
     wr_u16(&z->out, 0);
     return z->out.okay;
 }
+static void wr_title(const manifest_t* m, char title[64]) {
+    copy_text(title, 64, m->title);
+    for (char* p = title; *p; ++p)
+        if ((unsigned char)*p < 32 || strchr("/\\:*?\"<>|", *p)) *p = '_';
+    if (!title[0]) copy_text(title, 64, "微信读书");
+}
+/* Public stem: 书名（作者）, or the title alone when the author is empty. The
+ * combined buffer stays below the path limit and never splits a codepoint. */
+static void wr_public_stem(const manifest_t* m, char* out, size_t cap) {
+    char title[64], author[64];
+    wr_title(m, title);
+    copy_text(author, sizeof(author), m->author);
+    for (char* p = author; *p; ++p)
+        if ((unsigned char)*p < 32 || strchr("/\\:*?\"<>|", *p)) *p = '_';
+    size_t used = 0;
+    int n = snprintf(out, cap, "%s", title);
+    if (n > 0 && (size_t)n < cap) used = (size_t)n;
+    if (author[0] && used + 8 < cap) {
+        n = snprintf(out + used, cap - used, "（%s）", author);
+        if (n <= 0 || used + (size_t)n >= cap) {
+            /* Keep the title readable when the author does not fit. */
+            size_t cut = cap - 1;
+            while (cut && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;
+            out[cut] = 0;
+        }
+    }
+}
+/* Public name is the sanitized title only; identity lives in a sidecar. A
+ * readable " (2)" suffix keeps two same-title books apart. */
 static bool wr_epub_name(const manifest_t *m, char out[PATH_CAP]) {
+    char stem[192];
+    wr_public_stem(m, stem, sizeof(stem));
+    for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        char candidate[PATH_CAP], id[64]; struct stat st;
+        int n = attempt ? snprintf(candidate, sizeof(candidate), BOOK_ROOT "/%s (%u).epub", stem, attempt + 1)
+                        : snprintf(candidate, sizeof(candidate), BOOK_ROOT "/%s.epub", stem);
+        if (n <= 0 || (size_t)n >= sizeof(candidate)) return false;
+        if (cache_lstat(candidate, &st) != 0 || !ordinary_file(&st)) { copy_text(out, PATH_CAP, candidate); return true; }
+        if (folio_wr_path_id(candidate, id, sizeof(id)) && !strcmp(id, m->book_id)) { copy_text(out, PATH_CAP, candidate); return true; }
+    }
+    return false;
+}
+/* Name produced by 1.1.1 development builds before the author was appended. */
+static bool wr_previous_name(const manifest_t* m, char out[PATH_CAP]) {
+    char title[64];
+    wr_title(m, title);
+    int n = snprintf(out, PATH_CAP, BOOK_ROOT "/%s.epub", title);
+    return n > 0 && n < PATH_CAP;
+}
+static bool wr_legacy_name(const manifest_t* m, char out[PATH_CAP]) {
     char title[64], hex[127];
-    copy_text(title, sizeof(title), m->title);
-    for (char *p = title; *p; ++p)
-        if ((unsigned char)*p < 32 || strchr("/\\:*?\"<>|", *p))
-            *p = '_';
-    if (!title[0])
-        copy_text(title, sizeof(title), "微信读书");
-    if (!id_hex(m->book_id, hex))
-        return false;
+    wr_title(m, title);
+    if (!id_hex(m->book_id, hex)) return false;
     int n = snprintf(out, PATH_CAP, BOOK_ROOT "/%s [wr-%s].epub", title, hex);
     return n > 0 && n < PATH_CAP;
 }
@@ -565,15 +608,42 @@ bool folio_weread_cache_public_path(const char *path, char *out, size_t cap) {
     if (!out || !cap || !folio_storage_lock(WAIT_MS))
         return false;
     manifest_t *m = open_manifest(path, NULL, 0, false);
-    char target[PATH_CAP];
+    char target[PATH_CAP], legacy[PATH_CAP];
     struct stat st;
-    bool okay = m && wr_epub_name(m, target) && strlen(target) < cap && !cache_lstat(target, &st) &&
-                ordinary_file(&st);
-    if (okay)
+    bool okay = m && wr_epub_name(m, target) && strlen(target) < cap;
+    if (okay && cache_lstat(target, &st) != 0) {
+        char previous[PATH_CAP];
+        if (wr_previous_name(m, previous) && cache_lstat(previous, &st) == 0 && ordinary_file(&st))
+            (void)rename(previous, target);
+        else if (wr_legacy_name(m, legacy) && cache_lstat(legacy, &st) == 0 && ordinary_file(&st))
+            (void)rename(legacy, target);
+    }
+    if (okay) okay = cache_lstat(target, &st) == 0 && ordinary_file(&st);
+    if (okay) {
+        (void)folio_wr_index_save(target, m->book_id);
         copy_text(out, cap, target);
+    }
     free(m);
     folio_storage_unlock();
     return okay;
+}
+/* A resumed download that added nothing should not rewrite the whole EPUB.
+ * The stamp is the manifest checksum the current file was built from. */
+typedef struct { uint64_t checksum, size; } export_stamp_t;
+static bool export_stamp_matches(const char* path,uint64_t checksum,uint64_t size){
+    FILE* f=fopen(path,"rb");
+    if(!f)return false;
+    export_stamp_t saved={0,0};
+    bool okay=fread(&saved,sizeof(saved),1,f)==1&&saved.checksum==checksum&&saved.size==size;
+    if(fclose(f))okay=false;
+    return okay;
+}
+static void export_stamp_save(const char* path,uint64_t checksum,uint64_t size){
+    FILE* f=fopen(path,"wb");
+    if(!f)return;
+    export_stamp_t saved={checksum,size};
+    (void)fwrite(&saved,sizeof(saved),1,f);
+    (void)fclose(f);
 }
 bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char *error,
                                size_t cap) {
@@ -584,11 +654,12 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
     manifest_t *m = open_manifest(path, error, cap, true);
     bool okay = false;
     char final[PATH_CAP], part[PATH_CAP], backup[PATH_CAP], cover[PATH_CAP], legacy[PATH_CAP],
-        hidden[PATH_CAP];
+        hidden[PATH_CAP], stamp[PATH_CAP];
     const char *ext = "jpg";
     if (!m || !wr_epub_name(m, final) || strlen(final) >= out_cap ||
         !book_path(legacy, m->book_id) || !named_path(part, m->book_id, "export.part") ||
         !named_path(backup, m->book_id, "export.bak") ||
+        !named_path(stamp, m->book_id, "export.stamp") ||
         !named_path(hidden, m->book_id, "entry.wrb"))
         goto done;
     wr_migrate_cover(legacy, m->book_id);
@@ -602,6 +673,12 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
                 goto done;
         } else if (unlink(backup))
             goto done;
+    }
+    if (cache_lstat(final, &st) == 0 && ordinary_file(&st) &&
+        export_stamp_matches(stamp, m->checksum, (uint64_t)st.st_size)) {
+        copy_text(out, out_cap, final);
+        okay = true;
+        goto done;
     }
     int f = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (f < 0)
@@ -626,6 +703,8 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
     }
     if (existed)
         (void)unlink(backup);
+    if (cache_lstat(final, &st) != 0) goto done;
+    export_stamp_save(stamp, m->checksum, (uint64_t)st.st_size);
     /* Preserve the exact pointer bytes: old reader fingerprints still match. */
     if (cache_lstat(hidden, &st) != 0) {
         if (!wr_move_aux(legacy, hidden))
@@ -649,6 +728,14 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
     copy_text(out, out_cap, final);
     okay = true;
 done:
+    if (okay) {
+        (void)folio_wr_index_save(final, m->book_id);
+        char legacy[PATH_CAP];
+        if (wr_legacy_name(m, legacy) && strcmp(legacy, final)) {
+            struct stat old;
+            if (cache_lstat(legacy, &old) == 0 && ordinary_file(&old)) (void)unlink(legacy);
+        }
+    }
     free(m);
     folio_storage_unlock();
     if (!okay && error && cap && !*error)
@@ -678,6 +765,20 @@ void folio_weread_cache_migrate(void) {
             free(m);
         }
         closedir(pending);
+    }
+    /* Every published book gets the current public name even when its visible
+     * .wrb moved into the hidden cache directory long ago. */
+    DIR *names = opendir(CACHE_ROOT);
+    if (names) {
+        struct dirent *e;
+        while (!cancelled() && (e = readdir(names))) {
+            if (e->d_name[0] == '.') continue;
+            char logical[PATH_CAP], id[64], out[PATH_CAP];
+            int n = snprintf(logical, sizeof(logical), BOOK_ROOT "/wr-%s.wrb", e->d_name);
+            if (n <= 0 || n >= PATH_CAP || !folio_wr_path_id(logical, id, sizeof(id))) continue;
+            (void)folio_weread_cache_public_path(logical, out, sizeof(out));
+        }
+        closedir(names);
     }
     DIR *d = opendir(BOOK_ROOT);
     if (d) {

@@ -165,8 +165,8 @@ int main(int argc, char** argv) {
     m.reset({{"shelf/sync","{\"books\":[{\"bookId\":\"book1\\u0000evil\"}]}"}}); assert(!fetch_shelf(c,&shelf,&e));
     m.reset({{"shelf/sync",std::string(kMaxShelfBytes+1,'x')}}); assert(!fetch_shelf(c,&shelf,&e)&&e.code==ErrorCode::Limit);
     std::vector<Chapter> chapters;
-    m.reset({{"chapterInfos",load(dir+"/chapters512.json")}}); assert(c.FetchChapters("book1",&chapters,&e)&&chapters.size()==512);
-    m.reset({{"chapterInfos",load(dir+"/chapters513.json")}}); assert(!c.FetchChapters("book1",&chapters,&e)&&e.code==ErrorCode::Limit&&chapters.empty());
+    m.reset({{"chapterInfos",load(dir+"/chapters4096.json")}}); assert(c.FetchChapters("book1",&chapters,&e)&&chapters.size()==4096);
+    m.reset({{"chapterInfos",load(dir+"/chapters4097.json")}}); assert(!c.FetchChapters("book1",&chapters,&e)&&e.code==ErrorCode::Limit&&chapters.empty());
     Progress p;
     for (auto body : {progress12,"{\"data\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12}}","{\"bookProgress\":[{\"bookId\":\"other\",\"chapterUid\":\"c2\",\"chapterOffset\":1},{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12}]}"}) {
         m.reset({{"getProgress",body}}); assert(c.FetchProgress("book1",&p,&e)&&p.has_offset&&p.chapter_offset==12);

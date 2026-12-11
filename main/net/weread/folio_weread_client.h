@@ -10,7 +10,7 @@ namespace folio::weread {
 constexpr size_t kMaxChapterBytes = 512 * 1024;
 constexpr size_t kMaxShelfBooks = 10000;
 constexpr size_t kMaxShelfBytes = 32 * 1024 * 1024;
-constexpr size_t kMaxChapters = 512;
+constexpr size_t kMaxChapters = 4096;
 constexpr uint32_t kQrWindowMs = 180000;
 
 enum class ErrorCode : uint8_t {

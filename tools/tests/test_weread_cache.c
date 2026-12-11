@@ -296,8 +296,89 @@ static void test_revision_and_maximum_toc(void) {
     w = folio_weread_cache_begin("max_toc", "Many", "", many, FOLIO_WEREAD_CHAPTER_LIMIT, error, sizeof(error)); assert(w);
     write_chapter(w, FOLIO_WEREAD_CHAPTER_LIMIT - 1, "Last", FOLIO_WEREAD_TEXT); publish(w);
     folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
-    assert(p.chapter_count == 1 && !strcmp(p.chapters[0].title, "Chapter 511")); free(p.chapters);
+    char expected[32]; snprintf(expected, sizeof(expected), "Chapter %zu", (size_t)FOLIO_WEREAD_CHAPTER_LIMIT - 1);
+    assert(p.chapter_count == 1 && !strcmp(p.chapters[0].title, expected)); free(p.chapters);
     folio_weread_cache_close(w); free(many);
+}
+/* An upgraded firmware must keep reading a version 1 manifest: chapter
+ * objects are content addressed, so only the manifest layout changed. */
+/* Public EPUBs are named by title only; identity comes from a path sidecar,
+ * same-title books get a readable suffix, and legacy names migrate in place. */
+static void test_public_names(void) {
+    folio_weread_cache_writer_t* w = begin("name_a");
+    write_chapter(w, 0, "<p>甲</p>", FOLIO_WEREAD_XHTML); publish(w);
+    char first[256]; expect(folio_weread_cache_export(path, first, sizeof(first), error, sizeof(error)));
+    folio_weread_cache_close(w);
+    assert(strstr(first, " [wr-") == NULL);
+    char id[64]; assert(folio_wr_path_id(first, id, sizeof(id)) && !strcmp(id, "name_a"));
+    char hex[127]; assert(id_hex("name_a", hex));
+    char legacy[256]; snprintf(legacy, sizeof(legacy), BOOK_ROOT "/测试书 [wr-%s].epub", hex);
+    assert(!rename(first, legacy));
+    char migrated[256]; assert(folio_weread_cache_public_path(path, migrated, sizeof(migrated)));
+    assert(!strcmp(migrated, first) && access(first, F_OK) == 0 && access(legacy, F_OK) != 0);
+    w = begin("name_b"); write_chapter(w, 0, "<p>乙</p>", FOLIO_WEREAD_XHTML); publish(w);
+    char second[256]; expect(folio_weread_cache_export(path, second, sizeof(second), error, sizeof(error)));
+    folio_weread_cache_close(w);
+    assert(strcmp(second, first) && strstr(second, " (2).epub"));
+    char id2[64]; assert(folio_wr_path_id(second, id2, sizeof(id2)) && !strcmp(id2, "name_b"));
+    w = begin("name_a"); write_chapter(w, 0, "<p>甲二</p>", FOLIO_WEREAD_XHTML); publish(w);
+    char again[256]; expect(folio_weread_cache_export(path, again, sizeof(again), error, sizeof(error)));
+    assert(!strcmp(again, first));
+    folio_weread_cache_close(w);
+}
+static bool count_image(void* ctx, const char* url, const char* key) {
+    (void)url; (void)key; ++*(size_t*)ctx; return true;
+}
+/* A resumed download must not re-read chapters whose illustrations are known
+ * to be complete; the flag lives in the record and survives a republish. */
+static void test_image_flag(void) {
+    folio_weread_cache_writer_t* w = begin("image_flag");
+    const char* raw = "<body><p>正文</p><img src=\"https://res.weread.qq.com/wrepub/a\"/></body>";
+    write_chapter(w, 0, raw, FOLIO_WEREAD_XHTML);
+    size_t visits = 0;
+    expect(folio_weread_cache_images(w, 0, count_image, &visits)); assert(visits == 1);
+    expect(folio_weread_cache_mark_images(w, 0));
+    visits = 0;
+    expect(folio_weread_cache_images(w, 0, count_image, &visits)); assert(visits == 0);
+    publish(w);
+    folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
+    assert(p.chapter_count == 1); free(p.chapters);
+    folio_weread_cache_close(w);
+}
+static void test_legacy_manifest_upgrade(void) {
+    folio_weread_cache_writer_t* w = begin("legacy_up");
+    write_chapter(w, 0, "旧版正文", FOLIO_WEREAD_TEXT);
+    write_chapter(w, 1, "<p>旧版插图</p>", FOLIO_WEREAD_XHTML);
+    publish(w);
+    manifest_t* source = allocate(sizeof(*source)); assert(source);
+    assert(load_published("legacy_up", source, false));
+    legacy_manifest_t legacy; memset(&legacy, 0, sizeof(legacy));
+    legacy.magic = MANIFEST_MAGIC; legacy.version = LEGACY_FORMAT; legacy.sequence = 1;
+    legacy.count = source->count; legacy.body_hash = source->body_hash;
+    legacy.body_size = source->body_size;
+    memcpy(legacy.book_id, source->book_id, sizeof(legacy.book_id));
+    memcpy(legacy.title, source->title, sizeof(legacy.title));
+    memcpy(legacy.author, source->author, sizeof(legacy.author));
+    memcpy(legacy.records, source->records, sizeof(chapter_record_t) * legacy.count);
+    free(source);
+    legacy.checksum = hash(&legacy, offsetof(legacy_manifest_t, checksum));
+    char snapshot[256]; assert(object_path(snapshot, "legacy_up", 'm', legacy.checksum));
+    FILE* f = fopen(snapshot, "wb"); assert(f);
+    assert(fwrite(&legacy, 1, sizeof(legacy), f) == sizeof(legacy)); assert(!fclose(f));
+    pointer_t pointer; memset(&pointer, 0, sizeof(pointer));
+    pointer.magic = POINTER_MAGIC; pointer.version = LEGACY_FORMAT; pointer.sequence = 1;
+    strcpy(pointer.book_id, "legacy_up"); pointer.manifest_hash = legacy.checksum;
+    pointer.checksum = hash(&pointer, offsetof(pointer_t, checksum));
+    char pointer_path[256]; assert(book_path(pointer_path, "legacy_up"));
+    f = fopen(pointer_path, "wb"); assert(f);
+    assert(fwrite(&pointer, 1, sizeof(pointer), f) == sizeof(pointer));
+    char empty[sizeof(pointer_t)] = {0};
+    assert(fwrite(empty, 1, sizeof(empty), f) == sizeof(empty)); assert(!fclose(f));
+    folio_weread_cache_close(w);
+    assert(folio_weread_cache_revision(path) != 0);
+    folio_epub_t epub; expect(folio_weread_cache_prepare(path, &epub, error, sizeof(error)));
+    assert(epub.chapter_count == 2 && !strcmp(epub.chapters[0].title, toc[0].title));
+    free(epub.chapters);
 }
 static void test_paths_and_invalid_pointer(void) {
     char upper[256], lower[256], id[64];
@@ -356,7 +437,13 @@ static void test_epub_export_recovery(void) {
     assert(access(legacy,F_OK)!=0 && folio_weread_cache_revision(epub)==revision);
     assert(folio_wr_aux(epub,"entry.wrb",hidden,sizeof(hidden))&&!access(hidden,F_OK));
     assert(folio_wr_aux(epub,"export.bak",backup,sizeof(backup)));
-    // A failed replacement must restore the previously complete EPUB.
+    // A truncated file must not be served from the unchanged-export stamp.
+    FILE* truncate=fopen(epub,"wb");assert(truncate);assert(fwrite("x",1,1,truncate)==1);assert(!fclose(truncate));
+    expect(folio_weread_cache_export(path,epub,sizeof(epub),error,sizeof(error)));
+    struct stat rebuilt;assert(!stat(epub,&rebuilt)&&rebuilt.st_size>100);
+    // Change the book so the unchanged-export shortcut cannot hide the rebuild,
+    // then fail the replacement: the previously complete EPUB must come back.
+    w=begin("export");write_chapter(w,1,"<p>新章</p>",FOLIO_WEREAD_XHTML);publish(w);folio_weread_cache_close(w);
     fail_rename_after=1;assert(!folio_weread_cache_export(epub,path,sizeof(path),error,sizeof(error)));
     assert(!access(epub,F_OK));
     // Simulated loss between backup rename and publication is recovered on scan.
@@ -432,6 +519,9 @@ int main(void) {
     assert(!mkdir(FOLIO_SD_ROOT, 0777));
     test_exact_mapping(); test_illustration_offsets(); test_partial_resume_change(); test_crash_and_corruption(); test_bounds_and_failures(); test_checkpoint_torn();
     test_revision_and_maximum_toc(); test_publish_reuse_integrity();
+    test_public_names();
+    test_image_flag();
+    test_legacy_manifest_upgrade();
     test_paths_and_invalid_pointer(); test_converter_adversarial(); test_epub_export_recovery();test_export_markup_complete();
     test_mapping_block_boundaries(); test_complete_toc();
     puts("WeRead cache: exact UTF16/UTF8 mapping, resume, snapshots, corruption and limits passed");

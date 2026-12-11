@@ -49,6 +49,11 @@ bool folio_reader_next(folio_reader_t* reader);
 bool folio_reader_previous(folio_reader_t* reader);
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer);
 const char* folio_reader_image_key(const folio_reader_t* reader);
+/* Inline annotation reference under (x,y), or NULL. Coordinates are the same
+ * view space used for drawing and taps. */
+const char* folio_reader_note_at(const folio_reader_t* reader, int x, int y);
+/* Annotation body for a 16-hex reference; false when the cache predates notes. */
+bool folio_reader_note_text(const folio_reader_t* reader, const char* key, char* out, size_t cap);
 const char* folio_reader_title(const folio_reader_t* reader);
 const char* folio_reader_encoding(const folio_reader_t* reader);
 uint32_t folio_reader_page_number(const folio_reader_t* reader);

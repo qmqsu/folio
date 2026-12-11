@@ -27,6 +27,10 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
 void folio_epub_free(folio_epub_t* epub);
 // Read a Folio-exported inline image from the EPUB. Caller frees the result.
 uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size);
+/* Footnote/annotation text captured for this EPUB text cache. key is the
+ * 16-hex reference emitted into the converted text. Returns false (empty out)
+ * when the note is missing or the book was cached before notes existed. */
+bool folio_epub_note_text(const char* text_path, const char* key, char* out, size_t cap);
 
 /* Extracts a declared PNG/JPEG cover without converting the book text. The
  * caller owns *data and frees it with free(). Both ZIP-compressed and image

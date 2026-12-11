@@ -56,7 +56,7 @@ static void debug_status(unsigned id) {
     }
     online_text[on]=0;
     uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
-    printf("@FOLIO %u STATUS {\"view\":%d,\"width\":%d,\"height\":%d,\"card\":%d,\"books\":%u,\"wifi\":%d,\"connecting\":%d,\"weread\":%d,\"busy\":%d,\"completed\":%u,\"total\":%u,\"rst\":%d,\"battery\":\"%s\",\"idle_minutes\":%u,\"auto_shutdown_enabled\":%u,\"auto_shutdown_minutes\":%u,\"utc\":%lu,\"rtc_utc\":%lu,\"rtc_read_ok\":%d,\"rtc_rate_ppm\":%ld,\"rtc_sample_seconds\":%lu,\"monotonic_us\":%lld,\"rtc_read_us\":%lld,\"system_utc\":%lld,\"timezone_minutes\":%d,\"clock12h\":%d,\"font_active_id\":\"%s\",\"font_requested_id\":\"%s\",\"psram_free\":%u,\"psram_largest\":%u,\"psram_min_free\":%u,\"internal_free\":%u,\"message\":\"%s\",\"power_initialized\":%d,\"power_safe\":%d,\"power_gate\":%d,\"online_flags\":%u,\"online_state\":%d,\"online_busy\":%d,\"online_received\":%u,\"online_total\":%u,\"online_message\":\"%s\",\"shake_configured\":%d,\"shake_in_tilt\":%d,\"shake_sample_mg\":%ld,\"read_orientation\":%u,\"page_animation\":%u,\"ripple_attempts\":%u,\"ripple_successes\":%u,\"ripple_cleanups\":%u,\"ripple_result\":%d,\"wr_sync_local\":%d,\"wr_sync_cloud\":%d}\n",
+    printf("@FOLIO %u STATUS {\"view\":%d,\"width\":%d,\"height\":%d,\"card\":%d,\"books\":%u,\"wifi\":%d,\"connecting\":%d,\"weread\":%d,\"busy\":%d,\"completed\":%u,\"total\":%u,\"rst\":%d,\"battery\":\"%s\",\"idle_minutes\":%u,\"auto_shutdown_enabled\":%u,\"auto_shutdown_minutes\":%u,\"utc\":%lu,\"rtc_utc\":%lu,\"rtc_read_ok\":%d,\"rtc_rate_ppm\":%ld,\"rtc_sample_seconds\":%lu,\"monotonic_us\":%lld,\"rtc_read_us\":%lld,\"system_utc\":%lld,\"timezone_minutes\":%d,\"clock12h\":%d,\"font_active_id\":\"%s\",\"font_requested_id\":\"%s\",\"psram_free\":%u,\"psram_largest\":%u,\"psram_min_free\":%u,\"internal_free\":%u,\"message\":\"%s\",\"power_initialized\":%d,\"power_safe\":%d,\"power_gate\":%d,\"online_flags\":%u,\"online_state\":%d,\"online_busy\":%d,\"online_received\":%u,\"online_total\":%u,\"online_message\":\"%s\",\"shake_configured\":%d,\"shake_in_tilt\":%d,\"shake_sample_mg\":%ld,\"read_orientation\":%u,\"page_animation\":%u,\"ripple_attempts\":%u,\"ripple_successes\":%u,\"ripple_cleanups\":%u,\"ripple_result\":%d,\"wr_sync_local\":%d,\"wr_sync_cloud\":%d,\"downloaded\":%u,\"partial\":%d}\n",
         id,(int)s_view,width(),height(),s_card_ready,(unsigned)s_book_count,net.connected,net.connecting,
         (int)wr.state,wr.busy,(unsigned)wr.completed,(unsigned)wr.total,(int)esp_reset_reason(),battery,
         (unsigned)s_settings.idle_minutes,(unsigned)s_settings.auto_shutdown_enabled,
@@ -72,7 +72,7 @@ static void debug_status(unsigned id) {
         s_shake_configured?1:0,s_shake_detector.in_tilt?1:0,(long)s_shake_detector.last_sample_mg,
         (unsigned)s_settings.read_orientation,(unsigned)s_settings.page_animation,(unsigned)s_ripple_attempts,(unsigned)s_ripple_successes,
         (unsigned)s_ripple_cleanups,folio_page_turn_last_result(),
-        (int)wr.sync_local,(int)wr.sync_cloud);
+        (int)wr.sync_local,(int)wr.sync_cloud,(unsigned)wr.downloaded,(int)wr.partial);
 }
 static void debug_execute(const folio_debug_command_t* c) {
     // Observation is not user activity: STATUS/SCREEN must not prevent idle lock.
