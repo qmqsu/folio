@@ -464,7 +464,7 @@ static bool skip_chapter_heading(text_cursor_t* cursor, const char* title) {
     for (const char* p = title; *p && used + 4 < sizeof(flat);) {
         const char* next = p;
         uint32_t cp = folio_utf8_next(&next);
-        if (cp == ' ' || cp == 0x3000 || cp == 0xa0) { p = next; continue; }
+        if (cp == ' ' || cp == 0x3000 || cp == 0xa0 || cp == 0x200b || cp == 0xfeff) { p = next; continue; }
         size_t length = (size_t)(next - p);
         memcpy(flat + used, p, length); used += length; p = next;
     }
@@ -482,7 +482,8 @@ static bool skip_chapter_heading(text_cursor_t* cursor, const char* title) {
         for (; i < 400; ++i) {
             token = cursor_peek(cursor, i);
             if (!token || token->cp == '\n') break;
-            if (token->cp == ' ' || token->cp == 0x3000 || token->cp == 0xa0) continue;
+            if (token->cp == ' ' || token->cp == 0x3000 || token->cp == 0xa0 ||
+                token->cp == 0x200b || token->cp == 0xfeff) continue;
             uint32_t cp = token->cp;
             char utf8[4];
             size_t bytes = 0;
@@ -494,7 +495,14 @@ static bool skip_chapter_heading(text_cursor_t* cursor, const char* title) {
             ++count;
         }
         text[length] = 0;
-        if (count < 3 || count > 40 || !strstr(flat, text)) return consumed;
+        bool same = count >= 3 && count <= 40 && strstr(flat, text);
+        if (!same && count >= 2 && count <= 40) {
+            /* TOC and body may spell the ordinal differently (第1章 / 第一章). */
+            bool line_label = text[0] == '\xe7' && strstr(text, "\xe7\xab\xa0") != NULL;
+            bool flat_label = flat[0] == '\xe7' && strstr(flat, "\xe7\xab\xa0") != NULL;
+            same = line_label && flat_label;
+        }
+        if (!same) return consumed;
         if (marker) cursor_consume(cursor);
         for (;;) {
             token = cursor_peek(cursor, 0);
@@ -504,7 +512,6 @@ static bool skip_chapter_heading(text_cursor_t* cursor, const char* title) {
         token = cursor_peek(cursor, 0);
         if (token && token->cp == '\n') cursor_consume(cursor);
         consumed = true;
-        if (!marker) return consumed;
     }
     return consumed;
 }
@@ -519,6 +526,17 @@ static bool chapter_opening(folio_reader_t* reader, page_layout_t* page, uint32_
     if (!title || !*title) return false;
     char label[64]; const char* rest = title;
     if (!chapter_label(title, label, sizeof(label), &rest)) return false;
+    /* A chapter usually starts with a newline or spaces; they are invisible in
+     * layout but hide the heading from detection, leaving the source title
+     * duplicated under the block. Consume them first. */
+    for (;;) {
+        const text_token_t* lead = cursor_peek(cursor, 0);
+        if (!lead) return false;
+        uint32_t cp = lead->cp;
+        if (cp != '\n' && cp != ' ' && cp != '\t' && cp != 0x3000 && cp != 0xa0 &&
+            cp != 0x200b && cp != 0xfeff) break;
+        cursor_consume(cursor);
+    }
     const text_token_t* first = cursor_peek(cursor, 0);
     if (!first) return false;
     bool heading = first->cp == 0x1d;

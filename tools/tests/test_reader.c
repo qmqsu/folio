@@ -370,7 +370,7 @@ static void test_empty_frontmatter_boundary(void) {
     const folio_weread_chapter_t chapters[] = {
         {"cover", "封面"}, {"blank", "扉页"}, {"copyright", "版权信息"}, {"body", "第一章"}
     };
-    const char* contents[] = {"\n\n", " \n", "版权信息\n作者：测试作者\n版权所有。", "第一章\n正文内容。"};
+    const char* contents[] = {"\n\n", " \n", "版权信息\n作者：测试作者\n版权所有。", "\n 第一章\n正文内容。"};
     char error[256]; folio_book_t book = {0};
     folio_weread_cache_writer_t* writer = folio_weread_cache_begin("frontmatter", "版权页分页测试", "作者",
         chapters, 4, error, sizeof(error));
