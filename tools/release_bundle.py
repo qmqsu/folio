@@ -135,6 +135,7 @@ def validate_acceptance(raw, provenance):
             {"version": "1.0.7", "source_commit": "10f9327c5c9df63db615448a98d9509e61968c6b", "app_sha256": "c8bb03f1f114ebf0fee9bf2b50c9fcb8fd144fc7d1274468be0bdbc2d0c55265"},
             {"version": "1.1.0", "source_commit": "cfdbce35a460e62029579f2eeeb861e5486f2789", "app_sha256": "5869e99e22d75fe25d481225467023f15519a714a166bc9e7b5e46ce1dd539ae"},
             {"version": "1.1.2", "source_commit": "3af60a3d68239b73e7818ef0c11310f4d3eec570", "app_sha256": "3c498cdbcb40378a56d3b69f70a45e7500e76522975aa783b53a2ffb95d72780"},
+            {"version": "1.1.3", "source_commit": "e6efad23334cc2f000b11c42dfdb9794ddf43ce8", "app_sha256": "59c7f7807c2c8a8deb1cc3c1744661e07ea0ec62fdae81fb0698d316e7459f6f"},
             {"version": WAIVER_0840_VERSION, "source_commit": WAIVER_0840_COMMIT, "app_sha256": WAIVER_0840_APP_SHA256},
         ]
         identity = next((candidate for candidate in candidates if all(provenance.get(k) == v for k, v in candidate.items())), None)
