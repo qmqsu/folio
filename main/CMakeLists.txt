@@ -67,3 +67,7 @@ idf_component_register(
 )
 set_source_files_properties("net/weread/vendor/cjson/cJSON.c" PROPERTIES COMPILE_DEFINITIONS "CJSON_NESTING_LIMIT=32")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE FOLIO_RELEASE_SEQUENCE=${FOLIO_RELEASE_SEQUENCE}u)
+
+# Leave room in both 3 MiB OTA slots. These network paths are I/O bound.
+set_source_files_properties("net/weread/folio_weread_client.cc"
+    PROPERTIES COMPILE_OPTIONS "-Os")

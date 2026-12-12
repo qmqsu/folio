@@ -46,7 +46,7 @@ bool folio_epub_prepare(const char* path, folio_epub_t* epub, char* error, size_
     }
     return true;
 }
-void folio_epub_free(folio_epub_t* epub) { free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
+void folio_epub_free(folio_epub_t* epub) { free(epub->notes); free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
 
 // Access internal layout for geometry and transactional-failure assertions.
 #include "../../main/book/folio_reader.c"
@@ -330,6 +330,216 @@ static void test_reflow_seek_epub(void) {
     folio_reader_close(reader);
     free(content);
 }
+static void test_note_reflow(void) {
+    const folio_weread_chapter_t chapter = {"n", "Notes"};
+    char raw[4096] = "<body><p>";
+    for (unsigned i = 0; i < 20; ++i) {
+        char tag[96];
+        snprintf(tag, sizeof(tag), "<span data-wr-footnote='label%u'>*</span>", i);
+        strcat(raw, tag);
+    }
+    strcat(raw, "<a href='#long'>");
+    size_t used = strlen(raw);
+    memset(raw + used, 'x', 260); raw[used + 260] = 0;
+    strcat(raw, "</a>末<span data-wr-footernote='最后一次'/><a href='#fig1'><img src='pic.jpg'/></a></p>"
+                "<p id='fig1'>插图</p><p id='long'>跨页</p></body>");
+    folio_book_t book = {0}; char error[128], text[64];
+    folio_weread_cache_writer_t* w = folio_weread_cache_begin("notePages", "Notes", "", &chapter, 1, error, sizeof(error));
+    assert(w && folio_weread_cache_write_chapter(w, 0, (const uint8_t*)raw, strlen(raw), FOLIO_WEREAD_XHTML, error, sizeof(error)));
+    assert(folio_weread_cache_publish(w, book.path, sizeof(book.path), error, sizeof(error)));
+    folio_weread_cache_close(w);
+    folio_reader_t* reader = open_book(&book);
+    unsigned labels = 0, letters = 0, marker = 0, picture = 0;
+    do {
+        if (folio_reader_image_key(reader)) ++picture;
+        const page_layout_t* page = reader->page;
+        for (size_t j = 0; j < page->line_count; ++j) {
+            const line_layout_t* line = &page->lines[j];
+            for (unsigned i = 0; i < line->count; ++i) {
+                const glyph_placement_t* g = &page->placements[line->first + i];
+                if (g->codepoint != '*' && g->codepoint != 'x' && g->codepoint != 0x6ce8) continue;
+                const char* key = folio_reader_note_at(reader, line_glyph_x(reader, line, i) + 4, g->baseline - 4);
+                assert(key);
+                if (g->codepoint == 'x' && ++letters != 1 && i) continue;
+                assert(folio_reader_note_text(reader, key, text, sizeof(text)));
+                if (g->codepoint == '*') {
+                    char expected[32];
+                    snprintf(expected, sizeof(expected), "label%u", labels++);
+                    assert(!strcmp(text, expected));
+                } else if (g->codepoint == 'x') assert(!strcmp(text, "跨页"));
+                else { assert(!strcmp(text, "最后一次")); ++marker; }
+            }
+        }
+    } while (folio_reader_next(reader));
+    assert(!*folio_reader_error(reader) && labels == 20 && letters == 260 && marker == 1 && picture == 1);
+    folio_reader_close(reader);
+}
+static bool fixture_info(const char* file, unsigned* w, unsigned* h, bool* transparent) {
+    FILE* f = fopen(file, "rb");
+    assert(f);
+    int kind = fgetc(f);
+    *transparent = kind == '0';
+    assert(fclose(f) == 0);
+    *w = kind == '2' ? 83 : 1500;
+    *h = kind == '2' ? 78 : 643;
+    return true;
+}
+static unsigned glyph_images;
+static bool draw_fixture(const char* book, const char* key, uint8_t* framebuffer, int x, int y, int size) {
+    assert(book && strlen(key) == 16 && framebuffer);
+    assert(size > 0 && size <= font.height && x >= 0 && y >= 0 && x + size <= screen_width && y + size <= screen_height);
+    ++glyph_images;
+    return true;
+}
+static bool write_fixture(void* ctx, const char* url, const char* key) {
+    char path[256], name[32];
+    snprintf(name, sizeof(name), "img-%s.png", key);
+    assert(folio_wr_aux(ctx, name, path, sizeof(path)));
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    assert(fputs(strstr(url, "map") ? "0placeholder" : strstr(url, "han") ? "2character" : "1illustration", f) >= 0);
+    assert(fclose(f) == 0);
+    return true;
+}
+static void test_opening_decoration_and_media(void) {
+    const folio_weread_chapter_t toc[] = {
+        {"a", "十五"}, {"b", "第一部分 春天"}, {"c", "第二章 早春"}, {"d", "第三章"},
+        {"e", "第四节 夜"}, {"f", "第五章"}, {"g", "第六章"}, {"h", "第七章 夜"},
+        {"i", "第八章 春天里我们一起去看远处的山"}, {"j", "图例"}, {"k", "图字"},
+        {"l", "十六"}, {"m", "十七"}, {"n", "十八"}
+    };
+    const char* raw[] = {
+        "<body><p>■■■</p><h2>十五</h2><p>正文</p></body>",
+        "<body>\n   \n  <img src='map.png'/><h1>第一部分</h1><p>春天</p><p>内容</p></body>",
+        "<body>  \n　\u200b<h2>第 2 章</h2><p>原文。</p></body>",
+        "<body>\n   \n  <p>原文。</p></body>",
+        "<body><h2>第四节</h2><p>夜</p><p>正文。</p></body>",
+        "<body><p>第五章的故事要从昨天讲起。</p></body>",
+        "<body>\n <h2>第六章</h2><p>甲</p><img src='one.jpg'/><img src='two.jpg'/><p>乙</p></body>",
+        "<body><h1>第七章 夜<span data-wr-footernote='标题注释'></span></h1><p>正文</p></body>",
+        "<body><h2>第八章 春天里我们一起去看远处的山</h2><p>正文</p></body>",
+        "<body><span data-wr-footernote='图解'/><img src='chart.png'/><p>题</p></body>",
+        "<body><p>南山曰<img src='han.png'/>山[1]。<img src='han2.png'/>末</p><p>【注释】</p><p>[1]山名</p></body>",
+        "<body><h2>十六</h2><p>■ ■ ■</p><p>正</p><p>■■■</p><p>文</p></body>",
+        "<body><p>■■■正文</p><h2>十七</h2></body>",
+        "<body><h2>十八</h2><p><span data-wr-footernote='示例'>■■■</span></p><p>文字</p></body>"
+    };
+    char error[192]; folio_book_t book = {0};
+    size_t count = sizeof(toc) / sizeof(*toc);
+    folio_weread_cache_writer_t* writer = folio_weread_cache_begin("layout", "Layout", "", toc, count, error, sizeof(error));
+    assert(writer);
+    for (size_t i = 0; i < count; ++i)
+        assert(folio_weread_cache_write_chapter(writer, i, (const uint8_t*)raw[i], strlen(raw[i]), FOLIO_WEREAD_XHTML, error, sizeof(error)));
+    assert(folio_weread_cache_publish(writer, book.path, sizeof(book.path), error, sizeof(error)));
+    assert(folio_weread_cache_images(writer, 1, write_fixture, book.path));
+    assert(folio_weread_cache_images(writer, 9, write_fixture, book.path));
+    assert(folio_weread_cache_images(writer, 10, write_fixture, book.path));
+    folio_weread_cache_close(writer);
+    folio_reader_t* reader = open_book(&book);
+    assert(!reader->page->title_index && reader->page->placement_count == 4);
+    assert(reader->page->lines[0].heading && reader->page->placements[0].codepoint == 0x5341);
+    assert(folio_reader_jump_chapter(reader, 1));
+    assert(reader->page->start == reader->epub.chapters[1].offset && !reader->page->placement_count);
+    assert(folio_reader_image_key(reader) && strlen(folio_reader_image_key(reader)) == 16);
+    assert(folio_reader_next(reader) && reader->page->placements[0].codepoint == 0x7b2c);
+    assert(folio_reader_previous(reader) && folio_reader_image_key(reader));
+    assert(folio_reader_jump_chapter(reader, 2));
+    assert(!reader->page->title_index && reader->page->lines[0].heading);
+    assert(folio_reader_jump_chapter(reader, 3));
+    assert(reader->page->title_index == 4 && reader->page->placements[0].codepoint == 0x539f);
+    assert(folio_reader_jump_chapter(reader, 4));
+    assert(reader->page->title_index == 5 && reader->page->placements[0].codepoint == 0x6b63);
+    assert(folio_reader_jump_chapter(reader, 5));
+    assert(reader->page->placements[0].codepoint == 0x7b2c && reader->page->placement_count == 13);
+    assert(folio_reader_jump_chapter(reader, 6));
+    assert(reader->page->title_index == 7 && reader->page->placements[0].codepoint == 0x7532);
+    assert(folio_reader_next(reader) && folio_reader_image_key(reader));
+    char first[17]; strcpy(first, folio_reader_image_key(reader));
+    assert(folio_reader_next(reader) && folio_reader_image_key(reader) && strcmp(first, folio_reader_image_key(reader)));
+    assert(folio_reader_next(reader) && reader->page->placements[0].codepoint == 0x4e59);
+    assert(folio_reader_next(reader) && !reader->page->title_index);
+    bool found = false;
+    for (unsigned i = 0; i < reader->page->placement_count; ++i)
+        if (reader->page->placements[i].note_key) found = true;
+    assert(found);
+    assert(folio_reader_next(reader) && !reader->page->title_index && reader->page->placement_count >= 18);
+    folio_reader_options_t options = reader->options;
+    options.image_info = fixture_info;
+    options.draw_inline = draw_fixture;
+    assert(folio_reader_set_options(reader, &options));
+    assert(folio_reader_jump_chapter(reader, 1) && !folio_reader_image_key(reader));
+    assert(reader->page->start == reader->epub.chapters[1].offset);
+    assert(reader->page->placements[0].codepoint == 0x7b2c);
+    assert(folio_reader_jump_chapter(reader, 9));
+    int w, h;
+    assert(folio_reader_image_size(reader, &w, &h) && w == screen_width - 2 * options.margin && h == 643 * w / 1500);
+    assert(reader->page->placements[0].baseline > TOP_MARGIN + h && reader->page->placements[0].note_key);
+    assert(reader->page->placements[1].codepoint == 0x9898);
+    assert(folio_reader_next(reader) && !folio_reader_image_key(reader));
+    const glyph_placement_t* g = reader->page->placements;
+    assert(g[3].codepoint == 0x1e && g[4].codepoint == 0x5c71 && g[5].codepoint == '[');
+    assert(g[5].note_key && g[5].baseline == g[7].baseline && g[7].codepoint == ']');
+    assert(!folio_reader_note_at(reader, g[3].x, g[3].baseline - 1));
+    uint8_t frame = 0;
+    folio_reader_draw(reader, &frame);
+    assert(glyph_images == 2);
+    assert(folio_reader_next(reader) && reader->page->title_index == 12);
+    assert(reader->page->placement_count == 5 && reader->page->placements[0].codepoint == 0x6b63);
+    assert(reader->page->placements[1].codepoint == 0x25a0);
+    assert(folio_reader_next(reader) && !reader->page->title_index && reader->page->placement_count == 7);
+    assert(folio_reader_next(reader) && !reader->page->title_index && reader->page->placements[2].note_key);
+    assert(!folio_reader_next(reader));
+    folio_reader_close(reader);
+}
+
+static void test_weread_annotations(void) {
+    const folio_weread_chapter_t toc[] = {{"n1","Notes"}, {"n2","Other"}};
+    const char* raw =
+        "<body><h1>A<a href='#q'>1</a></h1>"
+        "<p>前<span class='reader_footer_note' data-wr-footernote='内联&amp;注释'></span>后"
+        "<img src='icon.png' data-wr-footnote='图片脚注'/>文<a href='#r'>[2]</a>"
+        "<a href='#x'><span data-wr-footernote='嵌套'>*</span></a>"
+        "<a href='#y'><img src='icon.png' data-wr-footnote='嵌图'/></a>"
+        "<a href='#z'>3</a><a href='#w'>4</a></p>"
+        "<aside id='q'>标题注释</aside><p id='r'>第二<em>个</em>注释</p>"
+        "<p><a name='z'></a>段落</p><p><a id='w' href='#back'>4</a>回链</p></body>";
+    char error[128]; folio_book_t book = {0};
+    folio_weread_cache_writer_t* writer = folio_weread_cache_begin("annotations", "Notes", "", toc, 2, error, sizeof(error));
+    assert(writer);
+    assert(folio_weread_cache_write_chapter(writer, 0, (const uint8_t*)raw, strlen(raw), FOLIO_WEREAD_XHTML, error, sizeof(error)));
+    assert(folio_weread_cache_write_chapter(writer, 1, (const uint8_t*)"Text", 4, FOLIO_WEREAD_TEXT, error, sizeof(error)));
+    assert(folio_weread_cache_publish(writer, book.path, sizeof(book.path), error, sizeof(error)));
+    folio_weread_cache_close(writer);
+    folio_reader_t* reader = open_book(&book);
+    const char* expected[] = {"标题注释", "内联&注释", "图片脚注", "第二个注释", "嵌套", "嵌图", "段落", "4回链"};
+    size_t total = sizeof(expected) / sizeof(*expected);
+    assert(reader->epub.note_count == total);
+    while (folio_reader_paginate_step(reader, 2)) {}
+    assert(!folio_reader_image_key(reader));
+    uint64_t previous = 0;
+    unsigned count = 0;
+    for (unsigned row = 0; row < reader->page->line_count; ++row) {
+        const line_layout_t* line = &reader->page->lines[row];
+        for (unsigned i = 0; i < line->count; ++i) {
+            const glyph_placement_t* glyph = &reader->page->placements[line->first + i];
+            if (!glyph->note_key || glyph->note_key == previous) continue;
+            int x = line_glyph_x(reader, line, i);
+            if (!count) assert(line->heading && x > glyph->x + 20);
+            font.height = 56; // The footer uses different metrics from the body.
+            const char* key = folio_reader_note_at(reader, x + 4, glyph->baseline - 5);
+            font.height = 20;
+            char text[96];
+            assert(key && folio_reader_note_text(reader, key, text, sizeof(text)));
+            assert(count < total && !strcmp(text, expected[count]));
+            previous = glyph->note_key; ++count;
+        }
+    }
+    assert(count == total && !folio_reader_note_at(reader, 2, 2));
+    assert(folio_reader_position(reader) == 0);
+    assert(folio_reader_next(reader) && !folio_reader_note_at(reader, 2, 2));
+    assert(folio_reader_previous(reader) && reader->epub.note_count == total);
+    folio_reader_close(reader);
+}
 static void test_weread_reader(void) {
     const folio_weread_chapter_t chapters[] = {{"chapter1", "云端第一章"}, {"chapter2", "云端第二章"}};
     char error[256]; folio_book_t book = {0};
@@ -362,9 +572,15 @@ static void test_weread_reader(void) {
     snprintf(book.path,sizeof(book.path),"%s",exported);
     reader = open_book(&book); assert(folio_reader_position(reader) == 0); assert(folio_reader_bookmark_count(reader) == 0);
     assert(folio_reader_chapter_count(reader) == 2); assert(folio_reader_jump_chapter(reader, 1)); folio_reader_close(reader);
-    folio_book_t found[128]; size_t count = folio_library_scan(found, 128); bool matched = false;
-    for (size_t i = 0; i < count; ++i) if (!strcmp(found[i].path, book.path)) { matched = true; assert(!strcmp(found[i].title, "云端书名")); }
-    assert(matched);
+    const char portable[] = BOOK_DIR "/独立副本 [wr-61].epub";
+    FILE* file = fopen(portable, "wb"); assert(file && !fclose(file));
+    folio_book_t found[128]; size_t count = folio_library_scan(found, 128);
+    bool matched = false, fallback = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!strcmp(found[i].path, book.path)) { matched = true; assert(!strcmp(found[i].title, "云端书名")); }
+        if (!strcmp(found[i].path, portable)) { fallback = true; assert(!strcmp(found[i].title, "独立副本 [wr-61]")); }
+    }
+    assert(matched && fallback);
 }
 static void test_empty_frontmatter_boundary(void) {
     const folio_weread_chapter_t chapters[] = {
@@ -529,6 +745,9 @@ int main(void) {
     test_bom_gbk_and_punctuation();
     test_reflow_seek_epub();
     test_weread_reader();
+    test_opening_decoration_and_media();
+    test_weread_annotations();
+    test_note_reflow();
     test_empty_frontmatter_boundary();
     test_chapter_display_context();
     puts("reader: pagination, restart/backtracking, torn slots, source replacement, I/O rollback, encoding, punctuation, reflow, EPUB integration passed");

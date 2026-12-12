@@ -8,12 +8,15 @@
 #include "../../main/book/folio_cover.c"
 
 static int fail_allocations;
+static size_t largest_block = SIZE_MAX;
+static unsigned rejected_blocks;
 static unsigned epub_calls, clipped;
 static const char* fixture_root;
 static uint8_t framebuffer[684*1216];
 void* heap_caps_malloc(size_t size, unsigned caps) {
     (void)caps;
     if (fail_allocations) return NULL;
+    if (size > largest_block) { ++rejected_blocks; return NULL; }
     return malloc(size);
 }
 int epd_rotated_display_width(void) { return 684; }
@@ -111,6 +114,88 @@ static void test_wallpaper(void) {
     fail_allocations=1;assert(!folio_cover_draw_image(path,framebuffer,(EpdRect){0,0,684,1216}));fail_allocations=0;
     assert(!s_work_live && !clipped);
 }
+static void test_packed_png(void) {
+    for (unsigned depth = 1; depth <= 4; depth *= 2) {
+        for (unsigned indexed = 0; indexed <= 1; ++indexed) {
+            char name[32];
+            snprintf(name, sizeof(name), "%s-%u.png", indexed ? "indexed" : "gray", depth);
+            size_t size; unsigned w, h;
+            uint8_t* source = read_fixture(name, &size); assert(source);
+            uint8_t* pixels = cover_decode(source, size, &w, &h);
+            assert(pixels && w == 11 && h == 3 && !s_png_remaining && s_png_finished);
+            unsigned mask = (1u << depth) - 1;
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+                unsigned gray = ((x + y) & mask) * 255u / mask;
+                // A fully transparent black and a half-transparent red on white.
+                if (indexed) gray = (x + y) & 1 ? 166 : 255;
+                assert(pixels[y * w + x] == gray);
+            }
+            assert(folio_cover_draw_bytes_fit(source, size, framebuffer, (EpdRect){2, 2, 11, 3}));
+            free(pixels); free(source); assert(!s_work_live);
+        }
+    }
+    size_t size; unsigned w, h;
+    uint8_t* source = read_fixture("gray-key.png", &size); assert(source);
+    uint8_t* pixels = cover_decode(source, size, &w, &h);
+    assert(pixels && pixels[0] == 255 && pixels[1] == 85 && pixels[2] == 170 && pixels[3] == 255);
+    free(pixels); free(source);
+    const char* invalid[] = {"packed-long.png", "packed-short.png", "packed-index.png", "packed-alpha.png",
+                             "packed-bad-key.png", "packed-rgb.png", "packed-interlaced.png"};
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) test_decode(invalid[i], false, 0, 0);
+}
+static void test_fragmented_illustration(void) {
+    size_t size;
+    uint8_t* source = read_fixture("large.jpg", &size); assert(source);
+    const EpdRect page = {0, 0, 684, 1216};
+    largest_block = 800000; // Fits a display-sized image, not the full 800x1200 planes.
+    rejected_blocks = 0;
+    memset(framebuffer, 33, sizeof(framebuffer));
+    assert(folio_cover_draw_bytes_fit(source, size, framebuffer, page));
+    assert(rejected_blocks && !s_work_live && !clipped);
+    assert(framebuffer[0] == 255 && framebuffer[1215*684] == 255);
+    assert(framebuffer[608*684+342] != 255 && framebuffer[608*684+342] != 33);
+    // Original cover and wallpaper paths must keep their allocation policy.
+    assert(!folio_cover_draw_bytes(source, size, framebuffer, page));
+    assert(!folio_cover_draw_bytes_fit(source, size/2, framebuffer, page));
+    char path[1024]; path_for("large.jpg", path);
+    assert(folio_cover_draw_image_fit(path, framebuffer, page));
+    unsigned w, h;
+    assert(!folio_cover_decode_legacy_jpeg_file(path, 684, 1216, &w, &h, NULL, NULL, NULL));
+    path_for("missing-restart.jpg", path);
+    assert(!folio_cover_draw_image_fit(path, framebuffer, page));
+    largest_block = SIZE_MAX; free(source); assert(!s_work_live);
+}
+static void test_image_info(void) {
+    const struct { const char* name; unsigned w, h; bool clear; } cases[] = {
+        {"large.jpg", 800, 1200, false}, {"wide.png", 400, 100, false},
+        {"rgba.png", 600, 900, false}, {"transparent.png", 100, 50, true},
+        {"clear.png", 720, 436, true}, {"last-dot.png", 720, 436, false},
+        {"clear-indexed.png", 11, 3, true}, {"indexed-1.png", 11, 3, false},
+        {"clear-large.png", 720, 436, false}
+    };
+    char path[1024];
+    unsigned w, h;
+    bool clear;
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        path_for(cases[i].name, path);
+        clear = !cases[i].clear;
+        assert(folio_cover_image_info(path, &w, &h, &clear));
+        assert(w == cases[i].w && h == cases[i].h && clear == cases[i].clear && !s_work_live);
+    }
+    const char* invalid[] = {"missing.png", "bad.jpg", "clear-bad-crc.png", "clear-short.png", "truncated.png"};
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
+        path_for(invalid[i], path);
+        clear = true;
+        (void)folio_cover_image_info(path, &w, &h, &clear);
+        assert(!clear && !s_work_live);
+    }
+    path_for("clear.png", path);
+    clear = true;
+    largest_block = 16384; // Insufficient for PNGLE's inflate window.
+    assert(folio_cover_image_info(path, &w, &h, &clear) && !clear && !s_work_live);
+    largest_block = SIZE_MAX;
+    assert(folio_cover_image_info(path, &w, &h, &clear) && clear && !s_work_live);
+}
 int main(int argc,char**argv) {
     assert(argc==2);fixture_root=argv[1];
     test_decode("rgba.png",true,192,288);
@@ -141,6 +226,9 @@ int main(int argc,char**argv) {
     test_cache_and_layout();
     test_scale_coordinates();
     test_wallpaper();
+    test_packed_png();
+    test_fragmented_illustration();
+    test_image_info();
     // Deterministic corruption of the original PNG and JPEG under ASan/UBSan.
     const char* names[]={"rgba.png","large.jpg"};uint32_t random=0x12345678;
     for(unsigned kind=0;kind<2;++kind) {

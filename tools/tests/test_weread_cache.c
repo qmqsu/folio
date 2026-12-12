@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include "folio_weread_cache.h"
 
-static bool cancel_now;
+static bool cancel_now, fat_rename;
 static int fail_write_after = -1, fail_sync_after = -1, fail_rename_after = -1;
 static unsigned write_calls, sync_calls, rename_calls;
 static size_t checked_write(const void* p, size_t n, size_t count, FILE* f) {
@@ -27,6 +27,7 @@ static int checked_sync(int fd) {
 }
 static int checked_rename(const char* a, const char* b) {
     ++rename_calls;
+    if (fat_rename && !access(b, F_OK)) { errno = EEXIST; return -1; }
     if (fail_rename_after == 0) { fail_rename_after = -1; errno = EIO; return -1; }
     if (fail_rename_after > 0) --fail_rename_after;
     return rename(a, b);
@@ -105,6 +106,58 @@ static void test_illustration_offsets(void) {
     map_roundtrip((uint32_t)(strstr(text,"归途")-text),utf16_prefix(raw,"归途"));
     folio_weread_position_t pos;assert(!folio_weread_cache_local_to_cloud(path,(uint32_t)(image-text)+1,&pos,error,sizeof(error)));
     free(text);folio_weread_cache_close(w);
+}
+static void test_numbered_notes(void) {
+    const char* raw =
+        "<body><p>【原文】</p><p>山<sup>[<span>1</span>]</sup>。多金玉[2]。"
+        "<span data-wr-footernote='独立'>[3]</span>甲<a href='#x'>[4]</a>"
+        "乙<a href='https://example.com'>[5]</a>。缺[8]</p>"
+        "<h3>【<span>注</span>释】</h3><p>　<sup>[1]</sup><img src='glyph.jpg'/>（què）山</p>"
+        "<p>[2]多玉[3]重复[4]重复[5]普通链接</p>"
+        "<p>【译文】</p><p>无关[9]</p><p>【原文】</p>"
+        "<p>再次&#91;1&#93;。再见[1]。</p><p>【注】</p><p>[1]另一组</p><p>[9]无关</p>"
+        "<p>【译文】</p><p>三［２］</p><p>【注解】</p><p>［２］第三组</p>"
+        "<p>【译文】</p><p>注释段落[1]【注释】</p><p>[1]非标题</p>"
+        "<p>【原文】</p><p>[1][2] a[1]</p><p>【注释】</p><p>[1]数组</p><p>[2]数组</p>"
+        "<aside id='x'>原链接</aside></body>";
+    folio_weread_cache_writer_t* w = begin("numbered");
+    write_chapter(w, 0, raw, FOLIO_WEREAD_XHTML);
+    write_chapter(w, 1, "<p>某字[1]</p><p>【注释】</p><p>[1]另一章</p>", FOLIO_WEREAD_XHTML);
+    write_chapter(w, 2, "<p>代码[1]</p><p>【注释】示例</p><p>[1]列表</p>", FOLIO_WEREAD_XHTML);
+    publish(w);
+    folio_weread_cache_close(w);
+    folio_epub_t book;
+    expect(folio_weread_cache_prepare(path, &book, error, sizeof(error)));
+    char* original = body();
+    uint64_t version = folio_weread_cache_revision(path);
+    char first[80], out[128];
+    snprintf(first, sizeof(first), "[1]\x1e%016llx（què）山", (unsigned long long)hash("glyph.jpg", 9));
+    assert(strstr(original, first));
+    const char* expected[] = {first, "[2]多玉", "独立", "原链接", "[1]另一组", "[1]另一组", "［２］第三组", "[1]另一章"};
+    const char* labels[] = {"[1]", "[2]", "[3]", "[4]", "[1]", "[1]", "［２］", "[1]"};
+    size_t checked = 0;
+    for (unsigned c = 0; c < 3; ++c) {
+        const folio_epub_chapter_t* ch = book.chapters + c;
+        folio_note_span_t* refs = NULL;
+        size_t count = folio_weread_notes(path, ch, &refs);
+        assert(count == (c == 0 ? 7u : c == 1 ? 1u : 0u));
+        for (size_t i = 0; i < count; ++i, ++checked) {
+            assert((!i || refs[i].start >= refs[i-1].end) && refs[i].start >= ch->offset);
+            assert(refs[i].end - refs[i].start == strlen(labels[checked]));
+            assert(!memcmp(original + refs[i].start, labels[checked], strlen(labels[checked])));
+            expect(folio_weread_note_text(path, ch->wr_source, refs[i].key, out, sizeof(out)));
+            assert(!strcmp(out, expected[checked]));
+            if (!checked) {
+                map_roundtrip(refs[i].start, utf16_prefix(raw, "[<span>1"));
+                expect(folio_weread_note_text(path, ch->wr_source, refs[i].key, out, 20));
+                assert(!strcmp(out, "[1]")); // Never expose a partial image marker.
+            }
+        }
+        free(refs);
+    }
+    char* reopened = body();
+    assert(!strcmp(original, reopened) && folio_weread_cache_revision(path) == version);
+    free(original); free(reopened); free(book.chapters);
 }
 static void test_complete_toc(void) {
     const char* ids[] = {"10", "20", "30"};
@@ -232,7 +285,7 @@ static void test_publish_reuse_integrity(void) {
 }
 static void test_bounds_and_failures(void) {
     assert(!folio_weread_cache_begin("../evil", "x", "", toc, 3, error, sizeof(error)));
-    assert(!folio_weread_cache_begin("valid", "x", "", toc, 513, error, sizeof(error)));
+    assert(!folio_weread_cache_begin("valid", "x", "", toc, FOLIO_WEREAD_CHAPTER_LIMIT + 1, error, sizeof(error)));
     folio_weread_chapter_t duplicate[2] = {toc[0], toc[0]};
     assert(!folio_weread_cache_begin("dupe", "x", "", duplicate, 2, error, sizeof(error)));
     folio_weread_cache_writer_t* w = begin("bounds");
@@ -302,14 +355,14 @@ static void test_revision_and_maximum_toc(void) {
 }
 /* An upgraded firmware must keep reading a version 1 manifest: chapter
  * objects are content addressed, so only the manifest layout changed. */
-/* Public EPUBs are named by title only; identity comes from a path sidecar,
+/* Public EPUBs include the author when known; identity comes from a path sidecar,
  * same-title books get a readable suffix, and legacy names migrate in place. */
 static void test_public_names(void) {
     folio_weread_cache_writer_t* w = begin("name_a");
     write_chapter(w, 0, "<p>甲</p>", FOLIO_WEREAD_XHTML); publish(w);
     char first[256]; expect(folio_weread_cache_export(path, first, sizeof(first), error, sizeof(error)));
     folio_weread_cache_close(w);
-    assert(strstr(first, " [wr-") == NULL);
+    assert(!strcmp(first, BOOK_ROOT "/测试书（作者）.epub"));
     char id[64]; assert(folio_wr_path_id(first, id, sizeof(id)) && !strcmp(id, "name_a"));
     char hex[127]; assert(id_hex("name_a", hex));
     char legacy[256]; snprintf(legacy, sizeof(legacy), BOOK_ROOT "/测试书 [wr-%s].epub", hex);
@@ -321,16 +374,34 @@ static void test_public_names(void) {
     folio_weread_cache_close(w);
     assert(strcmp(second, first) && strstr(second, " (2).epub"));
     char id2[64]; assert(folio_wr_path_id(second, id2, sizeof(id2)) && !strcmp(id2, "name_b"));
-    w = begin("name_a"); write_chapter(w, 0, "<p>甲二</p>", FOLIO_WEREAD_XHTML); publish(w);
+    // A shelf refresh with an empty author must preserve the prior author
+    // and the same public path. FatFs refuses to replace a file via rename.
+    fat_rename = true;
+    w = folio_weread_cache_begin("name_a", "测试书", "　", toc, 3, error, sizeof(error));
+    assert(w); write_chapter(w, 0, "<p>甲二</p>", FOLIO_WEREAD_XHTML); publish(w);
     char again[256]; expect(folio_weread_cache_export(path, again, sizeof(again), error, sizeof(error)));
     assert(!strcmp(again, first));
+    assert(folio_wr_path_id(first, id, sizeof(id)) && !strcmp(id, "name_a"));
     folio_weread_cache_close(w);
+    // An old index with the previous size is only repairable for the same
+    // book and its verified export stamp.
+    char index[256]; assert(folio_wr_index_path(first, index, sizeof(index)));
+    FILE* file = fopen(index, "wb"); assert(file);
+    assert(fputs("name_a\n123\n", file) >= 0 && !fclose(file));
+    assert(!folio_wr_path_id(first, id, sizeof(id)));
+    fail_rename_after = 1; // Fail the replacement after moving the old sidecar.
+    assert(!folio_weread_cache_public_path(path, migrated, sizeof(migrated)));
+    uint64_t old_size;
+    assert(folio_wr_index_record(first, id, sizeof(id), &old_size));
+    assert(!strcmp(id, "name_a") && old_size == 123);
+    assert(folio_weread_cache_public_path(path, migrated, sizeof(migrated)));
+    assert(!strcmp(migrated, first) && folio_wr_path_id(first, id, sizeof(id)) && !strcmp(id, "name_a"));
+    fat_rename = false;
 }
 static bool count_image(void* ctx, const char* url, const char* key) {
     (void)url; (void)key; ++*(size_t*)ctx; return true;
 }
-/* A resumed download must not re-read chapters whose illustrations are known
- * to be complete; the flag lives in the record and survives a republish. */
+/* A completed chapter needs no further scan in the current session. */
 static void test_image_flag(void) {
     folio_weread_cache_writer_t* w = begin("image_flag");
     const char* raw = "<body><p>正文</p><img src=\"https://res.weread.qq.com/wrepub/a\"/></body>";
@@ -343,6 +414,44 @@ static void test_image_flag(void) {
     publish(w);
     folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
     assert(p.chapter_count == 1); free(p.chapters);
+    folio_weread_cache_close(w);
+}
+static bool check_lazy_image(void* ctx, const char* url, const char* key) {
+    assert(!strcmp(url, "../Images/real.png?a=1&b=2"));
+    assert(strlen(key) == 16);
+    strcpy(ctx, key);
+    return true;
+}
+static void test_legacy_image_upgrade(void) {
+    const char* raw = "<p>甲<img src='blank.png' data-src='../Images/real.png?a=1&amp;b=2'/>乙</p>";
+    char previous[64], file[256];
+    snprintf(previous, sizeof(previous), "甲\x1e%016llx乙\n", (unsigned long long)hash("blank.png", 9));
+    folio_weread_cache_writer_t* w = begin("old_images");
+    chapter_record_t* r = &w->manifest.records[0];
+    r->key = 1234; r->source_size = (uint32_t)strlen(raw); r->text_size = (uint32_t)strlen(previous);
+    r->kind = FOLIO_WEREAD_XHTML; r->source_hash = hash(raw, r->source_size);
+    r->text_hash = hash(previous, r->text_size); r->reserved = FOLIO_WEREAD_RECORD_IMAGES;
+    chapter_header_t h = {CHAPTER_MAGIC, CHAPTER_RICH, r->source_size, r->text_size,
+                          r->source_hash, r->text_hash, r->kind, 0, 0};
+    h.checksum = hash(&h, offsetof(chapter_header_t, checksum));
+    assert(object_path(file, "old_images", 'c', r->key));
+    FILE* f = fopen(file, "wb"); assert(f);
+    assert(fwrite(&h, sizeof(h), 1, f) == 1 && fputs(raw, f) >= 0 && fputs(previous, f) >= 0);
+    assert(!fclose(f) && checkpoint(w));
+    publish(w);
+    folio_weread_cache_close(w);
+    map_roundtrip(3, utf16_prefix(raw, "<img"));
+    map_roundtrip(20, utf16_prefix(raw, "乙"));
+    w = begin("old_images");
+    char key[17] = {0};
+    expect(folio_weread_cache_images(w, 0, check_lazy_image, key));
+    assert(key[0] && strncmp(key, previous + 4, 16));
+    publish(w);
+    char* text = body();
+    assert(text[3] == 0x1e && !strncmp(text + 4, key, 16));
+    map_roundtrip(3, utf16_prefix(raw, "<img"));
+    map_roundtrip(20, utf16_prefix(raw, "乙"));
+    free(text);
     folio_weread_cache_close(w);
 }
 static void test_legacy_manifest_upgrade(void) {
@@ -521,9 +630,11 @@ int main(void) {
     test_revision_and_maximum_toc(); test_publish_reuse_integrity();
     test_public_names();
     test_image_flag();
+    test_legacy_image_upgrade();
     test_legacy_manifest_upgrade();
     test_paths_and_invalid_pointer(); test_converter_adversarial(); test_epub_export_recovery();test_export_markup_complete();
     test_mapping_block_boundaries(); test_complete_toc();
+    test_numbered_notes();
     puts("WeRead cache: exact UTF16/UTF8 mapping, resume, snapshots, corruption and limits passed");
     return 0;
 }

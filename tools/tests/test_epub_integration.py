@@ -85,7 +85,7 @@ def main() -> None:
             '-I', str(ROOT / 'tools/tests/epub_integration_stubs'),
             '-I', str(ROOT / 'tools/tests/reader_stubs'), '-I', str(ROOT / 'main/book'), '-I', str(ROOT / 'main'),
             str(ROOT / 'tools/tests/test_epub_integration.c'),
-            *(str(ROOT / 'main/book' / name) for name in ('folio_font.c', 'folio_text.c', 'folio_gbk_table.c', 'folio_epub.c', 'folio_zip.c', 'folio_xml.c', 'folio_weread_cache.c')),
+            *(str(ROOT / 'main/book' / name) for name in ('folio_font.c', 'folio_text.c', 'folio_gbk_table.c', 'folio_epub.c', 'folio_zip.c', 'folio_xml.c', 'folio_weread_cache.c', 'folio_catalog.c')),
             str(ROOT / 'main/folio_storage.c'),
             str(folder/'pdf/libfolio_pdf.a'), '-pthread', '-lz', '-lm', '-o', str(binary),
         ], check=True)

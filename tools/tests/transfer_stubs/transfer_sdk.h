@@ -18,6 +18,11 @@ extern const char IP_EVENT[];
 #define ESP_EVENT_ANY_ID -1
 #define WIFI_EVENT_STA_START 1
 #define WIFI_EVENT_STA_DISCONNECTED 2
+#define WIFI_EVENT_STA_CONNECTED 5
+#define WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY 4
+#define WIFI_REASON_BEACON_TIMEOUT 200
+#define WIFI_BW20 1
+esp_err_t esp_wifi_set_bandwidth(int,int);
 #define IP_EVENT_STA_GOT_IP 3
 #define WIFI_AUTH_OPEN 0
 #define WIFI_AUTH_WPA2_PSK 3

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "folio_reader.h"
+#include "folio_catalog.h"
 #include "folio_epub.h"
 #include "folio_text.h"
 
@@ -26,6 +27,51 @@ static folio_reader_t* open_reader(const folio_book_t* book, folio_font_t* font)
     if (reader == NULL) fprintf(stderr, "real EPUB reader failed: %s\n", folio_reader_last_error());
     assert(reader != NULL);
     return reader;
+}
+
+static void test_mixed_weread_library(void) {
+    const folio_weread_chapter_t chapter = {"one", "正文"};
+    char paths[7][256], error[160];
+    folio_book_t books[10];
+    for (unsigned i = 0; i < 7; ++i) {
+        char id[32], pointer[256];
+        snprintf(id, sizeof(id), "mixed%u", i);
+        folio_weread_cache_writer_t* w = folio_weread_cache_begin(id, id, "林舟",
+            &chapter, 1, error, sizeof(error));
+        assert(w && folio_weread_cache_write_chapter(w, 0, (const uint8_t*)"sample", 6,
+                                                    FOLIO_WEREAD_TEXT, error, sizeof(error)));
+        assert(folio_weread_cache_publish(w, pointer, sizeof(pointer), error, sizeof(error)));
+        folio_weread_cache_close(w);
+        assert(folio_weread_cache_export(pointer, paths[i], sizeof(paths[i]), error, sizeof(error)));
+        if (i == 1) {
+            // Two previously cataloged exports lose their private cache. The
+            // public EPUB and its path sidecar remain on the card.
+            folio_catalog_t* old = folio_catalog_open();
+            size_t count = folio_library_scan(books, 10);
+            assert(old && count == 3 && folio_catalog_sync(old, books, count, 1, false));
+            assert(folio_catalog_touch(old, paths[0], 2) && folio_catalog_save(old));
+            folio_catalog_free(old);
+            for (unsigned j = 0; j < 2; ++j) {
+                assert(folio_wr_aux(paths[j], "entry.wrb", pointer, sizeof(pointer)));
+                assert(!unlink(pointer));
+            }
+        }
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        folio_catalog_t* catalog = folio_catalog_open();
+        size_t count = folio_library_scan(books, 10);
+        assert(count == 8 && folio_catalog_sync(catalog, books, count, 3, false));
+        for (unsigned j = 0; j < 7; ++j) {
+            const folio_catalog_metadata_t* meta = folio_catalog_metadata(catalog, paths[j]);
+            assert(meta && !strcmp(meta->author, "林舟") && meta->read == (j == 0));
+        }
+        size_t indexes[10];
+        folio_catalog_options_t query = {FOLIO_CATALOG_ALL, FOLIO_CATALOG_SORT_AUTHOR, "linzhou"};
+        assert(folio_catalog_select(catalog, books, count, &query, indexes, 10) == 7);
+        assert((!pass || !folio_catalog_dirty(catalog)) && folio_catalog_save(catalog));
+        folio_catalog_free(catalog);
+    }
+    puts("Mixed library: two portable WeRead EPUBs, five native downloads, author search and restart passed");
 }
 
 int main(int argc, char** argv) {
@@ -105,6 +151,7 @@ int main(int argc, char** argv) {
     assert(folio_reader_bookmark_count(reader) == 0);
     folio_reader_close(reader);
     folio_font_close(font);
+    test_mixed_weread_library();
     printf("real EPUB + TTF + reader integration: %u pages, %u codepoints; TOC, draw, bookmark, restart and reflow passed\n", pages, rendered);
     return 0;
 }

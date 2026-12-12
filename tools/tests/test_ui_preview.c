@@ -201,7 +201,7 @@ static char wr_last_value[16], mock_wr_path[256];
 static uint32_t mock_wr_position;
 static uint32_t mock_wr_saved_position;
 static bool mock_wr_saved;
-static unsigned mock_https_station_calls, mock_native_connect_calls;
+static unsigned mock_https_station_calls, mock_native_connect_calls, mock_configure_calls;
 static bool mock_network_start_transport(char* error,size_t cap) {
     if(error && cap)*error=0;
     if(!mock_network.has_credentials)return false;
@@ -215,7 +215,7 @@ void folio_network_get_status(folio_network_status_t* out){*out=mock_network;}
 bool folio_network_stop(void){if(!folio_transfer_stop())return false;mock_network.running=mock_network.connected=mock_network.connecting=false;return true;}
 folio_utc_source_t folio_network_take_utc(uint32_t* utc){(void)utc;return FOLIO_UTC_NONE;}
 bool folio_power_set_ntp_time(uint32_t utc){return folio_power_set_time(utc);}
-bool folio_network_configure(const char* s,const char* p,char* e,size_t c){(void)s;(void)p;(void)e;(void)c;mock_network.has_credentials=true;return true;}
+bool folio_network_configure(const char* s,const char* p,char* e,size_t c){(void)s;(void)p;(void)e;(void)c;++mock_configure_calls;mock_network.has_credentials=true;return true;}
 bool folio_network_connect(char* e,size_t c){++mock_native_connect_calls;return mock_network_start_transport(e,c);}
 bool folio_network_scan_start(char* e,size_t c){(void)e;(void)c;return true;}
 bool folio_network_scan_result(folio_network_ap_t* a,size_t c,size_t* n){(void)a;(void)c;(void)n;return false;}
@@ -597,7 +597,12 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
 bool folio_epub_metadata(const char* path,char* title,size_t title_cap,char* author,size_t author_cap,char* error,size_t error_cap) {
     (void)path;if(title_cap)*title='\0';if(author_cap)*author='\0';if(error_cap)*error='\0';return true;
 }
-void folio_epub_free(folio_epub_t* epub) { free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
+void folio_epub_free(folio_epub_t* epub) { free(epub->notes); free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
+bool folio_epub_note_text(const char* path, const char* key, char* out, size_t cap) {
+    (void)path; (void)key;
+    if (out && cap) out[0] = 0;
+    return false;
+}
 uint8_t* folio_epub_illustration(const char* book,const char* key,size_t* size){(void)book;(void)key;*size=0;return NULL;}
 bool folio_epub_cover(const char* path, uint8_t** data, size_t* size, char* error, size_t capacity) {
     *data = NULL; *size = 0;
@@ -1960,8 +1965,10 @@ static void wr_command_is(folio_weread_action_t action,unsigned previous,size_t 
     assert(wr_commands==previous+1 && wr_last_action==action && wr_last_index==index);
 }
 static void wr_refresh(void) {advance_clock(1);refresh_weread();}
+static char preview_note_image[17];
 static bool preview_image(void* ctx,const char* url,const char* key) {
     assert(!strcmp(url,"https://res.weread.qq.com/wrepub/river"));
+    memcpy(preview_note_image, key, sizeof(preview_note_image));
     char name[32],path[256];snprintf(name,sizeof(name),"img-%s.png",key);
     assert(folio_wr_aux((const char*)ctx,name,path,sizeof(path)));
     copy_file(FOLIO_TEST_FIXTURES "/ui-cover-mountain.png",path);return true;
@@ -1977,7 +1984,7 @@ static uint32_t fixture_weread_book(const char* directory) {
     char original[16000]={0};
     for(unsigned i=0;i<60;++i)strcat(original,sentence);
     assert(folio_weread_cache_write_chapter(writer,0,(const uint8_t*)original,strlen(original),FOLIO_WEREAD_TEXT,error,sizeof(error)));
-    const char* illustrated="<body><h1>第二章 慢慢走回家</h1><p>清晨沿着河岸散步，风吹过树梢。</p><img src=\"https://res.weread.qq.com/wrepub/river\"/><p>翻过插图，继续阅读。</p></body>";
+    const char* illustrated="<body><h1>第二章 慢慢走回家</h1><p>清晨沿着河岸<span data-wr-footernote='河岸是河流两侧与陆地相接的部分。'></span>散步，风吹过树梢。</p><img src=\"https://res.weread.qq.com/wrepub/river\"/><p>翻过插图，继续阅读。</p></body>";
     assert(folio_weread_cache_write_chapter(writer,1,(const uint8_t*)illustrated,strlen(illustrated),FOLIO_WEREAD_XHTML,error,sizeof(error)));
     assert(folio_weread_cache_publish(writer,mock_wr_path,sizeof(mock_wr_path),error,sizeof(error)));
     assert(folio_weread_cache_images(writer,1,preview_image,mock_wr_path));
@@ -2003,6 +2010,67 @@ static uint32_t fixture_weread_book(const char* directory) {
     assert(folio_weread_cache_local_to_cloud(mock_wr_path,position,&cloud,error,sizeof(error)));
     assert(folio_weread_cache_cloud_to_local(mock_wr_path,&cloud,&restored,error,sizeof(error)) && restored==position);
     return position;
+}
+static void test_note_panels(const char* directory) {
+    unsigned original = s_settings.read_orientation;
+    const unsigned modes[] = {FOLIO_READ_UPRIGHT, FOLIO_READ_LEFT};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+        s_settings.read_orientation = modes[i];
+        folio_reader_options_t options = reader_options();
+        assert(folio_reader_set_options(s_reader, &options));
+        assert(folio_reader_jump_chapter(s_reader, 1));
+        show_view(VIEW_READING, true);
+        uint32_t position = folio_reader_position(s_reader);
+        int note_x = -1, note_y = -1;
+        for (int y = 48; y < height() - 64 && note_x < 0; y += 8)
+            for (int x = 48; x < width() - 48; x += 8)
+                if (folio_reader_note_at(s_reader, x, y)) { note_x = x; note_y = y; break; }
+        assert(note_x >= 0);
+        tap_reading_point(note_x, note_y);
+        assert(s_note_open && !strcmp(s_note_text, "河岸是河流两侧与陆地相接的部分。"));
+        EpdRect small = s_note_panel;
+        assert(s_note_pages == 1 && small.height <= height() / 2);
+        assert(abs(2 * small.y + small.height - height()) <= 1);
+        save_pgm(directory, i ? "weread-note-wide" : "weread-note");
+        tap_reading_point(width()/2, small.y - 1);
+        assert(!s_note_open && s_view == VIEW_READING && folio_reader_position(s_reader) == position);
+        tap_reading_point(note_x, note_y);
+        assert(s_note_open);
+        tap_reading_point(width()/2, small.y + small.height);
+        assert(!s_note_open && s_view == VIEW_READING && folio_reader_position(s_reader) == position);
+
+        // Exercise both sides of a page break, including a real image token.
+        snprintf(s_note_text, sizeof(s_note_text), "[1] 河岸 \x1e%s 与陆地相接。\n", preview_note_image);
+        for (unsigned j = 0; j < 24; ++j) strcat(s_note_text, "河岸是河流两侧与陆地相接的部分。\n");
+        note_layout();
+        s_note_open = true;
+        show_view(VIEW_READING, false);
+        EpdRect box = s_note_panel;
+        assert(box.height > small.height && box.y >= height()/6);
+        assert(height() - box.y - box.height >= height()/6);
+        assert(s_note_line_count == 25 && s_note_pages > 1 && !s_note_page);
+        assert((s_note_pages - 1) * s_note_rows < 25 && s_note_pages * s_note_rows >= 25);
+        save_pgm(directory, i ? "weread-note-long-wide" : "weread-note-long");
+        tap_reading_point(width()/4, box.y);
+        assert(s_note_open && !s_note_page);
+        for (unsigned page = 1; page < s_note_pages; ++page) {
+            tap_reading_point(width()*3/4, box.y + box.height - 1);
+            assert(s_note_open && s_note_page == page && s_note_panel.y == box.y);
+        }
+        assert(folio_reader_position(s_reader) == position);
+        tap_reading_point(width()*3/4, height()/2);
+        assert(s_note_open && !s_note_page);
+        tap_reading_point(width()/2, box.y / 2);
+        assert(!s_note_open && s_view == VIEW_READING && folio_reader_position(s_reader) == position);
+        s_note_open = true;
+        show_view(VIEW_READING, false);
+        tap_reading_point(width()/2, height() - box.y / 2);
+        assert(!s_note_open && s_view == VIEW_READING && folio_reader_position(s_reader) == position);
+    }
+    s_settings.read_orientation = original;
+    folio_reader_options_t options = reader_options();
+    assert(folio_reader_set_options(s_reader, &options));
+    show_view(VIEW_READING, true);
 }
 static void test_weread(const char* directory,const char* font_path) {
     snprintf(s_settings.font_path,sizeof(s_settings.font_path),"%s",font_path);
@@ -2151,6 +2219,8 @@ static void test_weread(const char* directory,const char* font_path) {
     assert(s_wr_open_position==UINT32_MAX);fail_weread_stop=false;wr_refresh();
     assert(s_view==VIEW_READING && folio_reader_anchor(s_reader)==mock_wr_position);
 
+    test_note_panels(directory);
+
     show_root(VIEW_DEVICE);enter_weread();mock_wr.running=true;
     wr_state(FOLIO_WR_ERROR,"网络请求未完成。已下载章节和本地阅读进度仍保留，请检查 Wi-Fi 后重试。");
     save_pgm(directory,"70-weread-error");
@@ -2158,6 +2228,10 @@ static void test_weread(const char* directory,const char* font_path) {
     tap_rect((EpdRect){48,984,588,96});assert(!s_wr_confirm && wr_commands==commands);
     mock_network.connected=true;
     tap_rect(done_rect());wr_command_is(FOLIO_WR_RETRY,commands,0);
+    mock_network.connected=false;commands=wr_commands;
+    unsigned stops_before_retry=wr_stops;
+    tap_rect(done_rect());wr_command_is(FOLIO_WR_RETRY,commands,0);
+    assert(mock_wr.running && wr_stops==stops_before_retry && !s_wr_leaving);
     mock_wr.running=false;unsigned prior_starts=wr_starts;commands=wr_commands;
     tap_rect(done_rect());assert(wr_starts==prior_starts+1 && mock_wr.running && wr_commands==commands);
     // Only an expired session presents relogin on the error page.
@@ -2201,6 +2275,9 @@ static void test_setup(const char* directory) {
     snprintf(s_setup_message,sizeof(s_setup_message),"选择网络后输入密码");
     show_view(VIEW_WIFI,false);save_pgm(directory,"72-wifi-networks");
     tap_rect(wifi_row(0));assert(s_view==VIEW_WIFI_EDIT && !s_wifi_manual);
+    unsigned configured=mock_configure_calls;
+    tap_rect(done_rect());
+    assert(s_view==VIEW_WIFI_EDIT && strstr(s_setup_message,"输入密码") && mock_configure_calls==configured);
     unsigned input_full=full_frames,input_regions=region_frames;
     for(unsigned i=0;i<12;++i)tap_rect(catalog_key(0));
     assert(full_frames==input_full && region_frames==input_regions+12 && last_region.y==264 && last_region.height==144);
@@ -2217,7 +2294,33 @@ static void test_setup(const char* directory) {
     save_pgm(directory,"73-wifi-password");
     snprintf(s_wifi_password,sizeof(s_wifi_password),"password8");
     tap_rect(done_rect());assert(s_view==VIEW_WIFI && s_wifi_connecting && !s_wifi_password[0]);
-    refresh_setup();assert(!s_wifi_connecting);go_back();assert(s_view==VIEW_DEVICE && mock_network.connected);
+    refresh_setup();assert(!s_wifi_connecting && s_wifi_connected && mock_configure_calls==configured+1);
+    unsigned wifi_frames=frames;
+    int64_t wifi_idle=s_last_activity;
+    refresh_setup();assert(frames==wifi_frames);
+    mock_network.connected=false;mock_network.connecting=true;
+    refresh_setup();refresh_setup();
+    assert(frames==wifi_frames+1 && s_wifi_connecting && strstr(s_setup_message,"正在连接"));
+    mock_network.connected=true;mock_network.connecting=false;
+    refresh_setup();refresh_setup();
+    assert(frames==wifi_frames+2 && s_wifi_connected && strstr(s_setup_message,"已连接"));
+    mock_network.connected=false;
+    snprintf(mock_network.message,sizeof(mock_network.message),"网络握手超时（15）");
+    refresh_setup();refresh_setup();
+    assert(frames==wifi_frames+3 && !s_wifi_connected && !s_wifi_connecting && strstr(s_setup_message,"15"));
+    assert(s_last_activity==wifi_idle);
+    mock_network.message[0]=0;
+    tap_rect(wifi_row(1));assert(s_view==VIEW_WIFI_EDIT && !s_wifi_password[0]);
+    tap_rect(done_rect());refresh_setup();
+    assert(s_view==VIEW_WIFI && s_wifi_connected && mock_configure_calls==configured+2);
+    tap_rect(wifi_row(0));go_back();
+    assert(s_view==VIEW_WIFI && strstr(s_setup_message,"已连接"));
+    handle_tap(480,1032);assert(s_view==VIEW_WIFI_EDIT && s_wifi_manual);
+    tap_rect(catalog_key(0));tap_rect(done_rect());
+    assert(!s_wifi_manual && !s_wifi_password[0]);
+    tap_rect(done_rect());refresh_setup();
+    assert(s_view==VIEW_WIFI && s_wifi_connected && mock_configure_calls==configured+3);
+    go_back();assert(s_view==VIEW_DEVICE && mock_network.connected);
     enter_wifi();assert(mock_network.connected && !s_wifi_scanning && !strstr(s_setup_message,"校时"));go_back();assert(mock_network.connected);
     assert(s_view==VIEW_DEVICE && s_rail_clock_visible);
     uint32_t rail_before=screen_hash((EpdRect){328,8,324,96});
@@ -2274,6 +2377,8 @@ static void test_setup(const char* directory) {
     mock_wifi_saved=true;s_wifi_scanning=s_wifi_connecting=false;show_view(VIEW_WIFI,true);
     tap_rect(wifi_row(0));assert(s_wifi_saved && !strcmp(s_wifi_password,"saved-password"));
     save_pgm(directory,"83-wifi-saved-password");
+    tap_rect(catalog_key(28));handle_tap(495,1144);
+    assert(s_view==VIEW_WIFI_EDIT && mock_wifi_saved && mock_configure_calls==configured+3);
     handle_tap(189,1144);assert(!mock_wifi_saved && !s_wifi_saved && !s_wifi_password[0]);
     save_pgm(directory,"84-wifi-forgotten");go_back();go_back();
     s_settings=saved;mock_utc=saved_utc;show_view(VIEW_SYSTEM,true);

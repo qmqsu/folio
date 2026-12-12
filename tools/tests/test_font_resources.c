@@ -354,7 +354,7 @@ static void test_registry(void)
 static void compare_fallback(folio_font_t *yuan, folio_font_t *songti, uint32_t cp)
 {
     CHECK(font_glyph_index(yuan, cp) == 0);
-    CHECK(glyph_source(yuan, cp) == yuan->fallback);
+    CHECK(glyph_source(yuan, cp, NULL) == yuan->fallback);
     CHECK(font_glyph_index(yuan->fallback, cp) != 0);
     CHECK(font_glyph_index(songti, cp) != 0);
     CHECK(yuan->fallback->scale == songti->scale);
@@ -407,7 +407,7 @@ static void test_coverage_and_fallback(const uint32_t *coverage, size_t count,
     size_t yuan_missing = 0;
     for (size_t i = 0; i < count; ++i) {
         for (unsigned face = 1; face < 4; ++face) {
-            CHECK(font_glyph_index(glyph_source(fonts[face], coverage[i]), coverage[i]) != 0);
+            CHECK(folio_font_has_glyph(fonts[face], coverage[i]));
         }
         if (!font_glyph_index(fonts[3], coverage[i])) ++yuan_missing;
     }
@@ -431,6 +431,88 @@ static void test_coverage_and_fallback(const uint32_t *coverage, size_t count,
     check_clean();
     printf("coverage: %zu codepoints x Hei/Kai/Yuan+Symbols; %u exact Songti fallback comparisons\n",
            count, raster_comparisons);
+}
+
+static void test_supplement(uint32_t symbol)
+{
+    reset_hooks();
+    const char *path = folio_font_fallback_path();
+    const char *full = getenv("FOLIO_TEST_SARASA");
+    CHECK(!strcmp(path, FOLIO_CARD_FONT_DIR "/SarasaGothicSC-Regular.ttf"));
+    CHECK(mkdir(FOLIO_SD_ROOT, 0700) == 0 && mkdir(FOLIO_CARD_FONT_DIR, 0700) == 0);
+    CHECK(symlink(test_songti_path, FOLIO_CARD_FONT_DIR "/Other.ttf") == 0);
+    folio_font_t *yuan = folio_font_open(native_paths[3], 24);
+    CHECK(yuan && yuan->fallback);
+    folio_font_t *symbols = yuan->fallback;
+    folio_font_enable_fallback(yuan, native_paths[3]);
+    CHECK(!symbols->fallback && !live_files); /* Never search unrelated files. */
+
+    /* A user-selected subset can still use the installed Hei face offline. */
+    folio_font_t *custom = folio_font_open(test_songti_path, 24);
+    CHECK(custom && !folio_font_has_glyph(custom, 0x5c34));
+    compare_question(custom, 0x5c34);
+    folio_font_enable_fallback(custom, test_songti_path);
+    CHECK(folio_font_has_glyph(custom, 0x5c34) && glyph_get(custom, 0x5c34));
+    CHECK(folio_font_advance(custom, 0x5c34, 0) == folio_font_advance(custom->fallback, 0x5c34, 0));
+    folio_font_disable_fallback(custom);
+    CHECK(!custom->fallback && !glyph_get(custom, 0x5c34));
+    compare_question(custom, 0x5c34);
+    folio_font_close(custom);
+
+    FILE *bad = fopen(path, "wb");
+    CHECK(bad && fputs("truncated", bad) >= 0 && fclose(bad) == 0);
+    folio_font_enable_fallback(yuan, native_paths[3]);
+    CHECK(!symbols->fallback && !live_files && unlink(path) == 0);
+    /* Use a bundled stand-in when the full optional user font is unavailable. */
+    CHECK(symlink(full ? full : test_songti_path, path) == 0);
+    max_allocation = 16384;
+    folio_font_enable_fallback(yuan, native_paths[3]);
+    CHECK(!symbols->fallback && !live_files && allocation_failures);
+    max_allocation = 512 * 1024;
+    CHECK(folio_font_set_size(yuan, 96));
+    folio_font_enable_fallback(yuan, native_paths[3]);
+    folio_font_t *extra = symbols->fallback;
+    CHECK(extra && extra->card && live_files == 1 && !extra->fallback);
+    CHECK(extra->pixel_height == 96 && !folio_font_paged_asset(yuan));
+    folio_font_enable_fallback(yuan, native_paths[3]);
+    CHECK(live_files == 1 && !extra->fallback);
+    CHECK(glyph_source(yuan, 0x4e2d, NULL) == yuan);
+    CHECK(glyph_source(yuan, symbol, NULL) == symbols);
+    CHECK(folio_font_set_size(yuan, 34) && extra->pixel_height == 34);
+    uint16_t segments = yuan->cmap_segments;
+    yuan->cmap_segments = 0; /* Exercise a third-level hit with either fixture. */
+    CHECK(glyph_source(yuan, 0x4e2d, NULL) == extra);
+    CHECK(folio_font_advance(yuan, 0x4e2d, 0) == folio_font_advance(extra, 0x4e2d, 0));
+    draw_at_text_top(yuan, 0x4e2d, frame_a);
+    draw_at_text_top(extra, 0x4e2d, frame_b);
+    CHECK(!memcmp(frame_a, frame_b, FRAME_BYTES));
+    yuan->cmap_segments = segments;
+    if (full) {
+        const uint32_t missing[] = {0x2013, 0x4eb6, 0x561a, 0x56cd, 0x5c44, 0x5c4c,
+            0x677b, 0x68ea, 0x6996, 0x6c78, 0x6def, 0x72cc, 0x7328, 0x733c, 0x772c,
+            0x7a0c, 0x7a40, 0x89dd, 0x8dc2, 0x8e06, 0x8e5a, 0x96d8};
+        for (size_t i = 0; i < sizeof(missing) / sizeof(*missing); ++i) {
+            uint32_t cp = missing[i];
+            CHECK(folio_font_has_glyph(extra, cp) && folio_font_has_glyph(yuan, cp));
+            CHECK(glyph_get(yuan, cp) && folio_font_advance(yuan, cp, 0) > 0);
+            if (cp != 0x2013) CHECK(glyph_source(yuan, cp, NULL) == extra);
+        }
+        puts("Sarasa: all 22 reported codepoints mapped and rasterized");
+    }
+    folio_font_disable_fallback(yuan);
+    folio_font_disable_fallback(yuan);
+    CHECK(!live_files && !symbols->fallback && yuan->fallback == symbols);
+    CHECK(!yuan->advances && !yuan->cache_bytes && !folio_font_has_glyph(yuan, 0x56cd));
+    CHECK(glyph_source(yuan, symbol, NULL) == symbols);
+    folio_font_close(yuan);
+    custom = folio_font_open(path, 24);
+    CHECK(custom && !custom->fallback);
+    folio_font_enable_fallback(custom, FOLIO_CARD_FONT_DIR "/sarasagothicsc-regular.ttf");
+    CHECK(!custom->fallback && live_files == 1); /* Case-insensitive card path. */
+    folio_font_close(custom);
+    max_allocation = SIZE_MAX;
+    check_clean();
+    puts("optional fallback: native priority, custom subset, paging, removal and OOM passed");
 }
 
 static void test_cache_cycles(const uint32_t *coverage, uint32_t fallback_cp)
@@ -750,6 +832,7 @@ int main(int argc, char **argv)
     write_pack(original, IMAGE_BYTES);
     test_registry();
     test_coverage_and_fallback(coverage, count, fallback, fallback_count);
+    test_supplement(fallback[0]);
     test_cache_cycles(coverage, fallback[0]);
     test_corruption(original);
     test_fault_injection();

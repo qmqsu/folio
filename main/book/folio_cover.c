@@ -197,31 +197,126 @@ static void cover_png_pixel(pngle_t* png, uint32_t x, uint32_t y, uint32_t w, ui
     if (x == 0 && !(y & 31)) cover_yield();
 }
 static void cover_png_done(pngle_t* png) { ((cover_reduce_t*)pngle_get_user_data(png))->done = true; }
-static bool cover_png_header(const uint8_t* data, size_t size, unsigned* w, unsigned* h, unsigned* channels) {
+static bool cover_png_ihdr(const uint8_t* data, size_t size, unsigned* w, unsigned* h, size_t* inflated) {
     static const uint8_t signature[] = {137,80,78,71,13,10,26,10};
     if (size < 33 || memcmp(data, signature, 8) || cover_be32(data + 8) != 13 || memcmp(data + 12, "IHDR", 4)) return false;
+    if (mz_crc32(MZ_CRC32_INIT, data + 12, 17) != cover_be32(data + 29)) return false;
     *w = cover_be32(data + 16); *h = cover_be32(data + 20);
-    if (!cover_dimensions(*w, *h) || data[24] != 8 || data[26] || data[27] || data[28]) return false;
+    if (!cover_dimensions(*w, *h) || data[26] || data[27] || data[28]) return false;
+    unsigned depth = data[24], channels;
+    if (depth != 8 && !((data[25] == 0 || data[25] == 3) &&
+                        (depth == 1 || depth == 2 || depth == 4))) return false;
     switch (data[25]) {
-        case 0: case 3: *channels = 1; break;
-        case 2: *channels = 3; break;
-        case 4: *channels = 2; break;
-        case 6: *channels = 4; break;
+        case 0: case 3: channels = 1; break;
+        case 2: channels = 3; break;
+        case 4: channels = 2; break;
+        case 6: channels = 4; break;
         default: return false;
     }
+    // Each row is separately byte-aligned and has exactly one filter byte.
+    *inflated = (1u + ((size_t)*w * channels * depth + 7u) / 8u) * *h;
+    return true;
+}
+static bool cover_png_header(const uint8_t* data, size_t size, unsigned* w, unsigned* h, size_t* inflated,
+                             bool* has_alpha) {
+    if (!cover_png_ihdr(data, size, w, h, inflated)) return false;
+    if (has_alpha) *has_alpha = (data[25] & 4u) != 0;
     // Reject unsupported animation, invalid chunk bounds and unknown critical chunks.
-    size_t pos = 8; bool ended = false;
+    size_t pos = 8; bool ended = false, image_data = false;
+    unsigned palette_size = 0;
     while (pos < size) {
         if (size - pos < 12) return false;
         uint32_t length = cover_be32(data + pos);
         if (length > size - pos - 12) return false;
         const uint8_t* type = data + pos + 4;
         if (!memcmp(type, "acTL", 4)) return false;
+        if (!memcmp(type, "PLTE", 4)) {
+            if (image_data) return false;
+            palette_size = length / 3;
+        }
+        if (!memcmp(type, "tRNS", 4)) {
+            if (image_data || (data[25] == 3 && length > palette_size)) return false;
+            if (data[25] == 0 && (length != 2 || data[pos+8] || data[pos+9] >= (1u << data[24]))) return false;
+            if (has_alpha) *has_alpha = true;
+        }
+        if (!memcmp(type, "IDAT", 4)) image_data = true;
         if (!(type[0] & 32) && memcmp(type,"IHDR",4) && memcmp(type,"PLTE",4) && memcmp(type,"IDAT",4) && memcmp(type,"IEND",4)) return false;
         if (!memcmp(type, "IEND", 4)) { ended = length == 0 && pos + 12 == size; break; }
         pos += (size_t)length + 12;
     }
     return ended;
+}
+static void cover_png_decode(const uint8_t* bytes, size_t size, size_t inflated,
+                             cover_reduce_t* r, pngle_draw_callback_t draw) {
+    s_png_remaining = inflated;
+    s_png_finished = false;
+    pngle_t* decoder = pngle_new();
+    if (!decoder) return;
+    pngle_set_user_data(decoder, r);
+    pngle_set_draw_callback(decoder, draw);
+    pngle_set_done_callback(decoder, cover_png_done);
+    size_t pos = 0;
+    while (pos < size) {
+        if (cover_cancelled()) { r->invalid = true; break; }
+        size_t length = size - pos < 1024 ? size - pos : 1024;
+        int consumed = pngle_feed(decoder, bytes + pos, length);
+        if (consumed <= 0 || r->invalid) break;
+        pos += (size_t)consumed;
+        cover_yield();
+    }
+    r->done = r->done && pos == size && s_png_remaining == 0 && s_png_finished;
+    pngle_destroy(decoder);
+}
+// Check source alpha before grayscale compositing. Even alpha=1 is visible.
+static void cover_png_alpha(pngle_t* png, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t rgba[4]) {
+    cover_reduce_t* r = pngle_get_user_data(png);
+    if (w != 1 || h != 1 || x >= r->source_w || y >= r->source_h || rgba[3]) r->invalid = true;
+    ++r->pixels;
+    if (!x && !(y & 31)) cover_yield();
+}
+bool folio_cover_image_info(const char* path, unsigned* width, unsigned* height, bool* transparent) {
+    if (transparent) *transparent = false;
+    if (!path || !width || !height || s_work_live || cover_cancelled()) return false;
+    struct stat st;
+    uint8_t header[33];
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(header) ||
+        (uint64_t)st.st_size > COVER_INPUT_MAX) return false;
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    bool okay = fread(header, 1, sizeof(header), f) == sizeof(header);
+    size_t length = (size_t)st.st_size, inflated = 0;
+    bool png = okay && header[0] == 137;
+    unsigned w = 0, h = 0;
+    if (png) okay = cover_png_ihdr(header, sizeof(header), &w, &h, &inflated);
+    else okay = okay && header[0] == 255 && header[1] == 216;
+    if (!png && length > 4096) length = 4096;
+    uint8_t* data = NULL;
+    if (okay && (!png || (transparent && length <= 16u * 1024u))) {
+        data = cover_alloc(length);
+        if (data) {
+            memcpy(data, header, sizeof(header));
+            size_t left = length - sizeof(header);
+            okay = fread(data + sizeof(header), 1, left, f) == left &&
+                   (!png || (fgetc(f) == EOF && !ferror(f)));
+        } else if (!png) okay = false;
+    }
+    if (fclose(f) || cover_cancelled()) okay = false;
+    if (okay && !png) {
+        int sw, sh, n;
+        okay = stbi_info_from_memory(data, (int)length, &sw, &sh, &n) && sw > 0 && sh > 0;
+        if (okay) { w = (unsigned)sw; h = (unsigned)sh; }
+    } else if (okay && data) {
+        bool alpha = false;
+        okay = cover_png_header(data, length, &w, &h, &inflated, &alpha);
+        if (okay && alpha) {
+            cover_reduce_t probe = {.source_w = w, .source_h = h};
+            cover_png_decode(data, length, inflated, &probe, cover_png_alpha);
+            *transparent = probe.done && !probe.invalid && probe.pixels == (uint64_t)w * h && !cover_cancelled();
+        }
+    }
+    free(data);
+    if (okay) { *width = w; *height = h; }
+    return okay;
 }
 static bool cover_jpeg_structure(const uint8_t* data, size_t size) {
     if (size < 4 || data[0] != 255 || data[1] != 216) return false;
@@ -267,14 +362,17 @@ static bool cover_jpeg_structure(const uint8_t* data, size_t size) {
     }
     return false;
 }
+typedef enum { COVER_THUMBNAIL, COVER_DIRECT, COVER_ILLUSTRATION } cover_decode_mode_t;
 static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned* width, unsigned* height,
-                                   unsigned max_w,unsigned max_h,bool nearest) {
+                                   unsigned max_w,unsigned max_h,cover_decode_mode_t mode) {
     if (!bytes || !size || size > COVER_INPUT_MAX || cover_cancelled()) return NULL;
-    unsigned sw = 0, sh = 0, channels = 0;
+    unsigned sw = 0, sh = 0;
+    size_t inflated = 0;
+    bool nearest = mode != COVER_THUMBNAIL;
     bool png = bytes[0] == 137;
     uint8_t* jpeg = NULL;
     if (png) {
-        if (!cover_png_header(bytes, size, &sw, &sh, &channels)) return NULL;
+        if (!cover_png_header(bytes, size, &sw, &sh, &inflated, NULL)) return NULL;
     } else {
         if (!cover_jpeg_structure(bytes, size)) return NULL;
         int w = 0, h = 0, n = 0;
@@ -283,31 +381,21 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
             return folio_jpeg_fit(bytes,size,max_w,max_h,width,height);
         sw = (unsigned)w; sh = (unsigned)h;
         jpeg = stbi_load_from_memory(bytes, (int)size, &w, &h, &n, 1);
-        if (!jpeg || w != (int)sw || h != (int)sh || cover_cancelled()) { stbi_image_free(jpeg); return NULL; }
+        if (!jpeg) {
+            const char* reason = stbi_failure_reason();
+            if (reason && !strcmp(reason, "outofmem")) goto low_memory;
+            return NULL;
+        }
+        if (w != (int)sw || h != (int)sh || cover_cancelled()) { stbi_image_free(jpeg); return NULL; }
     }
     cover_reduce_t r = {.source_w = sw, .source_h = sh};
     cover_target(sw, sh, &r.width, &r.height,max_w,max_h);
     size_t count = (size_t)r.width * r.height;
     if(nearest)r.nearest=cover_work_calloc(count,1);
     else r.samples = cover_work_calloc(count, sizeof(*r.samples));
-    if (!r.samples && !r.nearest) { stbi_image_free(jpeg); return NULL; }
+    if (!r.samples && !r.nearest) { stbi_image_free(jpeg); goto low_memory; }
     if (png) {
-        s_png_remaining = ((size_t)sw * channels + 1) * sh;
-        s_png_finished = false;
-        pngle_t* decoder = pngle_new();
-        if (decoder) {
-            pngle_set_user_data(decoder, &r); pngle_set_draw_callback(decoder, cover_png_pixel); pngle_set_done_callback(decoder, cover_png_done);
-            size_t pos = 0;
-            while (pos < size) {
-                if (cover_cancelled()) { r.invalid=true; break; }
-                size_t length = size - pos < 1024 ? size - pos : 1024;
-                int consumed = pngle_feed(decoder, bytes + pos, length);
-                if (consumed <= 0 || r.invalid) break;
-                pos += (size_t)consumed; cover_yield();
-            }
-            r.done = r.done && pos == size && s_png_remaining == 0 && s_png_finished;
-            pngle_destroy(decoder);
-        }
+        cover_png_decode(bytes, size, inflated, &r, cover_png_pixel);
     } else {
         for (unsigned y = 0; y < sh; ++y) {
             if (!(y & 31) && cover_cancelled()) { r.invalid=true; break; }
@@ -327,11 +415,18 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
     }
     cover_work_free(r.samples);
     cover_work_free(r.nearest);
+    if (!result && r.done && !r.invalid && r.pixels == (uint64_t)sw * sh) goto low_memory;
     if (result) { *width = r.width; *height = r.height; }
     return result;
+low_memory:
+    // Retry only after releasing full-size JPEG planes. The streaming decoder
+    // accepts baseline JPEG only and allocates a single display-sized plane.
+    if (!png && mode == COVER_ILLUSTRATION && !cover_cancelled())
+        return folio_jpeg_fit(bytes, size, max_w, max_h, width, height);
+    return NULL;
 }
 static uint8_t* cover_decode(const uint8_t* bytes,size_t size,unsigned* width,unsigned* height) {
-    return cover_decode_target(bytes,size,width,height,COVER_W,COVER_H,false);
+    return cover_decode_target(bytes,size,width,height,COVER_W,COVER_H,COVER_THUMBNAIL);
 }
 static uint64_t cover_mix(uint64_t state, uint64_t value) {
     for (unsigned i = 0; i < 8; ++i) { state = (state ^ (value & 255)) * UINT64_C(1099511628211); value >>= 8; }
@@ -391,7 +486,7 @@ uint8_t* folio_cover_decode_legacy_jpeg_file(const char* path, unsigned max_w, u
     s_work_peak = 0;
     uint8_t* pixels = NULL;
     if (size >= 2 && bytes[0] == 255 && bytes[1] == 216)
-        pixels = cover_decode_target(bytes, size, width, height, max_w, max_h, true);
+        pixels = cover_decode_target(bytes, size, width, height, max_w, max_h, COVER_DIRECT);
     /* Conservative upper bound: the returned gray8 overlaps the work buffer. */
     if (peak_bytes) *peak_bytes = size + s_work_peak + (pixels ? (size_t)*width * *height : 0);
     free(bytes);
@@ -445,9 +540,12 @@ static bool cover_rect_valid(const char* path,uint8_t* framebuffer,EpdRect rect)
 }
 static void cover_paint(const cover_image_t* image,uint8_t* framebuffer,EpdRect rect,bool fill);
 static bool cover_draw_bytes_mode(const uint8_t* source,size_t size,uint8_t* framebuffer,EpdRect rect,bool fill) {
-    if(!source || !cover_rect_valid("image",framebuffer,rect))return false;
+    if(!source || !size || !cover_rect_valid("image",framebuffer,rect))return false;
     unsigned w=0,h=0;
-    uint8_t* pixels=cover_decode_target(source,size,&w,&h,(unsigned)rect.width,(unsigned)rect.height,true);
+    cover_decode_mode_t mode = fill ? COVER_DIRECT : COVER_ILLUSTRATION;
+    // Area sampling keeps thin strokes when a character image shrinks to one em.
+    if (!fill && rect.width <= 128 && rect.height <= 128 && source[0] == 137) mode = COVER_THUMBNAIL;
+    uint8_t* pixels=cover_decode_target(source,size,&w,&h,(unsigned)rect.width,(unsigned)rect.height,mode);
     if(!pixels)return false;
     cover_image_t image={.pixels=pixels,.width=w,.height=h};
     cover_paint(&image,framebuffer,rect,fill);free(pixels);return true;

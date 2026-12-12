@@ -20,6 +20,9 @@ void folio_cover_clear_cache(void);
 // Fully decodes a bounded PNG/JPEG file without changing the cover cache.
 // Serialize with cover drawing (the transfer task holds the storage lock).
 bool folio_cover_validate_file(const char* path);
+// Read natural dimensions from a validated path, serialized with cover decoding.
+// Only a fully decoded small PNG with zero alpha everywhere is transparent.
+bool folio_cover_image_info(const char* path, unsigned* width, unsigned* height, bool* transparent);
 // Draw a validated direct PNG/JPEG at display resolution, aspect-fit on white.
 // UI task only; caller supplies a storage-validated path. No cover cache entry.
 bool folio_cover_draw_image(const char* path, uint8_t* framebuffer, EpdRect rect);

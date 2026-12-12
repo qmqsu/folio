@@ -122,6 +122,7 @@ struct folio_font {
     int ascent;
     int line_height;
     uint16_t cmap_segments;
+    bool supplemental;
     uint32_t tick;
     glyph_cache_entry_t local_cache[FOLIO_GLYPH_CACHE_N];
     glyph_cache_entry_t *cache;
@@ -197,9 +198,15 @@ static int font_glyph_index(const folio_font_t* font, uint32_t cp) {
     return glyph < font->info.numGlyphs ? glyph : 0;
 }
 
-static folio_font_t* glyph_source(folio_font_t* font, uint32_t cp) {
-    if(font->fallback && !font_glyph_index(font,cp) && font_glyph_index(font->fallback,cp))return font->fallback;
-    return font;
+static folio_font_t* glyph_source(folio_font_t* font, uint32_t cp, int* index) {
+    for (; font; font = font->fallback) {
+        int glyph = font_glyph_index(font, cp);
+        if (glyph) {
+            if (index) *index = glyph;
+            return font;
+        }
+    }
+    return NULL;
 }
 
 static bool read_loca(const table_view_t* loca, bool long_format, uint16_t index, uint32_t* out) {
@@ -706,9 +713,9 @@ static glyph_cache_entry_t* glyph_get(folio_font_t* font, uint32_t cp) {
         }
     }
 
-    folio_font_t* source = glyph_source(font,cp);
-    int glyph_index = font_glyph_index(source, cp);
-    if (glyph_index <= 0) return NULL;
+    int glyph_index;
+    folio_font_t* source = glyph_source(font, cp, &glyph_index);
+    if (!source) return NULL;
     unsigned slot = 0;
     uint32_t oldest = UINT32_MAX;
     for (unsigned i = 0; i < font->cache_slots; ++i) {
@@ -1146,18 +1153,20 @@ fail:
     free(directory); folio_font_close(font); return NULL;
 }
 
+static folio_font_t* font_open_cjk_fallback(int pixel_height) {
+    folio_font_t* font = font_open_resource("hei", pixel_height);
+    if (!font && !font_cancelled()) font = font_open_resource("kai", pixel_height);
+    return font;
+}
+
 folio_font_t* folio_font_open(const char* path, int pixel_height) {
     if (path == NULL || pixel_height < 12 || pixel_height > 72) return NULL;
     if(folio_font_is_builtin_path(path)) {
         if(!strcmp(path,FOLIO_FONT_BUILTIN_PATH)) {
-            // The in-app Songti is a 7.5k-character subset; books routinely use
-            // characters outside it, which would otherwise render as '?'. Borrow
-            // missing glyphs from an installed complete face (hei is the smallest).
+            // Songti is a smaller subset than the installed Hei and Kai faces.
             folio_font_t* font=folio_font_open_builtin(pixel_height);
-            if(font && !font->fallback && !font_cancelled()) {
-                font->fallback=font_open_resource("hei",pixel_height);
-                if(!font->fallback)font->fallback=font_open_resource("kai",pixel_height);
-            }
+            if(font && !font->fallback && !font_cancelled())
+                font->fallback = font_open_cjk_fallback(pixel_height);
             return font;
         }
         for(unsigned i=1;i<FOLIO_FONT_BUILTIN_COUNT;++i)
@@ -1216,6 +1225,57 @@ folio_font_t* folio_font_open(const char* path, int pixel_height) {
     font->cmap_segments = be16(font->bytes + cmap4_offset + 6) / 2;
     if (!folio_font_set_size(font, pixel_height)) { folio_font_close(font); return NULL; }
     return font;
+}
+
+const char* folio_font_fallback_path(void) {
+    return FOLIO_CARD_FONT_DIR "/SarasaGothicSC-Regular.ttf";
+}
+
+static void reset_font_metrics_cache(folio_font_t* font) {
+    folio_font_flush_cache(font);
+    free(font->advances);
+    font->advances = NULL;
+}
+
+// Keep this out of folio_font_open() so upload validation and font probes never
+// open an unrelated file. The primary face owns all cached advances and ink.
+void folio_font_enable_fallback(folio_font_t* font, const char* active_path) {
+    if (!font || !active_path || !strcasecmp(active_path, folio_font_fallback_path()) || font_cancelled()) return;
+    folio_font_t* tail = font;
+    while (tail->fallback) {
+        tail = tail->fallback;
+        if (tail->supplemental) return;
+    }
+
+    int height = font->pixel_height > 72 ? 72 : font->pixel_height;
+    folio_font_t* extra = folio_font_open(folio_font_fallback_path(), height);
+    if (!extra && !folio_font_is_builtin_path(active_path) && !font_cancelled()) {
+        extra = font_open_cjk_fallback(height);
+        if (!extra && !font_cancelled()) extra = folio_font_open_builtin(height);
+    }
+    if (!extra) return;
+    if (font_cancelled() || !folio_font_set_size(extra, font->pixel_height)) {
+        folio_font_close(extra);
+        return;
+    }
+    if (extra->cache != extra->local_cache) {
+        free(extra->cache);
+        extra->cache = extra->local_cache;
+        extra->cache_slots = FOLIO_GLYPH_CACHE_N;
+    }
+    extra->supplemental = true;
+    tail->fallback = extra;
+    reset_font_metrics_cache(font);
+}
+
+void folio_font_disable_fallback(folio_font_t* font) {
+    if (!font) return;
+    folio_font_t* tail = font;
+    while (tail->fallback && !tail->fallback->supplemental) tail = tail->fallback;
+    if (!tail->fallback) return;
+    folio_font_close(tail->fallback);
+    tail->fallback = NULL;
+    reset_font_metrics_cache(font);
 }
 
 bool folio_font_validate_file(const char* path) {
@@ -1321,7 +1381,7 @@ int folio_font_line_height(const folio_font_t* font) { return font != NULL ? fon
 int folio_font_pixel_height(const folio_font_t* font) { return font != NULL ? font->pixel_height : 0; }
 
 bool folio_font_has_glyph(folio_font_t* font, uint32_t cp) {
-    return font && font_glyph_index(glyph_source(font, cp), cp) != 0;
+    return glyph_source(font, cp, NULL) != NULL;
 }
 static int font_advance_uncached(folio_font_t* font, uint32_t cp);
 // Layout asks for the same few thousand advances on every page; each lookup is
@@ -1343,18 +1403,18 @@ int folio_font_advance(folio_font_t* font, uint32_t cp, uint32_t previous) {
     return advance;
 }
 static int font_advance_uncached(folio_font_t* font, uint32_t cp) {
-    folio_font_t* source=glyph_source(font,cp);
-    int glyph_index = font_glyph_index(source, cp);
+    int glyph_index;
+    folio_font_t* source = glyph_source(font, cp, &glyph_index);
 #if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
-    if (glyph_index == 0 && cp >= 0x80) {
+    if (!source && cp >= 0x80) {
         static uint32_t seen[64]; static unsigned count;
         bool known = false;
         for (unsigned i = 0; i < count && !known; ++i) known = seen[i] == cp;
         if (!known && count < 64) { seen[count++] = cp; printf("glyph missing U+%04lX\n", (unsigned long)cp); }
     }
 #endif
-    if (glyph_index == 0) {source=font;glyph_index=font_glyph_index(font, '?');}
-    if (glyph_index == 0) return font->pixel_height;
+    if (!source) source = glyph_source(font, '?', &glyph_index);
+    if (!source) return font->pixel_height;
     uint16_t metric_count = be16(source->bytes + source->info.hhea + 34);
     uint32_t metric = (uint32_t)(glyph_index < metric_count ? glyph_index : metric_count - 1);
     uint16_t width = be16(source->bytes + source->info.hmtx + metric * 4);

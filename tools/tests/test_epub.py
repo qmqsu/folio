@@ -94,6 +94,72 @@ def main() -> None:
             assert all(cache.read_bytes()[offset:].decode('utf-8') for offset, _ in toc)
             return cache, title, toc
 
+        links = ''.join(f'<a href="#n{i}">{i}</a>' for i in range(32))
+        targets = ''.join(f'<p id="n{i}">注释{i}</p>' for i in range(32))
+        notes = write_book('notes.epub', {
+            'OPS/book.opf': OPF.replace('</manifest>', '<item id="notes" href="Text/notes.xhtml" media-type="application/xhtml+xml"/></manifest>'),
+            'OPS/Text/one.xhtml': f'<html><body><aside id="x" hidden="hidden">前置甲</aside><p><a href="#x">甲</a>'
+                                  f'<a href="notes.xhtml#cross">乙</a>{links}<a href="#unknown">?</a></p>{targets}</body></html>',
+            'OPS/Text/two.xhtml': '<html><body><a href="#x">丙</a><aside id="x">后置丙</aside></body></html>',
+            'OPS/Text/notes.xhtml': '<html><body><p><a name="cross"/>跨<em>文件</em>乙</p></body></html>',
+        })
+        expected = [('甲', '前置甲'), ('乙', '跨文件乙')] + [(str(i), f'注释{i}') for i in range(32)] + [('丙', '后置丙')]
+        for attempt in range(3):
+            output = subprocess.check_output([str(binary), str(notes)], text=True)
+            data = [line.split('\t') for line in output.splitlines()]
+            note_cache = Path(next(line[1] for line in data if line[0] == 'CACHE'))
+            body = note_cache.read_bytes()
+            actual = [(body[int(a):int(b)].decode(), t) for kind, a, b, t in (r for r in data if r[0] == 'NOTE')]
+            assert actual == expected, actual
+            if attempt == 1:
+                Path(str(note_cache) + '.notes').unlink()  # Regenerate a missing sidecar on the next open.
+            count += 1
+
+        linked = write_book('linked.epub', {
+            'OPS/Text/one.xhtml': '<html><body><a href="two.xhtml#chapter">目录</a></body></html>',
+            'OPS/Text/two.xhtml': '<html><body><section id="chapter"><p>正文<a href="#n">[1]</a>'
+                                  '<a href="#fig1"><img src="photo.jpg"/></a>'
+                                  '<a epub:type="noteref" href="#z"><img src="icon.jpg"/></a></p>'
+                                  '<p id="fig1">图一</p><aside id="n">脚注</aside>'
+                                  '<aside id="z">图标</aside></section></body></html>',
+        })
+        output = subprocess.check_output([str(binary), str(linked)], text=True)
+        assert [r.split('\t')[-1] for r in output.splitlines() if r.startswith('NOTE\t')] == ['脚注', '图标'], output
+        count += 1
+
+        # Older progress and bookmarks include the hash of these exact bytes.
+        # 1.1.2 wrote marker pairs even on unresolved links. Only backlinks
+        # inside targets of the first 24 local references were suppressed.
+        def old_marker(fragment: str, text: str) -> bytes:
+            value = 14695981039346656037
+            for byte in fragment.encode():
+                value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            return b'\x1f' + f'{value:016x}'.encode() + text.encode() + b'\x1c'
+
+        references = ''.join(f'<a id="r{i}" href="#n{i}">{i}</a>' for i in range(26))
+        backlinks = ''.join(f'<p id="n{i}"><a href="#r{i}">R</a>{i}</p>' for i in range(26))
+        special = ['invalid%Q1', 'x' * 150, 'y' * 254, 'z' * 255]
+        extra_links = ''.join(f'<a href="#{name}">x</a>' for name in special)
+        old = write_book('bookmarked.epub', {
+            'OPS/Text/one.xhtml': f'<html><body><p>{references}<a href="two.xhtml#q">Q</a></p>'
+                                  f'{backlinks}<p>{extra_links}</p></body></html>',
+            'OPS/Text/two.xhtml': '<html><body><p id="q"><a href="#return">back</a>note</p></body></html>',
+        })
+        old_cache, _, _ = run(old)
+        expected_bytes = b''.join(old_marker(f'n{i}', str(i)) for i in range(26)) + b'Q\n'
+        expected_bytes += b''.join((b'R' if i < 24 else old_marker(f'r{i}', 'R')) +
+                                   f'{i}\n'.encode() for i in range(26))
+        expected_bytes += b''.join(old_marker(name, 'x') for name in special[:-1]) + b'x\n'
+        expected_bytes += old_marker('return', 'back') + b'note\n'
+        assert old_cache.read_bytes() == expected_bytes
+        repeated = '<a href="#missing">x</a>' * 4097
+        dense = write_book('dense.epub', {
+            'OPS/Text/one.xhtml': f'<html><body><p>{repeated}</p></body></html>',
+            'OPS/Text/two.xhtml': '<html><body><p>End</p></body></html>',
+        })
+        dense_cache, _, _ = run(dense)
+        assert dense_cache.read_bytes() == old_marker('missing', 'x') * 4097 + b'\nEnd\n'
+
         good = write_book('basic.epub')
         cache, title, toc = run(good)
         assert cache is not None

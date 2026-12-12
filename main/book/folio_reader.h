@@ -28,7 +28,9 @@ typedef struct {
     uint8_t underline; // off / solid / dashed
     uint8_t underline_shade;
     uint16_t viewport_width, viewport_height; // Zero uses the display dimensions.
-
+    // Optional, for cached WeRead illustrations. Unknown sizes keep a full page.
+    bool (*image_info)(const char* path, unsigned* width, unsigned* height, bool* transparent);
+    bool (*draw_inline)(const char* book, const char* key, uint8_t* framebuffer, int x, int y, int size);
 } folio_reader_options_t;
 
 void folio_reader_options_default(folio_reader_options_t* options);
@@ -49,6 +51,7 @@ bool folio_reader_next(folio_reader_t* reader);
 bool folio_reader_previous(folio_reader_t* reader);
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer);
 const char* folio_reader_image_key(const folio_reader_t* reader);
+bool folio_reader_image_size(const folio_reader_t* reader, int* width, int* height);
 /* Inline annotation reference under (x,y), or NULL. Coordinates are the same
  * view space used for drawing and taps. */
 const char* folio_reader_note_at(const folio_reader_t* reader, int x, int y);

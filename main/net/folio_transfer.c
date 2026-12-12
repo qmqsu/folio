@@ -54,6 +54,9 @@ static char s_token[33], s_ap_ip[16], s_sta_ip[16];
 typedef struct { char ssid[33], password[65]; } credentials_t;
 static credentials_t s_ram_credentials;
 static bool s_have_credentials, s_network_running, s_connecting;
+static bool s_awaiting_ip;
+static unsigned s_last_disconnect;
+static void disconnect_message_locked(unsigned reason);
 static uint32_t s_pending_utc;
 static folio_utc_source_t s_pending_source;
 static int64_t s_connect_deadline, s_pending_utc_at;
@@ -79,7 +82,10 @@ void folio_network_get_status(folio_network_status_t* out) {
     portENTER_CRITICAL(&s_mux);
     if(s_connecting && s_connect_deadline && monotonic>=s_connect_deadline) {
         s_connecting=false;s_sta_requested=false;
-        snprintf(s_status.message,sizeof(s_status.message),"Wi-Fi 连接超时，请检查网络后重试。");
+        if(s_awaiting_ip)
+            snprintf(s_status.message,sizeof(s_status.message),"获取 IP 地址超时，请检查路由器的 DHCP 设置。");
+        else if(s_last_disconnect)disconnect_message_locked(s_last_disconnect);
+        else snprintf(s_status.message,sizeof(s_status.message),"Wi-Fi 连接超时，请检查网络后重试。");
     }
     *out=(folio_network_status_t){.running=s_network_running,.connecting=s_connecting,
         .connected=s_status.sta_connected,.has_credentials=s_have_credentials,
@@ -254,7 +260,11 @@ static bool station_configure(const credentials_t* credentials,bool remember,cha
     esp_err_t result=esp_wifi_set_config(WIFI_IF_STA,&wifi); wipe(&wifi,sizeof(wifi));
     if(result!=ESP_OK || (remember && !credentials_save(credentials))) { snprintf(error,cap,"无法配置 Wi-Fi 或保存密码。"); return false; }
     int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
-    portENTER_CRITICAL(&s_mux);s_ram_credentials=*credentials;s_have_credentials=true;s_connecting=true;s_connect_deadline=deadline;s_status.sta_connected=false;s_status.sta_url[0]=0;s_sta_ip[0]=0;portEXIT_CRITICAL(&s_mux);
+    portENTER_CRITICAL(&s_mux);
+    s_ram_credentials=*credentials;s_have_credentials=true;s_connecting=true;s_connect_deadline=deadline;
+    s_awaiting_ip=false;s_last_disconnect=0;
+    s_status.sta_connected=false;s_status.sta_url[0]=0;s_sta_ip[0]=0;
+    portEXIT_CRITICAL(&s_mux);
     s_retries=0; s_sta_requested=true;
     if(s_wifi_started && esp_wifi_connect()!=ESP_OK) { s_sta_requested=false;portENTER_CRITICAL(&s_mux);s_connecting=false;portEXIT_CRITICAL(&s_mux);snprintf(error,cap,"无法开始连接 Wi-Fi，请重试。"); return false; }
     set_message(s_station_only?"正在连接 Wi-Fi。":"正在连接 Wi-Fi，小纸热点仍可使用。"); return true;
@@ -265,11 +275,13 @@ static void connect_station(void) {
         set_message("无法开始连接 Wi-Fi，请重试。");
     }
 }
-static void disconnect_message(unsigned reason) {
+static void disconnect_message_locked(unsigned reason) {
     const char* description="Wi-Fi 连接中断，请重试";
     switch(reason) {
         case WIFI_REASON_NO_AP_FOUND:description="未找到网络，请检查距离和 2.4 GHz 网络";break;
         case WIFI_REASON_AUTH_EXPIRE:description="Wi-Fi 认证超时，请靠近路由器重试";break;
+        case WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY:description="路由器已断开连接，请靠近后重试";break;
+        case WIFI_REASON_BEACON_TIMEOUT:description="路由器信号中断，请靠近后重试";break;
         case WIFI_REASON_AUTH_FAIL:description="网络认证未通过，请核对密码与路由器设置";break;
         case WIFI_REASON_ASSOC_FAIL:description="路由器未接受连接，请稍后重试";break;
         case WIFI_REASON_HANDSHAKE_TIMEOUT:case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
@@ -278,29 +290,60 @@ static void disconnect_message(unsigned reason) {
             description="网络加密方式不兼容，请检查路由器设置";break;
         default:break;
     }
-    char message[128];snprintf(message,sizeof(message),"%s（%u）",description,reason);set_message(message);
+    snprintf(s_status.message,sizeof(s_status.message),"%s（%u）",description,reason);
 }
 static void network_event(void* arg,esp_event_base_t base,int32_t id,void* data) {
     (void)arg;
     if(atomic_load(&s_stopping)) return;
     if(base==WIFI_EVENT && id==WIFI_EVENT_SCAN_DONE)atomic_store(&s_scan_done,true);
     if(base==WIFI_EVENT && id==WIFI_EVENT_STA_START && s_sta_requested)connect_station();
+    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_CONNECTED && s_sta_requested) {
+        portENTER_CRITICAL(&s_mux);s_awaiting_ip=true;portEXIT_CRITICAL(&s_mux);
+#if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
+        const wifi_event_sta_connected_t* link=data;
+        if(link)ESP_LOGI("folio_wifi","Associated channel=%u auth=%d, awaiting IP",link->channel,link->authmode);
+#endif
+    }
     if(base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED) {
         unsigned reason=data?((wifi_event_sta_disconnected_t*)data)->reason:0;
 #ifdef ESP_PLATFORM
         ESP_LOGW("folio_wifi","STA disconnected: reason=%u, retry=%u",reason,(unsigned)s_retries);
 #endif
         int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
-        portENTER_CRITICAL(&s_mux);if(!s_connect_deadline)s_connect_deadline=deadline;s_status.sta_connected=false;s_connecting=s_sta_requested; s_status.sta_url[0]=0; s_sta_ip[0]=0; portEXIT_CRITICAL(&s_mux);
-        if(s_sta_requested && s_retries++<3)connect_station();
-        else if(s_sta_requested) {s_sta_requested=false;portENTER_CRITICAL(&s_mux);s_connecting=false;portEXIT_CRITICAL(&s_mux);disconnect_message(reason);}
+        portENTER_CRITICAL(&s_mux);
+        bool retry=s_sta_requested && s_retries++<3;
+        if(!s_connect_deadline)s_connect_deadline=deadline;
+        s_awaiting_ip=false;s_last_disconnect=reason;
+        s_status.sta_connected=false;s_connecting=retry;s_status.sta_url[0]=0;s_sta_ip[0]=0;
+        if(s_sta_requested && !retry) {
+            s_sta_requested=false;
+            disconnect_message_locked(reason);
+        }
+        portEXIT_CRITICAL(&s_mux);
+        if(retry && s_sta_requested) {
+            // Retry transient link failures with a narrower channel. Keep the
+            // original security policy and the same bounded retry budget.
+            if(reason==WIFI_REASON_AUTH_EXPIRE || reason==WIFI_REASON_BEACON_TIMEOUT ||
+               reason==WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY ||
+               reason==WIFI_REASON_HANDSHAKE_TIMEOUT || reason==WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
+                (void)esp_wifi_set_bandwidth(WIFI_IF_STA,WIFI_BW20);
+            connect_station();
+        }
     }
     if(base==IP_EVENT && id==IP_EVENT_STA_GOT_IP) {
         if(!s_sta_requested)return;
         ip_event_got_ip_t* event=data; char ip[16],url[128];
         snprintf(ip,sizeof(ip),IPSTR,IP2STR(&event->ip_info.ip));
         if(s_station_only)url[0]=0;else snprintf(url,sizeof(url),"http://%s/",ip);
-        portENTER_CRITICAL(&s_mux); snprintf(s_sta_ip,sizeof(s_sta_ip),"%s",ip); snprintf(s_status.sta_url,sizeof(s_status.sta_url),"%s",url); s_status.sta_connected=true;s_connecting=false;s_connect_deadline=0; portEXIT_CRITICAL(&s_mux);
+        portENTER_CRITICAL(&s_mux);
+        if(!s_sta_requested){portEXIT_CRITICAL(&s_mux);return;}
+        snprintf(s_sta_ip,sizeof(s_sta_ip),"%s",ip);snprintf(s_status.sta_url,sizeof(s_status.sta_url),"%s",url);
+        s_status.sta_connected=true;s_connecting=false;s_connect_deadline=0;
+        s_awaiting_ip=false;s_last_disconnect=0;
+        portEXIT_CRITICAL(&s_mux);
+#if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
+        ESP_LOGI("folio_wifi","Station obtained IP");
+#endif
         s_retries=0; set_message(s_station_only?"Wi-Fi 已连接。":"Wi-Fi 已连接，两个网址均可传书。");
     }
 }

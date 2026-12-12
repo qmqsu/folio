@@ -22,6 +22,10 @@ folio_font_t* folio_font_open_builtin(int pixel_height);
 #define FOLIO_FONT_MAX_BYTES (6u * 1024u * 1024u)
 
 folio_font_t* folio_font_open(const char* path, int pixel_height);
+// Optional extra coverage for the active font only. Detach before card removal.
+const char* folio_font_fallback_path(void);
+void folio_font_enable_fallback(folio_font_t* font, const char* active_path);
+void folio_font_disable_fallback(folio_font_t* font);
 // Validate every outline of a staged upload before installing the file.
 bool folio_font_validate_file(const char* path);
 folio_font_t* folio_font_open_first_on_card(int pixel_height, char* path_out, uint32_t path_cap);

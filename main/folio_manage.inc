@@ -170,7 +170,7 @@ static bool prepare_card_change(void) {
 }
 static bool deleting_path(const char* path) {
     size_t n=strlen(s_delete_preview.path);
-    return !strncmp(path,s_delete_preview.path,n)&&(path[n]==0||path[n]=='/');
+    return !strncasecmp(path,s_delete_preview.path,n)&&(path[n]==0||path[n]=='/');
 }
 static void delete_selected(void) {
     char error[192];
@@ -180,11 +180,13 @@ static void delete_selected(void) {
     bool font_changed=!folio_font_is_builtin_path(s_active_font) && deleting_path(s_active_font);
     const char* asset=folio_font_paged_asset(s_font);
     if(asset && deleting_path(asset))font_changed=true;
+    bool removing_fallback = deleting_path(folio_font_fallback_path());
     bool choice_deleted=s_settings.font_path[0] && !folio_font_is_builtin_path(s_settings.font_path) &&
         deleting_path(s_settings.font_path);
     bool metadata_changed=deleting_path(FOLIO_SD_ROOT "/.folio") || !strncmp(s_delete_preview.path,FOLIO_SD_ROOT "/.folio/",strlen(FOLIO_SD_ROOT "/.folio/"));
     if(!folio_storage_lock(2000)){show_error("TF 卡正忙，请稍后重试。",VIEW_FILE_ACTION);return;}
     close_reader();
+    if (removing_fallback) folio_font_disable_fallback(s_font);
     if(font_changed){
         folio_font_t* fallback=folio_font_open_builtin(s_settings.font_size);
         if(!fallback){folio_storage_unlock();show_error("内置字体加载失败，已取消删除。",VIEW_FILE_ACTION);return;}
@@ -204,7 +206,8 @@ static void delete_selected(void) {
         if(!s_catalog || *folio_catalog_error(s_catalog) || s_activity_load_failed){show_error("文件操作后记录读取失败，请重新扫描 TF 卡。",VIEW_DEVICE);return;}
     }
     folio_cover_clear_cache();
-    if(font_changed)scan_fonts();
+    if (removing_fallback && !font_changed) folio_font_enable_fallback(s_font, s_active_font);
+    if(font_changed || removing_fallback)scan_fonts();
     if(!okay){show_error(error,VIEW_DEVICE);return;}
     // Removing an external recovery face must not erase a remembered native ID.
     // Only a confirmed deletion of the desired external path changes preference.

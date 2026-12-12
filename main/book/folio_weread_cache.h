@@ -42,20 +42,21 @@ folio_weread_cache_writer_t* folio_weread_cache_begin(
     const folio_weread_chapter_t* chapters, size_t count, char* error, size_t cap);
 bool folio_weread_cache_has_chapter(const folio_weread_cache_writer_t* writer, size_t index);
 typedef bool (*folio_wr_image_visitor_t)(void* context,const char* url,const char* key);
-/* Enumerate original image sources and upgrade legacy text-only chapter objects. */
+/* Enumerate preferred image sources and refresh older presentation markers. */
 bool folio_weread_cache_images(folio_weread_cache_writer_t* writer,size_t index,
     folio_wr_image_visitor_t visit,void* context);
-/* Marks the illustrations as fetched so a resumed download does not re-read the
- * chapter source for them. Cleared whenever the chapter is rewritten. */
+/* Suppress repeated scans in this session. A later resume rechecks illustrated
+ * chapters in case an image was lost or an older converter overlooked it. */
 bool folio_weread_cache_mark_images(folio_weread_cache_writer_t* writer,size_t index);
 bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap);
 size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* writer);
+void folio_weread_cache_media_added(folio_weread_cache_writer_t* writer, size_t bytes);
 bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* writer, size_t index,
     const uint8_t* raw, size_t size, folio_weread_content_kind_t kind, char* error, size_t cap);
 /* Publishes all completed, nonempty chapters in TOC order, including partial
  * books. Output .wrb uses two checksummed pointer slots; immutable text and
  * manifest files are durable before the inactive pointer slot is changed.
- * The 32 MiB per-book disk limit includes staging and retained old snapshots. */
+ * The per-book disk limit includes staging and retained old snapshots. */
 bool folio_weread_cache_publish(folio_weread_cache_writer_t* writer,
     char* path, size_t path_cap, char* error, size_t cap);
 void folio_weread_cache_close(folio_weread_cache_writer_t* writer);
@@ -63,6 +64,12 @@ void folio_weread_cache_close(folio_weread_cache_writer_t* writer);
 /* Result uses the existing reader's UTF-8 text/TOC interface. Free it with
  * folio_epub_free(). A changed published body invalidates saved reader offsets. */
 bool folio_weread_cache_prepare(const char* path, folio_epub_t* result, char* error, size_t cap);
+/* Inspect the original chapter without modifying published text or sync offsets.
+ * The caller frees the returned, offset-sorted array. */
+size_t folio_weread_notes(const char* path, const folio_epub_chapter_t* chapter, folio_note_span_t** refs);
+/* Inline pictures use the same 0x1e + 16 hex digits as the chapter body.
+ * Output truncates only between complete characters and image markers. */
+bool folio_weread_note_text(const char* path, uint64_t source, uint64_t key, char* out, size_t cap);
 bool folio_weread_cache_metadata(const char* path, char* title, size_t title_cap,
     char* author, size_t author_cap, char* error, size_t cap);
 bool folio_weread_cache_book_id(const char* path, char* book_id, size_t capacity);

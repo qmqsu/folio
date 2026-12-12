@@ -32,17 +32,19 @@
 /* 2: the manifest grew past 512 chapter records. Version 1 manifests are
  * converted on read, so an upgrade keeps downloaded books and revisions. */
 #define FORMAT 2u
-/* Chapter objects keep their own 1/2 version: 1 is plain text, 2 carries
- * 0x1d/0x1e presentation markers. It must not follow the manifest FORMAT, or
- * version 1 chapters written by earlier firmware stop verifying. */
+/* Chapter versions are independent of the manifest. Version 3 has the same
+ * markers as 2 but uses the preferred image source, not the first attribute. */
 #define CHAPTER_PLAIN 1u
 #define CHAPTER_RICH 2u
+#define CHAPTER_IMAGE_SOURCES 3u
 #define MANIFEST_MAGIC 0x314D5257u
 #define CHAPTER_MAGIC 0x31435257u
 #define POINTER_MAGIC 0x31505257u
 #define RESUME_MAGIC 0x31525257u
 #define HASH_INIT UINT64_C(14695981039346656037)
 #define PATH_CAP 256
+/* Two published chapter sets, one in progress, EPUB images and bookkeeping. */
+#define BOOK_FILE_LIMIT (FOLIO_WEREAD_CHAPTER_LIMIT * 3u + 8192u + 32u)
 #define WAIT_MS 500u
 #define LOCK() do { if (!folio_storage_lock(WAIT_MS)) return fail(error, cap, "TF 卡正忙，请稍后重试。"); } while (0)
 
@@ -100,7 +102,12 @@ _Static_assert(sizeof(pointer_t) == 96, "WeRead publication pointer layout");
 _Static_assert(sizeof(chapter_header_t) == 48, "WeRead chapter header layout");
 /* used_bytes tracks the book directory size so a chapter does not have to
  * opendir()/stat() every sibling file (twice) before every write. */
-struct folio_weread_cache_writer { manifest_t manifest; int resume_slot; uint64_t used_bytes; };
+struct folio_weread_cache_writer {
+    manifest_t manifest;
+    int resume_slot;
+    uint64_t used_bytes;
+    bool check_images[FOLIO_WEREAD_CHAPTER_LIMIT];
+};
 static bool writer_active;
 extern bool folio_io_cancelled(void) __attribute__((weak));
 extern bool folio_storage_cancelled(void) __attribute__((weak));
@@ -247,7 +254,7 @@ static bool read_exact(const char* path, void* data, size_t n) {
     if (fclose(f)) okay = false;
     return okay;
 }
-static bool stream_hash(FILE* f, uint32_t length, uint64_t* out, FILE* copy) {
+static bool stream_hash_check(FILE* f, uint32_t length, uint64_t* out, FILE* copy, bool* check_images) {
     /* Keep full-file verification, but amortize SD/stdio locking on large
      * books. A bounded PSRAM buffer does not grow the worker's 16 KiB stack. */
     uint8_t fallback[512];size_t capacity=length<16384u?length:16384u;
@@ -255,15 +262,29 @@ static bool stream_hash(FILE* f, uint32_t length, uint64_t* out, FILE* copy) {
     uint8_t* bytes=allocated?allocated:fallback;
     if(!allocated)capacity=sizeof(fallback);
     uint64_t value=HASH_INIT;bool okay=true;
+    unsigned prefix=0;
     while (length && okay) {
         if (cancelled()) {okay=false;break;}
         size_t n = length < capacity ? length : capacity;
         if (fread(bytes, 1, n, f) != n || (copy && fwrite(bytes, 1, n, copy) != n)) {okay=false;break;}
+        // Reuse this pass to find <img>, <image> and <svg:image> candidates,
+        // including tags split across blocks. Keep text-only resumes fast.
+        if (check_images && !*check_images) {
+            for (size_t i = 0; i < n; ++i) {
+                uint8_t c = bytes[i];
+                if (prefix == 2 && (c == 'm' || c == 'M')) { *check_images = true; break; }
+                if (c == '<' || c == ':') prefix = 1;
+                else prefix = prefix == 1 && (c == 'i' || c == 'I') ? 2 : 0;
+            }
+        }
         value = hash_bytes(value, bytes, n); length -= (uint32_t)n; cooperate();
     }
     okay=okay&&!ferror(f);free(allocated);
     if(okay)*out=value;
     return okay;
+}
+static bool stream_hash(FILE* f, uint32_t length, uint64_t* out, FILE* copy) {
+    return stream_hash_check(f, length, out, copy, NULL);
 }
 static bool memory_transfer(FILE* f, uint8_t* bytes, size_t length, bool writing) {
     while (length) {
@@ -361,7 +382,7 @@ static bool chapter_open(const manifest_t* m, const chapter_record_t* r, FILE** 
         !safe_file(path, sizeof(*h) + (uint64_t)r->source_size + r->text_size)) return false;
     FILE* f = fopen(path, "rb"); if (!f) return false;
     bool okay = fread(h, 1, sizeof(*h), f) == sizeof(*h) && h->magic == CHAPTER_MAGIC &&
-        (h->version == CHAPTER_PLAIN || h->version == CHAPTER_RICH) && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
+        h->version >= CHAPTER_PLAIN && h->version <= CHAPTER_IMAGE_SOURCES && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
         h->source_hash == r->source_hash && h->text_hash == r->text_hash && h->kind == r->kind &&
         h->checksum == hash(h, offsetof(chapter_header_t, checksum));
     if (!okay) { fclose(f); return false; }
@@ -386,19 +407,230 @@ static bool chapter_open_fd(const manifest_t* m, const chapter_record_t* r, int*
         !safe_file(path, sizeof(*h) + (uint64_t)r->source_size + r->text_size)) return false;
     int fd = open(path, O_RDONLY); if (fd < 0) return false;
     bool okay = read_all(fd, h, sizeof(*h)) && h->magic == CHAPTER_MAGIC &&
-        (h->version == CHAPTER_PLAIN || h->version == CHAPTER_RICH) && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
+        h->version >= CHAPTER_PLAIN && h->version <= CHAPTER_IMAGE_SOURCES && !h->reserved && h->source_size == r->source_size && h->text_size == r->text_size &&
         h->source_hash == r->source_hash && h->text_hash == r->text_hash && h->kind == r->kind &&
         h->checksum == hash(h, offsetof(chapter_header_t, checksum));
     if (!okay) { close(fd); return false; }
     *output = fd; return true;
 }
-static bool chapter_verify(const manifest_t* m, const chapter_record_t* r) {
+static bool chapter_verify_images(const manifest_t* m, const chapter_record_t* r, bool* check_images) {
     chapter_header_t h; FILE* f; uint64_t a, b;
     if (!chapter_open(m, r, &f, &h)) return false;
-    bool okay = stream_hash(f, h.source_size, &a, NULL) && a == h.source_hash &&
+    bool okay = stream_hash_check(f, h.source_size, &a, NULL, check_images) && a == h.source_hash &&
                 stream_hash(f, h.text_size, &b, NULL) && b == h.text_hash;
     if (fclose(f)) okay = false;
     return okay;
+}
+static bool chapter_verify(const manifest_t* m, const chapter_record_t* r) {
+    return chapter_verify_images(m, r, NULL);
+}
+
+/* Retain source byte ranges, not a copy of every note. Anchor targets and
+ * inline note attributes share the same bounded, on-demand text decoder. */
+#define WR_NOTE_LIMIT 512u
+typedef struct {
+    folio_note_span_t refs[WR_NOTE_LIMIT];
+    uint64_t fragments[WR_NOTE_LIMIT];
+    size_t count;
+    bool targets, note_icon;
+    char tag[32], block[8];
+    uint32_t body;
+    uint64_t id;
+    unsigned depth;
+} wr_note_scan_t;
+
+static uint64_t note_range(size_t start, size_t end) {
+    return ((uint64_t)start << 32) | (uint32_t)(end - start);
+}
+
+/* Some editions print plain [1] marks followed by a separate notes block.
+ * Observe the converted characters so inline span/sup tags and entities do
+ * not change matching. Keep source ranges for popups and UTF-8 offsets for
+ * taps. A new block closes the preceding group, even when numbers repeat. */
+typedef struct {
+    folio_note_span_t refs[WR_NOTE_LIMIT];
+    uint16_t labels[WR_NOTE_LIMIT];
+    size_t count, group;
+    uint32_t source, start, local, body;
+    uint32_t prefix[8];
+    unsigned chars, image_digits, number, label;
+    bool active, anchor, bracket, initial, eligible, prose, content;
+} numbered_notes_t;
+
+static void close_note_group(numbered_notes_t* notes) {
+    size_t saved = notes->group;
+    for (size_t i = saved; i < notes->count; ++i)
+        if (notes->refs[i].key) notes->refs[saved++] = notes->refs[i];
+    notes->count = notes->group = saved;
+    notes->active = false;
+}
+static void finish_definition(numbered_notes_t* notes, uint32_t end) {
+    if (notes->label && notes->content && end > notes->body) {
+        for (size_t i = notes->group; i < notes->count; ++i)
+            if (notes->labels[i] == notes->label && !notes->refs[i].key)
+                notes->refs[i].key = note_range(notes->body, end);
+    }
+    notes->label = 0;
+    notes->content = false;
+}
+static void numbered_char(numbered_notes_t* notes, uint32_t cp, uint32_t local, uint32_t end, bool linked) {
+    if (notes->image_digits) { --notes->image_digits; return; }
+    if (cp == 0x1e) notes->image_digits = 16;
+    if (cp == '\n') {
+        finish_definition(notes, notes->source);
+        const uint32_t* p = notes->prefix;
+        unsigned n = notes->chars;
+        if (n >= 3 && n <= 8 && p[0] == 0x3010 && p[n-1] == 0x3011) {
+            // Recognize only standalone bracketed note headings, including traditional variants.
+            if ((p[1] == 0x6ce8 || p[1] == 0x8a3b) &&
+                (n == 3 || (n == 4 && (p[2] == 0x91ca || p[2] == 0x91cb || p[2] == 0x89e3))))
+                notes->active = true;
+            else close_note_group(notes);
+        }
+        notes->chars = 0;
+        notes->bracket = notes->prose = false;
+        return;
+    }
+    if (cp <= 0x20 && cp != 0x1e) return;
+    if (cp == 0xa0 || cp == 0x3000 || cp == 0x200b || cp == 0xfeff) return;
+    if (notes->chars < 8) notes->prefix[notes->chars] = cp;
+    bool first = notes->chars++ == 0;
+    if (cp == '[' || cp == 0xff3b) {
+        notes->bracket = true;
+        notes->initial = first;
+        notes->eligible = notes->prose && !linked && !notes->anchor;
+        notes->start = notes->source;
+        notes->local = local;
+        notes->number = 0;
+        return;
+    }
+    if (notes->bracket) {
+        if (linked || notes->anchor) notes->eligible = false;
+        if (cp >= 0xff10 && cp <= 0xff19) cp = cp - 0xff10 + '0';
+        if (cp >= '0' && cp <= '9' && notes->number < 100 && (notes->number || cp != '0')) {
+            notes->number = notes->number * 10 + cp - '0';
+            return;
+        }
+        notes->bracket = false;
+        if ((cp == ']' || cp == 0xff3d) && notes->number) {
+            if (notes->active && (notes->initial || notes->number == notes->label + 1)) {
+                finish_definition(notes, notes->start);
+                notes->body = notes->start;
+                notes->label = notes->number;
+            } else if (!notes->active && notes->eligible && notes->count < WR_NOTE_LIMIT) {
+                notes->labels[notes->count] = (uint16_t)notes->number;
+                notes->refs[notes->count++] = (folio_note_span_t){notes->local, end, 0};
+            }
+            return;
+        }
+    }
+    if (notes->active && !notes->label) close_note_group(notes);
+    if (notes->label) notes->content = true;
+    if (cp == 0x1e || (cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0x20000 && cp <= 0x323af))
+        notes->prose = true;
+}
+static void merge_numbered_notes(wr_note_scan_t* scan, numbered_notes_t* notes, uint32_t end) {
+    finish_definition(notes, end);
+    close_note_group(notes);
+    size_t at = 0;
+    for (size_t i = 0; i < notes->count && scan->count < WR_NOTE_LIMIT; ++i) {
+        folio_note_span_t ref = notes->refs[i];
+        while (at < scan->count && scan->refs[at].end <= ref.start) ++at;
+        if (at < scan->count && ref.end > scan->refs[at].start) continue;
+        memmove(scan->refs + at + 1, scan->refs + at, (scan->count - at) * sizeof(ref));
+        scan->refs[at++] = ref;
+        ++scan->count;
+    }
+}
+static void scan_note_tag(wr_note_scan_t* scan, const char* name, bool closing, bool self,
+                          const uint8_t* raw, size_t pos, size_t at, size_t end,
+                          uint32_t before, uint32_t after) {
+    if (scan->targets && (!strcmp(name, "p") || !strcmp(name, "li") ||
+                          !strcmp(name, "aside") || !strcmp(name, "dd"))) {
+        if (closing) scan->block[0] = 0;
+        else if (!self) strcpy(scan->block, name);
+    }
+    if (closing) {
+        if (!scan->depth || strcmp(scan->tag, name) || --scan->depth) return;
+        if (scan->targets) {
+            for (size_t i = 0; i < scan->count; ++i)
+                if (scan->fragments[i] == scan->id && pos > scan->body)
+                    scan->refs[i].key = note_range(scan->body, pos);
+        } else {
+            scan->refs[scan->count - 1].end = before;
+        }
+        return;
+    }
+    if (scan->depth) {
+        if (!self && !strcmp(scan->tag, name)) ++scan->depth;
+        if (scan->targets || scan->refs[scan->count - 1].key) return;
+    } else if (!scan->targets && scan->count == WR_NOTE_LIMIT) return;
+    bool hint = false;
+    bool image = !strcmp(name, "img") || !strcmp(name, "image") || !strcmp(name, "svg:image");
+    uint64_t body = 0, fragment = 0;
+    while (at < end) {
+        while (at < end && isspace(raw[at])) ++at;
+        size_t key = at;
+        while (at < end && (isalnum(raw[at]) || strchr("_:-", raw[at]))) ++at;
+        if (at == key) break;
+        size_t n = at - key;
+        while (at < end && isspace(raw[at])) ++at;
+        if (at == end || raw[at++] != '=') continue;
+        while (at < end && isspace(raw[at])) ++at;
+        if (at == end || (raw[at] != '"' && raw[at] != '\'')) break;
+        uint8_t quote = raw[at++];
+        size_t value = at;
+        while (at < end && raw[at] != quote) ++at;
+        if (at == end) break;
+        size_t len = at++ - value;
+        if (!len) continue;
+#define NOTE_ATTR(a) (n == sizeof(a) - 1 && !strncasecmp((const char*)raw + key, a, n))
+        if (scan->targets) {
+            if (NOTE_ATTR("id") || (!strcmp(name, "a") && NOTE_ATTR("name"))) fragment = hash(raw + value, len);
+        } else if (!strcmp(name, "a") && NOTE_ATTR("href") && len > 1 && raw[value] == '#') {
+            fragment = hash(raw + value + 1, len - 1);
+            hint |= folio_note_hint((const char*)raw + value, len);
+        } else if (NOTE_ATTR("data-wr-footernote") || NOTE_ATTR("data-wr-footnote") || NOTE_ATTR("data-footnote")) {
+            body = note_range(value, value + len);
+        } else if (NOTE_ATTR("class") || NOTE_ATTR("role") || NOTE_ATTR("epub:type") ||
+                   (image && (NOTE_ATTR("src") || NOTE_ATTR("alt")))) {
+            hint |= folio_note_hint((const char*)raw + value, len);
+        }
+#undef NOTE_ATTR
+    }
+    if (scan->depth) {
+        /* A direct note on an inner span or icon takes precedence over the
+         * wrapping link, which need not have a separate target. */
+        scan->note_icon |= hint;
+        if (body || (image && !scan->note_icon)) {
+            scan->fragments[scan->count - 1] = 0;
+            scan->refs[scan->count - 1].key = body;
+        }
+        return;
+    }
+    if (scan->targets) {
+        bool anchored = !strcmp(name, "a") && scan->block[0];
+        if (!fragment || (self && !anchored)) return;
+        size_t i = 0;
+        while (i < scan->count && scan->fragments[i] != fragment) ++i;
+        if (i == scan->count) return;
+        scan->body = (uint32_t)end;
+        scan->id = fragment;
+        if (anchored) {
+            strcpy(scan->tag, scan->block);
+            scan->depth = 1;
+            return;
+        }
+    } else {
+        if (!body && !fragment) return;
+        scan->note_icon = hint;
+        scan->fragments[scan->count] = body ? 0 : fragment;
+        scan->refs[scan->count++] = (folio_note_span_t){before, after, body};
+    }
+    if (!self && !image) {
+        strcpy(scan->tag, name);
+        scan->depth = 1;
+    }
 }
 
 /* The converter is also the mapping engine. Each emitted scalar carries the
@@ -414,9 +646,19 @@ typedef struct {
     uint64_t output_hash;
     bool map, reverse, found, last_newline;
     bool rich_text,has_markup;
+    bool legacy_images, extended_images;
     folio_wr_image_visitor_t visit_image;
     void* image_context;
+    wr_note_scan_t* notes;
+    numbered_notes_t* numbered;
+    char* text;
+    size_t text_cap, text_used;
+    bool text_full;
 } sink_t;
+static sink_t chapter_sink(const chapter_header_t* h) {
+    return (sink_t){.rich_text = h->version >= CHAPTER_RICH,
+                    .legacy_images = h->version < CHAPTER_IMAGE_SOURCES};
+}
 static bool emit(sink_t* s, uint32_t cp, uint32_t native) {
     uint8_t b[4]; size_t n;
     if (cp < 0x80) { b[0] = (uint8_t)cp; n = 1; }
@@ -424,8 +666,15 @@ static bool emit(sink_t* s, uint32_t cp, uint32_t native) {
     else if (cp < 0x10000) { b[0] = 0xE0 | (cp >> 12); b[1] = 0x80 | ((cp >> 6) & 63); b[2] = 0x80 | (cp & 63); n = 3; }
     else { b[0] = 0xF0 | (cp >> 18); b[1] = 0x80 | ((cp >> 12) & 63); b[2] = 0x80 | ((cp >> 6) & 63); b[3] = 0x80 | (cp & 63); n = 4; }
     if (s->output_size > FOLIO_WEREAD_CHAPTER_BYTES - n) return false;
+    if (s->numbered) numbered_char(s->numbered, cp, s->output_size, s->output_size + n, s->notes->depth != 0);
     if (s->map && !s->found && (s->reverse ? native : s->output_size) == s->target) {
         s->result = s->reverse ? s->output_size : native; s->found = true;
+    }
+    if (s->text && !s->text_full) {
+        if (s->text_used + (cp == 0x1e ? 17 : n) < s->text_cap) {
+            memcpy(s->text + s->text_used, b, n);
+            s->text_used += n; s->text[s->text_used] = 0;
+        } else s->text_full = true;
     }
     if (s->write && fwrite(b, 1, n, s->write) != n) return false;
     if (s->compare) {
@@ -498,43 +747,75 @@ static void convert_fail(size_t pos, size_t size, const uint8_t* raw, uint32_t k
 #else
 #define CONVERT_FAIL(n) false
 #endif
-static bool image_tag(sink_t* sink,const uint8_t* raw,size_t at,size_t end,uint32_t native) {
-    while(at<end){
-        while(at<end && isspace(raw[at]))++at;
-        size_t name=at;
-        while(at<end && (isalnum(raw[at]) || strchr("_:-",raw[at])))++at;
-        if(at==name)break;
-        size_t length=at-name;
-        while(at<end && isspace(raw[at]))++at;
-        if(at>=end || raw[at]!='=')continue;
-        ++at;while(at<end && isspace(raw[at]))++at;
-        if(at>=end || (raw[at]!='\'' && raw[at]!='"'))break;
-        uint8_t quote=raw[at++];size_t start=at;
-        while(at<end && raw[at]!=quote)++at;
-        size_t size=at-start;++at;
-        if(!((length==3 && !strncasecmp((const char*)raw+name,"src",3)) ||
-             (length==4 && !strncasecmp((const char*)raw+name,"href",4)) ||
-             (length==10 && !strncasecmp((const char*)raw+name,"xlink:href",10)) ||
-             (length==8 && !strncasecmp((const char*)raw+name,"data-src",8))))continue;
-        if(!size || size>=768)continue;
-        char url[768],key[17];size_t used=0;
-        for(size_t i=0;i<size;++i){
-            if(i+5<=size && !memcmp(raw+start+i,"&amp;",5)){url[used++]='&';i+=4;}
-            else url[used++]=(char)raw[start+i];
+static unsigned image_attribute(const uint8_t* attr, size_t length, bool legacy) {
+    static const char* const names[] = {
+        "src", "href", "xlink:href", "data-src", "data-original", "data-wr-src", "data-lazy-src"
+    };
+    size_t count = legacy ? 4 : sizeof(names) / sizeof(names[0]);
+    for (size_t i = 0; i < count; ++i)
+        if (strlen(names[i]) == length && !strncasecmp((const char*)attr, names[i], length))
+            return i < 3 || legacy ? 1 : 2;
+    return 0;
+}
+static bool image_tag(sink_t* sink, const uint8_t* raw, size_t at, size_t end, uint32_t native) {
+    // Lazy-loaded images commonly put a shared placeholder in src. Resolve
+    // attributes first, then use the same URL for both the marker and download.
+    size_t selected = 0, size = 0;
+    unsigned priority = 0;
+    bool legacy = sink->legacy_images;
+    while (at < end) {
+        while (at < end && isspace(raw[at])) ++at;
+        size_t name = at;
+        while (at < end && (isalnum(raw[at]) || strchr("_:-", raw[at]))) ++at;
+        if (at == name) break;
+        unsigned rank = image_attribute(raw + name, at - name, legacy);
+        while (at < end && isspace(raw[at])) ++at;
+        if (at >= end || raw[at] != '=') continue;
+        ++at;
+        while (at < end && isspace(raw[at])) ++at;
+        if (at >= end) break;
+        uint8_t quote = raw[at] == '\'' || raw[at] == '"' ? raw[at++] : 0;
+        if (!quote && legacy) break;
+        size_t start = at;
+        if (quote) {
+            while (at < end && raw[at] != quote) ++at;
+        } else {
+            sink->extended_images = true;
+            while (at < end && !isspace(raw[at]) && raw[at] != '>' &&
+                   !(raw[at] == '/' && at + 1 < end && raw[at + 1] == '>')) ++at;
         }
-        url[used]=0;
-        if(!strncmp(url,"data:",5))continue;
-        snprintf(key,sizeof(key),"%016llx",(unsigned long long)hash(url,used));
-        sink->has_markup=true;
-        if(sink->visit_image && !sink->visit_image(sink->image_context,url,key))return false;
-        if(!sink->rich_text)return true;
-        // No valid XML/plain source can contain the record separator. Only its
-        // first byte maps to the source tag; the hex ID is presentation data.
-        if(!emit(sink,0x1e,native))return false;
-        bool map=sink->map;sink->map=false;
-        for(size_t i=0;i<16;++i)if(!emit(sink,(unsigned char)key[i],native))return false;
-        sink->map=map;return true;
+        size_t n = at - start;
+        if (quote) ++at;
+        if (rank <= priority || !n || n >= (legacy ? 768u : 2048u)) continue;
+        if (!legacy) {
+            size_t original = n;
+            while (n && isspace(raw[start])) { ++start; --n; }
+            while (n && isspace(raw[start + n - 1])) --n;
+            if (!n || n != original || n >= 768 || rank > 1) sink->extended_images = true;
+            if (!n) continue;
+        }
+        if (n >= 5 && !memcmp(raw + start, "data:", 5)) continue;
+        selected = start; size = n; priority = rank;
+        if (legacy || rank == 2) break;
     }
+    if (!priority) return true;
+    char url[2048], key[17];
+    size_t used = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (i + 5 <= size && !memcmp(raw + selected + i, "&amp;", 5)) { url[used++] = '&'; i += 4; }
+        else url[used++] = (char)raw[selected+i];
+    }
+    url[used] = 0;
+    snprintf(key, sizeof(key), "%016llx", (unsigned long long)hash(url, used));
+    sink->has_markup = true;
+    if (sink->visit_image && !sink->visit_image(sink->image_context, url, key)) return false;
+    if (!sink->rich_text) return true;
+    // Only the record separator maps to the source tag. The hex ID is internal.
+    if (!emit(sink, 0x1e, native)) return false;
+    bool map = sink->map;
+    sink->map = false;
+    for (size_t i = 0; i < 16; ++i) if (!emit(sink, (unsigned char)key[i], native)) return false;
+    sink->map = map;
     return true;
 }
 static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink) {
@@ -542,6 +823,7 @@ static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink
     unsigned skip_depth = 0; char skip_name[32] = {0}; bool previous_cr = false;
     sink->output_hash = HASH_INIT;
     while (pos < size) {
+        if (sink->numbered) sink->numbered->source = (uint32_t)pos;
         if (pos >= checkpoint) { if (cancelled()) { return CONVERT_FAIL(1); } cooperate(); checkpoint = pos + 4096; }
         uint32_t cp; size_t width;
         if (!scalar(raw + pos, size - pos, &cp, &width) || (cp < 32 && cp != 9 && cp != 10 && cp != 13)) { return CONVERT_FAIL(2); }
@@ -593,6 +875,10 @@ static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink
                 }
                 if (!nn || (raw[at] != '>' && raw[at] != '/' && !isspace(raw[at]))) { return CONVERT_FAIL(8); }
                 bool self = end >= 2 && raw[end - 2] == '/';
+                bool inspect_note = sink->notes && !skip_depth && !skipped_tag(name);
+                if (sink->numbered && inspect_note && !self && !strcmp(name, "a"))
+                    sink->numbered->anchor = !closing;
+                uint32_t before = sink->output_size;
                 if (skip_depth) {
                     if (!strcmp(name, skip_name)) {
                         if (closing) --skip_depth;
@@ -606,9 +892,10 @@ static bool convert(const uint8_t* raw, size_t size, uint32_t kind, sink_t* sink
                     if(!newline(sink,start))return CONVERT_FAIL(10);
                     if(!closing && !self && name[0]=='h' && name[1]>='1' && name[1]<='6' && !name[2]){
                         sink->has_markup=true;
-                        if(sink->rich_text && !emit(sink,0x1d,start))return false;
+                        if(sink->rich_text && !sink->text && !emit(sink,0x1d,start))return false;
                     }
                 }
+                if (inspect_note) scan_note_tag(sink->notes, name, closing, self, raw, pos, at, end, before, sink->output_size);
             }
             while (pos < end) {
                 if (!scalar(raw + pos, end - pos, &cp, &width)) { return CONVERT_FAIL(11); }
@@ -678,7 +965,7 @@ static bool collect(const manifest_t* current) {
     struct dirent* entry; unsigned count = 0;
     while (okay && (entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
-        if (++count > 2048 || cancelled()) { okay = false; break; }
+        if (++count > BOOK_FILE_LIMIT || cancelled()) { okay = false; break; }
         char type; uint64_t key;
         bool removable = !strcmp(entry->d_name, "chapter.part") || !strcmp(entry->d_name, "body.part") ||
                          !strcmp(entry->d_name, "manifest.part");
@@ -701,7 +988,7 @@ static bool usage(const char* id, uint64_t* out) {
         if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
         char path[PATH_CAP]; struct stat st;
         int n = snprintf(path, sizeof(path), "%s/%s", root, item->d_name);
-        if (++count > 2048 || n <= 0 || n >= (int)sizeof(path) || cache_lstat(path, &st) ||
+        if (++count > BOOK_FILE_LIMIT || n <= 0 || n >= (int)sizeof(path) || cache_lstat(path, &st) ||
             !S_ISREG(st.st_mode) || st.st_size < 0 || cancelled()) { okay = false; break; }
         total += (uint64_t)st.st_size;
     }
@@ -712,8 +999,15 @@ static bool quota(const char* id, uint64_t additional) {
     return usage(id, &total) && total + additional <= FOLIO_WEREAD_BOOK_BYTES;
 }
 size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* w) {
-    if(!w || !usage(w->manifest.book_id,&w->used_bytes) || w->used_bytes>=FOLIO_WEREAD_BOOK_BYTES)return 0;
-    return (size_t)(FOLIO_WEREAD_BOOK_BYTES-w->used_bytes);
+    if(!w || !usage(w->manifest.book_id,&w->used_bytes))return 0;
+    // Do not let optional illustrations consume the pending text snapshot.
+    uint64_t used = w->used_bytes + sizeof(manifest_t);
+    for (size_t i=0; i<w->manifest.count; ++i)
+        if (w->manifest.records[i].text_size) used += w->manifest.records[i].text_size + 1u;
+    return used >= FOLIO_WEREAD_BOOK_BYTES ? 0 : (size_t)(FOLIO_WEREAD_BOOK_BYTES-used);
+}
+void folio_weread_cache_media_added(folio_weread_cache_writer_t* w, size_t bytes) {
+    if (w) w->used_bytes += bytes;
 }
 static uint64_t resume_bytes(const manifest_t* m) {
     return sizeof(resume_header_t) + (uint64_t)m->count * sizeof(chapter_record_t);
@@ -798,6 +1092,15 @@ static manifest_t* load_resume(const char* id, int* slot) {
     return best;
 }
 
+static const char* skip_byline_space(const char* p) {
+    for (;;) {
+        if (*p == ' ' || *p == '\t') ++p;
+        else if (!strncmp(p, "\xc2\xa0", 2)) p += 2;
+        else if (!strncmp(p, "\xe3\x80\x80", 3)) p += 3;
+        else return p;
+    }
+}
+
 folio_weread_cache_writer_t* folio_weread_cache_begin(const char* id, const char* title, const char* author,
     const folio_weread_chapter_t* chapters, size_t count, char* error, size_t cap) {
     clear_error(error, cap);
@@ -819,13 +1122,19 @@ folio_weread_cache_writer_t* folio_weread_cache_begin(const char* id, const char
     w = allocate(sizeof(*w)); if (!w) goto failed;
     w->resume_slot = -1; w->manifest.magic = MANIFEST_MAGIC; w->manifest.version = FORMAT;
     w->manifest.count = (uint32_t)count; copy_text(w->manifest.book_id, 64, id);
-    copy_text(w->manifest.title, 128, title); copy_text(w->manifest.author, 128, author);
+    copy_text(w->manifest.title, 128, title);
     int old_slot; manifest_t* old = load_resume(id, &old_slot);
     if (old) { w->resume_slot = old_slot; w->manifest.sequence = old->sequence; }
+    // A partial shelf response must not erase an already known byline.
+    author = skip_byline_space(author);
+    copy_text(w->manifest.author, sizeof(w->manifest.author), !*author && old ? old->author : author);
     for (size_t i = 0; i < count; ++i) {
         if (old) for (size_t j = 0; j < old->count; ++j)
             if (!strcmp(chapters[i].uid, old->records[j].chapter.uid) && old->records[j].key &&
-                chapter_verify(old, &old->records[j])) { w->manifest.records[i] = old->records[j]; break; }
+                chapter_verify_images(old, &old->records[j], &w->check_images[i])) {
+                w->manifest.records[i] = old->records[j];
+                break;
+            }
         copy_text(w->manifest.records[i].chapter.uid, 64, chapters[i].uid);
         copy_text(w->manifest.records[i].chapter.title, 128, chapters[i].title);
     }
@@ -876,7 +1185,7 @@ bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t ind
         if (w->used_bytes + bytes > FOLIO_WEREAD_BOOK_BYTES) goto io;
         if (!named_path(part, w->manifest.book_id, "chapter.part") || !writable_path(part)) goto io;
         chapter_header_t h = {0}; h.magic = CHAPTER_MAGIC; h.version = CHAPTER_PLAIN; h.source_size = r.source_size;
-        if(sink.has_markup)h.version=CHAPTER_RICH;
+        if(sink.has_markup)h.version=sink.extended_images ? CHAPTER_IMAGE_SOURCES : CHAPTER_RICH;
         h.text_size = r.text_size; h.source_hash = r.source_hash; h.text_hash = r.text_hash; h.kind = r.kind;
         h.checksum = hash(&h, offsetof(chapter_header_t, checksum));
         FILE* f = fopen(part, "wb"); if (!f) goto io;
@@ -1044,6 +1353,7 @@ bool folio_weread_cache_prepare(const char* path, folio_epub_t* result, char* er
     uint32_t offset = 0; size_t at = 0;
     for (size_t i = 0; i < m->count; ++i) {
         const chapter_record_t* r = &m->records[i]; if (!r->key || !r->text_size) continue;
+        if (r->kind == FOLIO_WEREAD_XHTML) result->chapters[at].wr_source = r->key;
         result->chapters[at].offset = offset; copy_text(result->chapters[at].title, 128, r->chapter.title);
         offset += r->text_size + 1; ++at;
     }
@@ -1054,11 +1364,85 @@ done:
     if (!okay) { free(result->chapters); memset(result, 0, sizeof(*result)); if (error && cap && !*error) fail(error, cap, "缓存正文与目录不一致。"); }
     folio_storage_unlock(); return okay;
 }
+/* The immutable object key comes from the verified manifest. Never trust a
+ * size stored on removable media until the header and file bounds agree. */
+static uint8_t* note_source(const char* path, uint64_t source, chapter_header_t* h) {
+    char id[64], name[PATH_CAP];
+    struct stat st;
+    if (!source || !folio_weread_cache_book_id(path, id, sizeof(id)) || !object_path(name, id, 'c', source) ||
+        !folio_storage_validate_parent(name, NULL, 0) || cache_lstat(name, &st) || !ordinary_file(&st)) return NULL;
+    FILE* f = fopen(name, "rb");
+    if (!f) return NULL;
+    bool okay = fread(h, sizeof(*h), 1, f) == 1 && h->magic == CHAPTER_MAGIC &&
+        h->version >= CHAPTER_PLAIN && h->version <= CHAPTER_IMAGE_SOURCES && h->kind == FOLIO_WEREAD_XHTML &&
+        h->checksum == hash(h, offsetof(chapter_header_t, checksum)) &&
+        h->source_size && h->source_size <= FOLIO_WEREAD_CHAPTER_BYTES && h->text_size <= FOLIO_WEREAD_CHAPTER_BYTES &&
+        (uint64_t)st.st_size == sizeof(*h) + h->source_size + h->text_size;
+    uint8_t* raw = okay ? allocate(h->source_size + 1) : NULL;
+    okay = raw && memory_transfer(f, raw, h->source_size, false) && hash(raw, h->source_size) == h->source_hash;
+    fclose(f);
+    if (!okay) { free(raw); return NULL; }
+    return raw;
+}
+size_t folio_weread_notes(const char* path, const folio_epub_chapter_t* chapter, folio_note_span_t** refs) {
+    *refs = NULL;
+    if (!chapter->wr_source || !folio_storage_lock(WAIT_MS)) return 0;
+    chapter_header_t h;
+    uint8_t* raw = note_source(path, chapter->wr_source, &h);
+    folio_storage_unlock();
+    size_t count = 0;
+    bool numbered = raw && (strstr((char*)raw, "注") || strstr((char*)raw, "\u8a3b")) &&
+        (strchr((char*)raw, '[') || strstr((char*)raw, "\uff3b") || strstr((char*)raw, "&#"));
+    if (raw && (numbered || strstr((char*)raw, "foot") || strstr((char*)raw, "href"))) {
+        wr_note_scan_t* scan = allocate(sizeof(*scan));
+        numbered_notes_t* numbers = numbered ? allocate(sizeof(*numbers)) : NULL;
+        sink_t sink = chapter_sink(&h);
+        sink.notes = scan;
+        sink.numbered = numbers;
+        bool okay = scan && convert(raw, h.source_size, h.kind, &sink) &&
+            sink.output_size == h.text_size && sink.output_hash == h.text_hash;
+        for (size_t i = 0; okay && i < scan->count; ++i) if (scan->fragments[i]) {
+            scan->depth = 0; scan->targets = true;
+            sink = chapter_sink(&h); sink.notes = scan;
+            okay = convert(raw, h.source_size, h.kind, &sink);
+            break;
+        }
+        if (okay && numbers) merge_numbered_notes(scan, numbers, h.source_size);
+        free(numbers);
+        if (okay && scan->count) {
+            *refs = allocate(scan->count * sizeof(**refs));
+            for (size_t i = 0; *refs && i < scan->count; ++i) {
+                folio_note_span_t ref = scan->refs[i];
+                if (!ref.key || ref.end < ref.start) continue;
+                ref.start += chapter->offset; ref.end += chapter->offset;
+                (*refs)[count++] = ref;
+            }
+        }
+        free(scan);
+    }
+    free(raw);
+    return count;
+}
+bool folio_weread_note_text(const char* path, uint64_t source, uint64_t key, char* out, size_t cap) {
+    if (!out || !cap || !folio_storage_lock(WAIT_MS)) return false;
+    out[0] = 0;
+    chapter_header_t h;
+    uint8_t* raw = note_source(path, source, &h);
+    folio_storage_unlock();
+    size_t start = (size_t)(key >> 32), len = (uint32_t)key;
+    sink_t sink = {.text = out, .text_cap = cap, .rich_text = true,
+                   .legacy_images = raw && h.version < CHAPTER_IMAGE_SOURCES};
+    bool okay = raw && start < h.source_size && len <= h.source_size - start &&
+        convert(raw + start, len, FOLIO_WEREAD_XHTML, &sink) && sink.text_used;
+    free(raw);
+    if (!okay) out[0] = 0;
+    return okay;
+}
 bool folio_weread_cache_metadata(const char* path, char* title, size_t title_cap, char* author, size_t author_cap,
     char* error, size_t cap) {
     clear_error(error, cap); if (title && title_cap) *title = 0; if (author && author_cap) *author = 0;
     LOCK(); manifest_t* m = open_manifest(path, error, cap, false);
-    if (m) { copy_text(title, title_cap, m->title); copy_text(author, author_cap, m->author); }
+    if (m) { copy_text(title, title_cap, m->title); copy_text(author, author_cap, skip_byline_space(m->author)); }
     bool okay = m != NULL; free(m); folio_storage_unlock(); return okay;
 }
 uint64_t folio_weread_cache_revision(const char* path) {
@@ -1108,16 +1492,19 @@ bool folio_weread_cache_presence(const char* path, const char* const* uids, size
 bool folio_weread_cache_images(folio_weread_cache_writer_t* w,size_t index,folio_wr_image_visitor_t visit,void* ctx) {
     if(!w || index>=w->manifest.count || !folio_storage_lock(WAIT_MS))return false;
     const chapter_record_t* r=&w->manifest.records[index];
-    if(r->reserved & FOLIO_WEREAD_RECORD_IMAGES){folio_storage_unlock();return true;}
+    if((r->reserved & FOLIO_WEREAD_RECORD_IMAGES) && !w->check_images[index]){
+        folio_storage_unlock();return true;
+    }
     bool okay=true;
     if(r->kind==FOLIO_WEREAD_XHTML){
         chapter_header_t h;FILE* f=NULL;uint8_t* raw=NULL;
         okay=chapter_open(&w->manifest,r,&f,&h);
         if(okay){raw=allocate(h.source_size);okay=raw && memory_transfer(f,raw,h.source_size,false) && hash(raw,h.source_size)==h.source_hash;}
         if(f && fclose(f))okay=false;
-        sink_t sink={.visit_image=visit,.image_context=ctx};
+        sink_t sink={.rich_text=true,.visit_image=visit,.image_context=ctx};
         if(okay)okay=convert(raw,h.source_size,h.kind,&sink);
-        if(okay && sink.has_markup && h.version==CHAPTER_PLAIN)
+        if(okay && sink.has_markup && h.version < CHAPTER_IMAGE_SOURCES &&
+           (sink.output_size != h.text_size || sink.output_hash != h.text_hash))
             okay=folio_weread_cache_write_chapter(w,index,raw,h.source_size,FOLIO_WEREAD_XHTML,NULL,0);
         free(raw);
     }
@@ -1129,6 +1516,7 @@ bool folio_weread_cache_mark_images(folio_weread_cache_writer_t* w,size_t index)
      * Writing a checkpoint here would duplicate one per chapter for no gain:
      * a lost bit only costs one extra image scan after a crash. */
     w->manifest.records[index].reserved |= FOLIO_WEREAD_RECORD_IMAGES;
+    w->check_images[index] = false;
     folio_storage_unlock();return true;
 }
 bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap) {
@@ -1147,10 +1535,11 @@ static bool map_chapter(const manifest_t* m, const chapter_record_t* r, uint32_t
     uint8_t* raw = allocate(h.source_size);uint8_t* compare=allocate(4096);
     bool okay = raw != NULL && compare != NULL;
     if (okay) okay = memory_transfer(f, raw, h.source_size, false) && hash(raw, h.source_size) == h.source_hash;
-    sink_t sink = {.compare = f, .compare_buffer=compare, .compare_left=h.text_size,
-                  .target = target, .map = true, .reverse = reverse,
-                  /* Source offset zero denotes chapter start, including leading markup or BOM. */
-                  .found = reverse && target == 0, .result = 0, .rich_text=h.version==CHAPTER_RICH};
+    sink_t sink = chapter_sink(&h);
+    sink.compare = f; sink.compare_buffer = compare; sink.compare_left = h.text_size;
+    sink.target = target; sink.map = true; sink.reverse = reverse;
+    /* Source offset zero denotes chapter start, including leading markup or BOM. */
+    sink.found = reverse && target == 0;
     if (okay) okay = convert(raw, h.source_size, h.kind, &sink) && sink.found &&
                      sink.output_size == h.text_size && sink.output_hash == h.text_hash &&
                      !sink.compare_left && sink.compare_at==sink.compare_used;

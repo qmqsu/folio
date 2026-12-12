@@ -35,12 +35,18 @@ static void screen_to_view(int* x,int* y) {
 }
 static size_t list_rows(void) { return 7; }
 static uint8_t* fb(void) { return s_hw.framebuffer; }
+static bool draw_inline_image(const char* book, const char* key, uint8_t* frame, int x, int y, int size) {
+    char path[FOLIO_BOOK_PATH_CAP];
+    return folio_weread_image_file(book, key, path, sizeof(path)) &&
+           folio_cover_draw_image_fit(path, frame, (EpdRect){x, y, size, size});
+}
 static folio_reader_options_t reader_options(void) {
     bool landscape=s_settings.read_orientation>=FOLIO_READ_LEFT;
     return (folio_reader_options_t){.viewport_width=landscape?epd_width():epd_height(),
         .viewport_height=landscape?epd_height():epd_width(),.margin=s_settings.margin, .line_gap=s_settings.line_gap,
         .paragraph_gap=s_settings.paragraph_gap, .justify=s_settings.justify != 0,
         .disable_indent=!FOLIO_FIRST_LINE_INDENT(&s_settings),
+        .image_info=folio_cover_image_info, .draw_inline=draw_inline_image,
         .hide_footer=s_settings.footer_hidden!=0, .underline=s_settings.underline, .underline_shade=s_settings.underline_shade};
 }
 static bool hit(EpdRect r, int x, int y) {
@@ -606,33 +612,53 @@ static void draw_reader_body(folio_reader_t* reader,const char* book) {
     char path[FOLIO_BOOK_PATH_CAP];
     const char* key=folio_reader_image_key(reader);
     if(!key){folio_reader_draw(reader,fb());return;}
-    int m=s_settings.margin;EpdRect area={m,48,width()-2*m,height()-120};
-    if(folio_weread_image_file(book,key,path,sizeof(path)) && folio_cover_draw_image_fit(path,fb(),area))return;
-    size_t size=0;uint8_t* bytes=folio_epub_illustration(book,key,&size);
-    bool drawn=folio_cover_draw_bytes_fit(bytes,size,fb(),area);free(bytes);
+    int w = width() - 2 * s_settings.margin, h = height() - 120;
+    bool mixed = folio_reader_image_size(reader, &w, &h);
+    EpdRect area = {(width() - w) / 2, 48, w, h};
+    bool drawn = folio_weread_image_file(book, key, path, sizeof(path)) &&
+                 folio_cover_draw_image_fit(path, fb(), area);
+    if (!drawn) {
+        size_t size = 0;
+        uint8_t* bytes = folio_epub_illustration(book, key, &size);
+        drawn = folio_cover_draw_bytes_fit(bytes, size, fb(), area);
+        free(bytes);
+    }
     if(!drawn)centered_in(area,28,MUTED,"插图暂不可用，可重新下载本章");
+    if (mixed) folio_reader_draw(reader, fb());
 }
 /* Inline annotation popup. The page stays visible around a paper panel; the
  * note body is paginated by measured lines, taps on either half flip pages and
  * a tap outside closes it. */
 #define NOTE_LINE_CAP 512
-static EpdRect note_panel_rect(void) { return (EpdRect){32, 72, width() - 64, height() - 144}; }
+// Keep these measurements independent of the font used by the reader footer.
+static EpdRect s_note_panel;
+static int s_note_line_height;
+static unsigned s_note_rows;
+// Keep the image key indivisible in both the line breaker and the painter.
+static uint32_t note_token(const char** p) {
+    uint32_t cp = folio_utf8_next(p);
+    if (cp == 0x1e) {
+        if (strspn(*p, "0123456789abcdef") < 16) return 0x25a1;
+        *p += 16;
+    }
+    return cp;
+}
 static void note_layout(void) {
     s_note_line_count = 0; s_note_pages = 1; s_note_page = 0;
     if (!s_font || !s_note_text[0]) return;
     (void)folio_font_set_size(s_font, 30);
-    EpdRect box = note_panel_rect();
-    int max = box.width - 56, used = 0;
+    s_note_panel = (EpdRect){32, 0, width() - 64, 0};
+    int max = s_note_panel.width - 56, used = 0;
     const char* p = s_note_text;
     size_t start = 0;
     while (*p) {
         const char* at = p;
-        uint32_t cp = folio_utf8_next(&p);
+        uint32_t cp = note_token(&p);
         if (cp == '\n') {
             if (s_note_line_count < NOTE_LINE_CAP) s_note_line_start[s_note_line_count++] = (uint16_t)start;
             start = (size_t)(p - s_note_text); used = 0; continue;
         }
-        int advance = folio_font_advance(s_font, cp, 0);
+        int advance = cp == 0x1e ? 30 : folio_font_advance(s_font, cp, 0);
         if (used > 0 && used + advance > max) {
             if (s_note_line_count < NOTE_LINE_CAP) s_note_line_start[s_note_line_count++] = (uint16_t)start;
             start = (size_t)(at - s_note_text); used = 0;
@@ -641,10 +667,16 @@ static void note_layout(void) {
     }
     if (start < (size_t)(p - s_note_text) && s_note_line_count < NOTE_LINE_CAP)
         s_note_line_start[s_note_line_count++] = (uint16_t)start;
-    int line_height = folio_font_line_height(s_font) + 8;
-    int per_page = (box.height - 210) / line_height;
-    if (per_page < 1) per_page = 1;
-    s_note_pages = (uint16_t)((s_note_line_count + per_page - 1) / per_page);
+    // Leave at least a sixth of the display free above and below. Fit short
+    // notes to their text and keep the same tap bounds on every longer page.
+    const int header_footer = 176;
+    s_note_line_height = folio_font_line_height(s_font) + 8;
+    int rows = (height() - 2 * (height() / 6) - header_footer) / s_note_line_height;
+    s_note_rows = rows > 0 ? (unsigned)rows : 1;
+    unsigned visible = s_note_line_count < s_note_rows ? s_note_line_count : s_note_rows;
+    s_note_panel.height = header_footer + (int)visible * s_note_line_height;
+    s_note_panel.y = (height() - s_note_panel.height) / 2;
+    s_note_pages = (uint16_t)((s_note_line_count + s_note_rows - 1) / s_note_rows);
     if (!s_note_pages) s_note_pages = 1;
 }
 static bool note_open(const char* key) {
@@ -656,36 +688,44 @@ static bool note_open(const char* key) {
     return true;
 }
 static void draw_note_popup(void) {
-    EpdRect box = note_panel_rect();
+    EpdRect box = s_note_panel;
     epd_fill_rect(box, PAPER, fb());
     panel(box);
+    int right = box.x + box.width - 28;
+    label(box.x + 28, box.y + 58, right, 34, INK, "注释");
     (void)folio_font_set_size(s_font, 30);
-    label(box.x + 28, box.y + 58, box.width - 56, 34, INK, "注释");
     epd_fill_rect((EpdRect){box.x + 24, box.y + 84, box.width - 48, 1}, RULE, fb());
-    int line_height = folio_font_line_height(s_font) + 8;
-    int per_page = (box.height - 210) / line_height;
-    if (per_page < 1) per_page = 1;
-    size_t first = (size_t)s_note_page * (size_t)per_page;
+    size_t first = (size_t)s_note_page * s_note_rows;
     int baseline = box.y + 132;
-    for (size_t i = first; i < s_note_line_count && i < first + (size_t)per_page; ++i) {
+    for (size_t i = first; i < s_note_line_count && i < first + s_note_rows; ++i) {
         size_t start = s_note_line_start[i];
         size_t end = (i + 1 < s_note_line_count) ? s_note_line_start[i + 1] : strlen(s_note_text);
-        char line[512];
-        size_t length = end > start ? end - start : 0;
-        if (length >= sizeof(line)) length = sizeof(line) - 1;
-        memcpy(line, s_note_text + start, length); line[length] = 0;
-        while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = 0;
-        if (line[0]) label(box.x + 28, baseline, box.width - 56, 30, INK, line);
-        baseline += line_height;
+        int x = box.x + 28;
+        const char* p = s_note_text + start;
+        while (p < s_note_text + end && x < right) {
+            uint32_t cp = note_token(&p);
+            if (cp == 0x1e) {
+                char key[17] = {0};
+                memcpy(key, p - 16, 16);
+                int top = baseline - folio_font_ascent(s_font) + (folio_font_line_height(s_font) - 30) / 2;
+                if (!draw_inline_image(s_current_book, key, fb(), x, top, 30))
+                    folio_font_draw_glyph(s_font, fb(), x, baseline, 0x25a1);
+                x += 30;
+            } else if (cp >= 32) {
+                folio_font_draw_glyph_color(s_font, fb(), x, baseline, cp, INK, PAPER);
+                x += folio_font_advance(s_font, cp, 0);
+            }
+        }
+        baseline += s_note_line_height;
     }
     char footer[96];
     if (s_note_pages > 1) snprintf(footer, sizeof(footer), "%u / %u　点两侧翻页，点框外关闭",
         (unsigned)s_note_page + 1, (unsigned)s_note_pages);
     else snprintf(footer, sizeof(footer), "点框外关闭");
-    label(box.x + 28, box.y + box.height - 42, box.width - 56, 24, MUTED, footer);
+    label(box.x + 28, box.y + box.height - 34, right, 24, MUTED, footer);
 }
 static void note_tap(int x, int y) {
-    EpdRect box = note_panel_rect();
+    EpdRect box = s_note_panel;
     if (x < box.x || x >= box.x + box.width || y < box.y || y >= box.y + box.height) {
         s_note_open = false;
         show_view(VIEW_READING, false);

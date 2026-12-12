@@ -293,12 +293,8 @@ static void weread_tap(int x,int y) {
     }
     if(hit(done_rect(),x,y)){
         if(wr_can_relogin()){s_wr_confirm=5;show_view(VIEW_WEREAD,false);return;}
-        folio_network_status_t network;folio_network_get_status(&network);
-        if(s_wr_status.running && network.connected)folio_weread_command(FOLIO_WR_RETRY,0,NULL);
-        else if(s_wr_status.running) {
-            if(!folio_weread_stop()){s_wr_leaving=true;s_wr_target=VIEW_WEREAD;show_view(VIEW_WEREAD,false);}
-            else enter_weread();
-        } else enter_weread();
+        if(s_wr_status.running)folio_weread_command(FOLIO_WR_RETRY,0,NULL);
+        else enter_weread();
     }
 }
 static void refresh_weread(void) {

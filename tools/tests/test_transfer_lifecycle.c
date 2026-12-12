@@ -31,6 +31,7 @@ static time_t test_utc;
 static int64_t test_monotonic=1000000;
 static uint32_t test_rtc;
 static unsigned set_clock_calls,http_start_calls;
+static unsigned narrow_attempts,connect_attempts;
 static int selected_mode;
 static unsigned netif_creates,netif_destroys,wifi_init_calls,wifi_stop_calls,wifi_deinit_calls,http_stop_calls,nvs_writes,random_counter,delete_calls;
 static bool entropy,driver_started;
@@ -75,7 +76,11 @@ esp_err_t esp_wifi_set_mode(int mode){assert(mode==WIFI_MODE_APSTA||mode==WIFI_M
 esp_err_t esp_wifi_set_config(int which,const wifi_config_t* c){if(which==WIFI_IF_AP)configured_ap=*c;else configured_sta=*c;return ESP_OK;}
 esp_err_t esp_wifi_start(void){assert(!entropy);driver_started=true;if(callback)callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_START,NULL);return ESP_OK;}
 esp_err_t esp_wifi_stop(void){++wifi_stop_calls;if(fail_wifi_stop)return ESP_FAIL;driver_started=false;return ESP_OK;}
-esp_err_t esp_wifi_connect(void){return fail_connect?ESP_FAIL:ESP_OK;}
+esp_err_t esp_wifi_connect(void){++connect_attempts;return fail_connect?ESP_FAIL:ESP_OK;}
+esp_err_t esp_wifi_set_bandwidth(int iface,int width){
+    assert(iface==WIFI_IF_STA && width==WIFI_BW20 && driver_started);
+    return ++narrow_attempts==1?ESP_FAIL:ESP_OK;
+}
 esp_err_t esp_wifi_disconnect(void){return ESP_OK;}
 esp_err_t esp_wifi_set_ps(int m){assert(m==WIFI_PS_NONE);return ESP_OK;}
 void esp_fill_random(void* ptr,size_t count){assert(entropy||driver_started);unsigned char* p=ptr;while(count--)*p++=(unsigned char)++random_counter;}
@@ -260,9 +265,12 @@ int main(void){
     ntp_callback(&ntp_time);assert(!folio_network_take_utc(&pending));
     folio_transfer_get_status(&state);assert(!state.running && !state.url[0] && !state.sta_url[0]);
     wifi_event_sta_disconnected_t disconnect={.reason=WIFI_REASON_HANDSHAKE_TIMEOUT};
+    unsigned initial_connects=connect_attempts;
     for(unsigned i=0;i<4;++i)callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
     folio_network_get_status(&network);assert(!network.connecting && !network.connected);
     assert(strstr(network.message,"204") && !strstr(network.message,"检查密码"));
+    assert(narrow_attempts==3 && connect_attempts==initial_connects+3);
+    assert(configured_sta.sta.threshold.authmode==WIFI_AUTH_WPA2_PSK);
     before=wifi_init_calls;assert(folio_network_connect(error,sizeof(error)) && wifi_init_calls==before+1);
     folio_network_get_status(&network);assert(network.connecting);
     fail_wifi_stop=1;assert(!folio_network_stop());before=netif_creates;
@@ -272,8 +280,25 @@ int main(void){
     assert(!folio_network_stop() && s_wifi_handler && s_wifi_started);fail_unregister=0;
     fail_loop_delete=1;assert(!folio_network_stop() && s_own_loop && !s_wifi_started);
     assert(!folio_network_start_station(error,sizeof(error)));fail_loop_delete=0;assert(folio_network_stop());
-    assert(folio_network_start_station(error,sizeof(error)));test_monotonic+=INT64_C(31000000);
+    // A deadline in the middle of a retry must retain the link failure.
+    assert(folio_network_start_station(error,sizeof(error)));
+    disconnect.reason=WIFI_REASON_AUTH_EXPIRE;
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
+    test_monotonic+=INT64_C(31000000);
+    folio_network_get_status(&network);
+    assert(!network.connecting && strstr(network.message,"（2）") && narrow_attempts==4);
+    assert(folio_network_stop() && folio_network_start_station(error,sizeof(error)));
+    disconnect.reason=WIFI_REASON_NO_AP_FOUND;
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
+    assert(narrow_attempts==4);
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,NULL);
+    test_monotonic+=INT64_C(31000000);
+    folio_network_get_status(&network);
+    assert(!network.connecting && strstr(network.message,"DHCP") && !strstr(network.message,"201"));
+    assert(folio_network_stop() && folio_network_start_station(error,sizeof(error)));
+    test_monotonic+=INT64_C(31000000);
     folio_network_get_status(&network);assert(!network.connecting && !network.connected && !s_sta_requested);
+    assert(strstr(network.message,"连接超时") && !strstr(network.message,"DHCP"));
     callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);folio_network_get_status(&network);assert(!network.connected);
     assert(folio_network_stop());fail_connect=1;assert(folio_network_start_station(error,sizeof(error)));
     folio_network_get_status(&network);assert(!network.connecting && !network.connected);fail_connect=0;assert(folio_network_stop());

@@ -117,6 +117,21 @@ static void test_session_rotation() {
     m.reset({{"getLoginInfo", R"({"succeed":true})"}});
     assert(c.PollQrLogin(qr, "1234", &state, &e) && state == QrState::Complete && c.ExportSession(&pending));
     assert(m.index==1 && m.timeouts.front()==30000);
+    // Confirmed JSON credentials use the same durable fields as Set-Cookie.
+    m.reset({{"getLoginUid", R"({"uid":"qr_confirm"})"},
+             {"getLoginInfo", R"({"data":{"succeed":true,"webLoginVid":"123","accessToken":"LONG_FIXTURE","refreshToken":"JSON_FIXTURE"}})"}});
+    assert(c.BeginQrLogin(&qr,&e) && c.PollQrLogin(qr,"",&state,&e) && state==QrState::Complete);
+    assert(c.ExportSession(&pending) && !strcmp(pending.rt,"JSON_FIXTURE"));
+    int before=saves;
+    m.reset({{"shelf/sync", R"({"books":[]})", 200, ErrorCode::None, true,
+              {" wr_skey = NEW= \t; Secure", "\twr_rt=ROTATED; Secure", "ignored=abc"}}});
+    assert(fetch_shelf(c,&shelf,&e) && saves==before+1 && m.cookies[0].find("wr_rt=JSON_FIXTURE")!=std::string::npos);
+    assert(c.ExportSession(&pending) && !memcmp(&stored,&pending,sizeof(stored)));
+    assert(!strcmp(stored.skey,"NEW=") && !strcmp(stored.rt,"ROTATED"));
+    c.Logout();assert(c.RestoreSession(stored));
+    m.reset({{"shelf/sync", R"({"books":[]})", 200, ErrorCode::None, true, {"wr_skey=; Max-Age=0"}}});
+    assert(!fetch_shelf(c,&shelf,&e) && e.code==ErrorCode::SessionExpired && !c.LoggedIn());
+    assert(m.index==1 && saves==before+1);
 }
 static const char* progress0 = "{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":0,\"progress\":0}}";
 static const char* progress12 = "{\"book\":{\"bookId\":\"book1\",\"chapterUid\":\"c1\",\"chapterOffset\":12,\"progress\":10}}";

@@ -29,11 +29,13 @@ static size_t test_fwrite(const void* bytes, size_t size, size_t count, FILE* fi
 
 static unsigned metadata_reads;
 static unsigned weread_metadata_reads;
+static const char* weread_author = "林舟";
+static const char* exported_author = "";
 bool folio_weread_cache_metadata(const char* path,char* title,size_t title_cap,
                                  char* author,size_t author_cap,char* error,size_t error_cap) {
     ++weread_metadata_reads;title[0]=author[0]=error[0]=0;
     if(strstr(path,"broken")){snprintf(error,error_cap,"damaged pointer");return false;}
-    snprintf(title,title_cap,"云端书名");snprintf(author,author_cap,"林舟");return true;
+    snprintf(title,title_cap,"云端书名");snprintf(author,author_cap,"%s",weread_author);return true;
 }
 void folio_pdf_metadata(const char* path,char* title,size_t title_cap,char* author,size_t author_cap) {
     (void)path;(void)title;(void)title_cap;(void)author;(void)author_cap;
@@ -42,6 +44,11 @@ bool folio_epub_metadata(const char* path, char* title, size_t title_cap,
                          char* author, size_t author_cap, char* error, size_t error_cap) {
     ++metadata_reads; title[0] = author[0] = error[0] = 0;
     const char* name = strrchr(path, '/') + 1;
+    if (strstr(name, "[wr-")) {
+        snprintf(title, title_cap, "EPUB title");
+        snprintf(author, author_cap, "%s", exported_author);
+        return true;
+    }
     if (!strcmp(name, "损坏.epub")) { snprintf(error, error_cap, "bad ZIP"); return false; }
     const char* titles[] = {"平凡的世界", "三体", "旅行日记", "Jane Eyre"};
     const char* authors[] = {"路遥", "刘慈欣", "吕明", "Charlotte Brontë"};
@@ -190,6 +197,33 @@ static void test_weread_metadata(void) {
     folio_book_t bad=make_book("wr-broken","wrb");
     assert(!folio_catalog_sync(catalog,&bad,1,126,false)&&weread_metadata_reads==3);
     m=folio_catalog_metadata(catalog,bad.path);assert(m&&!strcmp(m->title,"wr-broken")&&!m->author[0]&&*folio_catalog_error(catalog));
+    folio_catalog_free(catalog);
+    // An old catalog entry may have cached no author. The hidden manifest
+    // can be restored without modifying the public EPUB.
+    catalog = fresh();
+    folio_book_t exported = make_book("云端书名 [wr-62]", "epub");
+    weread_author = "";
+    assert(folio_catalog_sync(catalog, &exported, 1, 321, false));
+    assert(folio_catalog_touch(catalog, exported.path, 456));
+    assert(folio_catalog_add_reading(catalog, exported.path, 73));
+    assert(folio_catalog_save(catalog));
+    folio_catalog_free(catalog);
+    catalog = folio_catalog_open();
+    weread_author = "林舟";
+    assert(folio_catalog_sync(catalog, &exported, 1, 999, false));
+    m = folio_catalog_metadata(catalog, exported.path);
+    assert(m && !strcmp(m->author, "林舟") && m->reading_seconds == 73 && m->lastread_utc == 456);
+    assert(folio_catalog_dirty(catalog) && folio_catalog_save(catalog));
+    unsigned reads = weread_metadata_reads;
+    assert(folio_catalog_sync(catalog, &exported, 1, 999, false) && weread_metadata_reads == reads);
+    weread_author = "";
+    exported_author = "书内作者";
+    assert(folio_catalog_sync(catalog, &exported, 1, 999, true));
+    assert(!strcmp(m->title, "云端书名") && !strcmp(m->author, exported_author));
+    exported_author = "";
+    assert(folio_catalog_sync(catalog, &exported, 1, 999, true));
+    assert(!strcmp(m->author, "书内作者"));
+    weread_author = "林舟";
     folio_catalog_free(catalog);
     puts("catalog WeRead: cache metadata dispatch, author search, cached roundtrip and damaged-pointer fallback passed");
 }

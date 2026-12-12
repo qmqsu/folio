@@ -227,6 +227,10 @@ void EspTransport(const HttpRequest& q, HttpResponse* r, CancelCheck cancelled, 
             failed(ErrorCode::Transport); return;
         }
         r->status = esp_http_client_get_status_code(h);
+        // A completed header block can rotate a session even when the user
+        // leaves before the first body read. Partial headers stay in Headers.
+        if (r->failure == ErrorCode::None && r->status >= 200 && r->status < 300)
+            r->phase = RequestPhase::Body;
         if (!active(&ctx)) return;
         // Never follow Location; in particular never resend credentials across origins.
         const bool read_error_body = book_write && r->status >= 400 && r->status < 600;

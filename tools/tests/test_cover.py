@@ -16,13 +16,23 @@ def chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', binascii.crc32(kind + data) & 0xffffffff)
 
 
-def png(width, height, color=6, depth=8, interlace=0, raw=None, extra=b''):
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+def png(width, height, color=6, depth=8, interlace=0, raw=None, extra=b'', palette=b'\x10\x50\x80'):
     if raw is None:
         pixel = {0: b'\x00', 2: b'\x30\x70\x90', 3: b'\x00', 4: b'\x00\x00', 6: b'\x30\x70\x90\xff'}[color]
         raw = (b'\x00' + pixel * width) * height
-    palette = chunk(b'PLTE', b'\x10\x50\x80') if color == 3 else b''
+    palette = chunk(b'PLTE', palette) if color == 3 else b''
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, interlace)) + palette + extra + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+
+
+def packed_rows(depth, levels):
+    # Eleven pixels force padding at each supported sub-byte depth.
+    raw = bytearray()
+    for y in range(3):
+        row = bytearray((11 * depth + 7) // 8)
+        for x in range(11):
+            row[x * depth // 8] |= ((x + y) % levels) << (8 - depth - x * depth % 8)
+        raw += b'\0' + row
+    return bytes(raw)
 
 
 def main():
@@ -40,6 +50,26 @@ def main():
             'short-inflate.png': png(20, 20, raw=(b'\x00'+b'\x00\x00\x00\xff'*20)*19),
             'bad.jpg': b'\xff\xd8invalid\xff\xd9',
         }
+        for depth in (1, 2, 4):
+            fixtures[f'gray-{depth}.png'] = png(11, 3, 0, depth, raw=packed_rows(depth, 1 << depth))
+            fixtures[f'indexed-{depth}.png'] = png(11, 3, 3, depth, raw=packed_rows(depth, 2),
+                palette=b'\x00\x00\x00\xff\x00\x00', extra=chunk(b'tRNS', b'\x00\x80'))
+        packed = packed_rows(2, 4)
+        fixtures['gray-key.png'] = png(11, 3, 0, 2, raw=packed, extra=chunk(b'tRNS', b'\0\0'))
+        fixtures['packed-long.png'] = png(11, 3, 0, 2, raw=packed + b'\0')
+        fixtures['packed-short.png'] = png(11, 3, 0, 2, raw=packed[:-1])
+        fixtures['packed-index.png'] = png(11, 3, 3, 2, raw=packed)  # One palette entry only.
+        fixtures['packed-alpha.png'] = png(11, 3, 3, 2, raw=packed_rows(2, 1), extra=chunk(b'tRNS', b'\0\0'))
+        fixtures['packed-bad-key.png'] = png(11, 3, 0, 2, raw=packed, extra=chunk(b'tRNS', b'\0\x04'))
+        fixtures['packed-rgb.png'] = png(11, 3, 2, 4, raw=packed)
+        fixtures['packed-interlaced.png'] = png(11, 3, 0, 2, interlace=1, raw=packed)
+        clear = (b'\0' + b'\x17\x40\x80\0' * 720) * 436
+        fixtures['clear.png'] = png(720, 436, raw=clear)
+        fixtures['last-dot.png'] = png(720, 436, raw=clear[:-1] + b'\1')
+        fixtures['clear-indexed.png'] = png(11, 3, 3, 1, raw=packed_rows(1, 1), extra=chunk(b'tRNS', b'\0'))
+        fixtures['clear-large.png'] = png(720, 436, raw=clear, extra=chunk(b'tEXt', b'Note\0' + b'x' * 16384))
+        fixtures['clear-bad-crc.png'] = fixtures['clear.png'][:-1] + bytes([fixtures['clear.png'][-1] ^ 1])
+        fixtures['clear-short.png'] = png(720, 436, raw=clear[:-1])
         fixtures['bad-crc.png'] = fixtures['rgba.png'][:-1] + bytes([fixtures['rgba.png'][-1] ^ 1])
         raw = (b'\x00' + b'\x7f' * 127) * 256
         fixtures['missing-adler.png'] = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 127, 256, 8, 0, 0, 0, 0))

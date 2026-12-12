@@ -12,6 +12,7 @@ static std::string payload, sent_cookie;
 static int status=200, init_count=0, close_count=0, clean_count=0, read_count=0, opens=0;
 static int64_t known_length=-1, ticks=0, read_delay=0;
 static bool complete=true, fail_open=false, fail_write=false, fail_headers=false, fail_read=false, fail_open_once=false;
+static bool headers_received;
 static int header_waits,header_calls,body_waits,body_wait_after,tls_error,tls_result,tls_flags;
 static int64_t open_delay;
 static std::vector<std::string> cookies;
@@ -45,7 +46,7 @@ int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h){
  for(const auto& cookie:cookies){esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,h->config.user_data,"Set-Cookie",cookie.c_str()}; if(h->config.event_handler(&event)!=0)return -1;}
  return known_length>=0?known_length:0;
 }
-int esp_http_client_get_status_code(esp_http_client_handle_t){return status;}
+int esp_http_client_get_status_code(esp_http_client_handle_t){headers_received=true;return status;}
 int esp_http_client_read(esp_http_client_handle_t h,char* p,int n){
  ++read_count;ticks+=read_delay;if(fail_read)return -1;
  if((int)h->cursor>=body_wait_after && body_waits>0){--body_waits;ticks+=3000000;return -ESP_ERR_HTTP_EAGAIN;}
@@ -150,6 +151,15 @@ int main(){
  assert(client.FetchShelf(shelf,&order,&error) && shelf.count==6000 && order[0]==5999 && opens==1);
  complete=false;shelf.count=0;
  assert(!client.FetchShelf(shelf,&order,&error) && error.code==ErrorCode::Transport && order.empty() && opens==2);
+ // Leaving after all headers but before any body bytes preserves the rotation.
+ reset();headers_received=false;cookies={"wr_skey=REPLACED"};
+ client.SetCancelCheck({[](void*){return headers_received;},nullptr});
+ assert(!client.FetchShelf(shelf,&order,&error) && error.code==ErrorCode::Cancelled && read_count==0 && opens==1);
+ assert(client.ExportSession(&session) && !strcmp(session.skey,"REPLACED"));
+ client.SetCancelCheck({});
+ reset();status=401;retry_after="90";cookies={"wr_skey=INVALID"};
+ assert(!client.FetchShelf(shelf,&order,&error) && error.code==ErrorCode::SessionExpired && error.retry_after_utc>0 && opens==1);
+ assert(client.ExportSession(&session) && !strcmp(session.skey,"REPLACED"));
  EspTransportDisconnect();
  std::puts("WeRead ESP transport: verified TLS config, exact origin, redirects, bounded streams, cancellation, timeout and cleanup tests passed");
 }

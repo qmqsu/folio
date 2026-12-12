@@ -15,6 +15,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #ifndef FOLIO_WEREAD_HOST_TEST
 #include <esp_random.h>
 #endif
@@ -80,12 +81,12 @@ uint32_t random_value() {
     return esp_random();
 #endif
 }
-bool safe_id(const std::string& s) {
+bool safe_id(std::string_view s) {
     return !s.empty() && s.size() <= 63 && std::all_of(s.begin(), s.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
-bool safe_token(const std::string& s, size_t cap) {
+bool safe_token(std::string_view s, size_t cap) {
     return !s.empty() && s.size() < cap && std::all_of(s.begin(), s.end(), [](unsigned char c) { return c > 32 && c < 127 && c != ';' && c != '"' && c != '\\' && c != ','; });
 }
 struct JsonDeleter { void operator()(cJSON* p) const { cJSON_Delete(p); } };
@@ -156,9 +157,9 @@ bool server_ok(cJSON* j, Error* e) {
                 code == -2012 ? "登录已过期，请重新扫码" : "服务端拒绝访问，可能需要购买或授权", 0, code);
 }
 bool response_ok(const HttpResponse& r, Error* e) {
-    if (r.status == 401) return fail(e, ErrorCode::SessionExpired, "登录已过期，请重新扫码", r.status);
-    if (r.status == 403 || r.status == 429) {
-        fail(e, ErrorCode::Permission, r.status == 429 ? "微信读书已限制请求频率" : "微信读书已拒绝访问", r.status);
+    if (r.status == 401 || r.status == 403 || r.status == 429) {
+        if (r.status == 401) fail(e, ErrorCode::SessionExpired, "登录已过期，请重新扫码", r.status);
+        else fail(e, ErrorCode::Permission, r.status == 429 ? "微信读书已限制请求频率" : "微信读书已拒绝访问", r.status);
         if (e) e->retry_after_utc = r.retry_after_utc;
         return false;
     }
@@ -307,14 +308,19 @@ bool ExtractReaderField(const std::string& window, const char* key, std::string*
     }
     return false;
 }
+static std::string_view trim_cookie(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
 bool Client::AbsorbCookies(const HttpResponse& r, Error* e) {
     Auth next = auth_;
     for (const auto& cookie : r.set_cookies) {
         if (cookie.size() > 2048) { wipe(&next, sizeof(next)); return fail(e, ErrorCode::Limit, "登录凭据超过设备限制"); }
-        const size_t eq = cookie.find('='); if (eq == std::string::npos) continue;
-        const std::string name = cookie.substr(0, eq);
-        const size_t semi = cookie.find(';', eq + 1);
-        const std::string value = cookie.substr(eq + 1, semi == std::string::npos ? semi : semi - eq - 1);
+        const std::string_view pair(cookie.data(), std::min(cookie.size(), cookie.find(';')));
+        const size_t eq = pair.find('='); if (eq == std::string_view::npos) continue;
+        const auto name = trim_cookie(pair.substr(0, eq));
+        const auto value = trim_cookie(pair.substr(eq + 1));
         char* dst = nullptr; size_t cap = 0;
         if (name == "wr_vid") { dst = next.vid; cap = sizeof(next.vid); }
         if (name == "wr_skey") { dst = next.skey; cap = sizeof(next.skey); }
@@ -323,10 +329,13 @@ bool Client::AbsorbCookies(const HttpResponse& r, Error* e) {
         if (!dst) continue;
         if (!value.empty() && !safe_token(value, cap)) { wipe(&next, sizeof(next)); return fail(e, ErrorCode::Malformed, "登录凭据格式无效"); }
         if (name == "wr_vid" && !value.empty() && !safe_id(value)) { wipe(&next, sizeof(next)); return fail(e, ErrorCode::Malformed, "登录账户编号无效"); }
-        std::snprintf(dst, cap, "%s", value.c_str());
+        // Clear the entire previous token. A shorter rotation must match the
+        // zero-padded exported record and must not retain a stale suffix.
+        wipe(dst, cap);
+        std::memcpy(dst, value.data(), value.size());
     }
     // An authenticated request must never silently switch accounts.
-    if (auth_.vid[0] && std::strcmp(auth_.vid, next.vid) != 0) {
+    if ((auth_.vid[0] && std::strcmp(auth_.vid, next.vid) != 0) || (LoggedIn() && !next.Valid())) {
         wipe(&next, sizeof(next)); Logout(); return fail(e, ErrorCode::SessionExpired, "登录账户发生变化，请重新扫码");
     }
     if (LoggedIn() && std::memcmp(&auth_, &next, sizeof(next)) != 0) rotation_pending_ = true;
@@ -551,7 +560,8 @@ HttpResponse Client::Request(const char* method, const std::string& path, const 
           r.failure == ErrorCode::Storage || r.failure == ErrorCode::Limit ||
           r.failure == ErrorCode::NoMemory || r.failure == ErrorCode::Malformed)));
     if (usable_headers && !r.set_cookies.empty()) {
-        if (!AbsorbCookies(r, ok ? e : nullptr) && ok) r.failure = e ? e->code : ErrorCode::Malformed;
+        if (!AbsorbCookies(r, e) && (ok || !LoggedIn()))
+            r.failure = e ? e->code : ErrorCode::Malformed;
     }
     // Keep the operation's receipt and error independent of local flash I/O.
     if (authenticated && usable_headers && rotation_pending_ && save_rotation_ &&
@@ -585,6 +595,10 @@ bool Client::PollQrLogin(const QrSession& qr, const std::string& otp, QrState* s
     if (cJSON_IsTrue(field(data, "succeed"))) {
         if (!auth_.vid[0]) { std::string vid = string(data, "webLoginVid", 63); if (vid.empty()) vid = string(data, "vid", 63); if (safe_id(vid)) std::snprintf(auth_.vid, sizeof(auth_.vid), "%s", vid.c_str()); }
         if (!auth_.skey[0]) { std::string token = string(data, "accessToken", 511); if (safe_token(token, sizeof(auth_.skey))) std::snprintf(auth_.skey, sizeof(auth_.skey), "%s", token.c_str()); wipe(token); }
+        if (!auth_.rt[0]) {
+            const char* token = cJSON_GetStringValue(field(data, "refreshToken"));
+            if (token && safe_token(token, sizeof(auth_.rt))) std::strcpy(auth_.rt, token);
+        }
         if (!auth_.Valid()) { Logout(); return fail(e, ErrorCode::Malformed, "扫码完成但登录凭据不完整"); }
         qr_pending_ = false;
         *state = QrState::Complete; return true;
@@ -620,7 +634,13 @@ bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Err
         if (!safe_id(c.uid) || !number(field(item, "chapterIdx"), &c.index)) return fail(e, ErrorCode::Malformed, "章节编号无效");
         c.has_word_count = number(field(item, "wordCount"), &c.word_count);
         const char* tar=cJSON_GetStringValue(field(item,"tar"));
-        if(tar && strnlen(tar,1024)<1024 && !strncmp(tar,"https://res.weread.qq.com/wrco/",31))c.resource_tar=tar;
+        if (tar && strnlen(tar, 1024) < 1024) {
+            std::string url = tar;
+            if (url.rfind("http://", 0) == 0) url.replace(0, 7, "https://");
+            else if (url.rfind("//", 0) == 0) url = "https:" + url;
+            else if (url.rfind("/wrco/", 0) == 0) url = "https://res.weread.qq.com" + url;
+            if (url.rfind("https://res.weread.qq.com/wrco/", 0) == 0) c.resource_tar = std::move(url);
+        }
         if (std::any_of(result.begin(), result.end(), [&](const Chapter& old) { return old.uid == c.uid; })) return fail(e, ErrorCode::Malformed, "目录包含重复章节");
         result.push_back(std::move(c));
     }

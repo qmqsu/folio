@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < book.chapter_count; ++i) {
         printf("TOC\t%u\t%s\n", (unsigned)book.chapters[i].offset, book.chapters[i].title);
     }
+    for (size_t i = 0; i < book.note_count; ++i) {
+        char key[17], note[256];
+        snprintf(key, sizeof(key), "%016llx", (unsigned long long)book.notes[i].key);
+        if (!folio_epub_note_text(book.text_path, key, note, sizeof(note))) return 5;
+        printf("NOTE\t%u\t%u\t%s\n", book.notes[i].start, book.notes[i].end, note);
+    }
     folio_epub_free(&book);
     return 0;
 }

@@ -29,13 +29,21 @@ def main():
         binary=folder/'runner'
         subprocess.run([cc+'++',*common,'-std=c++17','-Wno-missing-field-initializers',str(ROOT/'tools/tests/weread_service_runner.cc'),str(ROOT/'main/net/weread/folio_weread_client.cc'),str(ROOT/'main/net/weread/folio_weread_crypto.cc'),str(ROOT/'main/net/weread/folio_weread_session.cc'),*objects,'-Wl,-dead_strip','-pthread','-lz','-o',str(binary)],check=True)
         for i in range(4):
-            image='<img src="https://res.weread.qq.com/wrepub/test_illustration"/>' if i==3 else ''
+            image=(
+                '<img src="https://res.weread.qq.com/wrepub/test_illustration"/>'
+                '<img src="blank.png" data-src="../a/two%20words.png"/>'
+                '<img data-original="../b/two%20words.png" src="blank.png"/>'
+                '<img data-wr-src="http://img.qpic.cn/direct image.jpg?a=1&amp;b=2#fragment"/>'
+            ) if i==3 else ''
             raw=f'<html><body><p>ABCDEFGHIJKLMN Chapter {i} 中文😀 &amp; 正文</p>\n{image}<p>第二段</p></body></html>'.encode()
             (folder/f'raw{i}').write_bytes(raw)
             for part, data in enumerate(encode_shards(raw,3)):(folder/f'c{i}_{part}').write_bytes(data)
         art=(ROOT/'tools/tests/fixtures/ui-cover-light.png').read_bytes()
+        other=(ROOT/'tools/tests/fixtures/ui-cover-mountain.png').read_bytes()
+        jpeg=(ROOT/'tools/tests/fixtures/ui-cover-letter.jpg').read_bytes()
         with tarfile.open(folder/'images.tar','w',format=tarfile.USTAR_FORMAT) as archive:
-            item=tarfile.TarInfo('3/test_illustration');item.size=len(art);archive.addfile(item,io.BytesIO(art))
+            for name,contents in [('3/test_illustration',art),('3/b/two words.png',art),('3/a/two words.png',other)]:
+                item=tarfile.TarInfo(name);item.size=len(contents);archive.addfile(item,io.BytesIO(contents))
         subprocess.run([str(binary),str(folder)],check=True,timeout=180)
         exports=list((folder/'card/books').glob('*.epub'))+[folder/'with-cover.epub']
         assert len(exports)>=2
@@ -47,6 +55,7 @@ def main():
                 for name in z.namelist():
                     if name.endswith(('.xml','.opf','.ncx','.xhtml')):ET.fromstring(z.read(name))
                 opf=ET.fromstring(z.read('OEBPS/content.opf'))
+                assert opf.findtext('{*}metadata/{http://purl.org/dc/elements/1.1/}creator')=='鲁迅'
                 ns={'o':'http://www.idpf.org/2007/opf'}
                 manifest={i.attrib['id']:i.attrib['href'] for i in opf.findall('o:manifest/o:item',ns)}
                 for href in manifest.values():assert 'OEBPS/'+href in z.namelist()
@@ -55,8 +64,9 @@ def main():
                     assert z.read('OEBPS/cover.png')==(ROOT/'tools/tests/fixtures/ui-cover-light.png').read_bytes()
                     assert opf.find('o:spine/o:itemref',ns).attrib['idref']=='cover'
                 elif 'OEBPS/c3.xhtml' in z.namelist():
-                    artref=ET.fromstring(z.read('OEBPS/c3.xhtml')).find('.//{*}img').attrib['src']
-                    assert artref in manifest.values() and z.read('OEBPS/'+artref)==art
+                    refs=[img.attrib['src'] for img in ET.fromstring(z.read('OEBPS/c3.xhtml')).findall('.//{*}img')]
+                    assert len(set(refs))==4 and all(ref in manifest.values() for ref in refs)
+                    assert [z.read('OEBPS/'+ref) for ref in refs]==[art,other,art,jpeg]
         assert not list((folder/'card/books').glob('*.wrb*'))
         print('Independent EPUB ZIP CRC/XML/manifest/spine/embedded-cover validation passed', flush=True)
         # Reuse a real exported EPUB, but run in a new process on an empty card.

@@ -210,7 +210,12 @@ static bool read_slot(FILE* file, size_t slot, Book* book) {
     return slot < shelf.offsets.size() && !fseek(file, shelf.offsets[slot], SEEK_SET) &&
            read_record(file, shelf.legacy, book, nullptr);
 }
-struct Command { folio_weread_action_t action; size_t index; char value[FOLIO_CATALOG_QUERY_CAP]; };
+struct Command {
+    folio_weread_action_t action;
+    size_t index;
+    char value[FOLIO_CATALOG_QUERY_CAP];
+    bool restarted_station = false;
+};
 struct StageTimer {
     const char* name;
     int64_t started=esp_timer_get_time();
@@ -282,12 +287,15 @@ static void show_access_pause(bool saved = true) {
         "微信读书已拒绝访问。请在官方客户端核查账号状态及本书权限。";
     publish(FOLIO_WR_PAUSED, saved ? message : "本次访问已暂停，但未能保存暂停状态。请先在官方客户端核查账号。");
 }
-static void fail(const Error& error){
+static void fail(const Error& error, bool account_request = true){
 #ifdef ESP_PLATFORM
     // Codes only: never print request URLs, cookies, OTPs or account details.
     ESP_LOGW("folio_weread","Request failed: kind=%d http=%d server=%d",(int)error.code,error.http_status,error.server_code);
 #endif
     AccessPause reason = pause_reason(error);
+    // A rejected resource URL or provisional QR cannot revoke an unrelated
+    // confirmed web session. Still stop and require manual acknowledgement.
+    if (!account_request && reason == AccessPause::Expired) reason = AccessPause::Denied;
     if (reason != AccessPause::None) {
         access_pause = reason;
         retry_after_utc = error.retry_after_utc;
@@ -394,7 +402,7 @@ static bool persist_login(){
     fail("登录状态未能保存，请重试；当前登录仍可使用。");return false;
 }
 static bool restore_login(){
-    if(session_loaded)return true;
+    if(session_loaded && client.LoggedIn())return true;
     // Discard any abandoned QR transaction before restoring the last confirmed account.
     client.Logout();
     Session saved;SessionLoad result=LoadSession(&saved);
@@ -419,7 +427,7 @@ static bool connected() {
         }
     }
     if(cancelled(nullptr))return false;
-    if(!net.connected){fail("Wi-Fi 已断开。返回重新连接，或进入网络设置。");return false;}
+    if(!net.connected){fail("Wi-Fi 已断开，请重试或检查网络设置。");return false;}
     if(!net.clock_valid){fail("请先在日期与时间页面校准时间。");return false;}
     return true;
 }
@@ -437,7 +445,7 @@ static void begin_login() {
     portENTER_CRITICAL(&status_mux);status.item_count=status.count=0;status.can_read=status.sync_local=status.sync_cloud=false;
     status.local_path[0]=open_path[0]=0;portEXIT_CRITICAL(&status_mux);
     work("正在获取登录二维码");Error error;
-    if(!client.BeginQrLogin(&qr,&error)){fail(error);return;}
+    if(!client.BeginQrLogin(&qr,&error)){fail(error,false);return;}
     qr_started=esp_timer_get_time();
     portENTER_CRITICAL(&status_mux);copy(status.qr_url,qr.url.c_str());copy(status.title,"扫码登录");portEXIT_CRITICAL(&status_mux);
     publish(FOLIO_WR_LOGIN,"请用微信扫码，并在手机上确认登录。");
@@ -489,7 +497,7 @@ static void poll_login(const char* otp) {
         if(error.code==ErrorCode::Timeout && esp_timer_get_time()-qr_started>=INT64_C(1000)*kQrWindowMs){
             fail("二维码已过期，请重新获取后扫码。");return;
         }
-        fail(error);return;
+        fail(error,false);return;
     }
     if(state==QrState::Complete){
         Session confirmed;
@@ -638,7 +646,6 @@ static void download(size_t first,bool all) {
     if(selected==SIZE_MAX || !connected() || chapters.empty())return;
     if(!all && first>=chapters.size())return;
     download_first=first;download_all=all;
-    reset_media_state();
     size_t cached=0;
     if(all){
         std::unique_ptr<bool[]> present(new(std::nothrow) bool[chapters.size()]);
@@ -653,9 +660,12 @@ static void download(size_t first,bool all) {
     publish(FOLIO_WR_WORK,prepare_message,true);
     std::vector<folio_weread_chapter_t> toc(chapters.size());
     for(size_t i=0;i<chapters.size();++i){copy(toc[i].uid,chapters[i].uid.c_str());copy(toc[i].title,chapters[i].title.c_str());}
+    // Cloud bylines may contain several authors and exceed the manifest.
+    char author[FOLIO_CATALOG_AUTHOR_CAP];
+    copy(author, active_book.author.c_str());
     char error_text[192]{};
     std::unique_ptr<folio_weread_cache_writer_t,WriterCloser> writer(folio_weread_cache_begin(
-        active_book.id.c_str(),active_book.title.c_str(),active_book.author.c_str(),toc.data(),toc.size(),error_text,sizeof(error_text)));
+        active_book.id.c_str(),active_book.title.c_str(),author,toc.data(),toc.size(),error_text,sizeof(error_text)));
     if(!writer){publish(FOLIO_WR_DOWNLOAD_ERROR,error_text);return;}
     folio_weread_bookmark_t previous_bookmark{};folio_weread_position_t previous{};
     bool restore=load_bookmark(&previous_bookmark,false) && previous_bookmark.book_revision && previous_bookmark.book_revision==folio_weread_cache_revision(book_path) &&
@@ -822,6 +832,7 @@ static void check_sync() {
         "仅开放可精确定位的位置，确认时核对正文版本。");
 }
 static void open_requested_sync() {
+    retry_task=RetryTask::Sync; // A local cache error after QR confirmation must retry the preview.
     char id[64],title[160],author[96],error[192];
     if(!folio_weread_cache_book_id(requested_sync_path,id,sizeof(id)) ||
        !folio_weread_cache_metadata(requested_sync_path,title,sizeof(title),author,sizeof(author),error,sizeof(error))){
@@ -898,6 +909,9 @@ static void execute(const Command& command) {
         if (access_pause == AccessPause::Expired) {
             if (!EraseSession()) { publish(FOLIO_WR_PAUSED,"失效登录未能清除，账号访问仍已暂停。"); return; }
             client.Logout();
+        } else if (!client.LoggedIn() && !restore_login()) {
+            show_access_pause();
+            return;
         }
         if (!SaveAccessPause(AccessPause::None, 0)) {
             publish(FOLIO_WR_PAUSED,"无法保存恢复状态，账号访问仍已暂停。");
@@ -912,6 +926,7 @@ static void execute(const Command& command) {
         else fetch_shelf();
         return;
     }
+    if (command.restarted_station) client.Disconnect();
     switch(command.action){
         case FOLIO_WR_RETRY:
             // Never resubmit writes, OTPs or login confirmations after an
@@ -1084,8 +1099,29 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
     portENTER_CRITICAL(&status_mux);bool paused=status.state==FOLIO_WR_PAUSED;portEXIT_CRITICAL(&status_mux);
     if(paused && action!=FOLIO_WR_RESUME)return false;
     if(action==FOLIO_WR_RELOGIN || action==FOLIO_WR_NEW_QR){relogin_requested=true;return true;}
-    bool busy;portENTER_CRITICAL(&status_mux);busy=status.busy;portEXIT_CRITICAL(&status_mux);if(busy)return false;
+    portENTER_CRITICAL(&status_mux);
+    bool busy=status.busy;
+    bool can_connect=status.running && !status.login_required && !paused;
+    portEXIT_CRITICAL(&status_mux);
+    if(busy)return false;
     Command command{action,index,{0}};copy(command.value,value);
+    // STA lifecycle belongs to the UI thread. Only a user-requested read can
+    // bring it back here. Local shelf navigation and paused accounts stay idle.
+    if (can_connect && (action==FOLIO_WR_REFRESH || action==FOLIO_WR_RETRY ||
+                        action==FOLIO_WR_SELECT_BOOK || action==FOLIO_WR_CHECK_SYNC)) {
+        folio_network_status_t net;
+        folio_network_get_status(&net);
+        if (!net.connected && !net.connecting) {
+            char message[192];
+            if (!folio_network_start_station(message,sizeof(message))) {
+                portENTER_CRITICAL(&status_mux);
+                status.state=FOLIO_WR_ERROR;copy(status.message,message);++status.revision;
+                portEXIT_CRITICAL(&status_mux);
+                return false;
+            }
+            command.restarted_station=true;
+        }
+    }
     portENTER_CRITICAL(&status_mux);status.busy=true;
     if(action==FOLIO_WR_DOWNLOAD_CHAPTER || action==FOLIO_WR_DOWNLOAD_ALL || action==FOLIO_WR_RETRY_DOWNLOAD)copy(status.message,"正在准备下载，可返回取消");
     if(action==FOLIO_WR_UPLOAD_POSITION){

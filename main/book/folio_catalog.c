@@ -294,24 +294,35 @@ bool folio_catalog_sync(folio_catalog_t* catalog, const folio_book_t* books,
         }
         entry->active = true;
         bool changed = fresh || entry->source_size != (uint32_t)info.st_size || entry->mtime != (int64_t)info.st_mtime;
-        if (changed || refresh_metadata) {
+        char id[64];
+        bool weread = (changed || refresh_metadata || !entry->metadata.author[0]) &&
+            folio_wr_path_id(book->path, id, sizeof(id));
+        // A repaired WeRead manifest can supply an author even when the
+        // public EPUB's size and timestamp haven't changed.
+        if (changed || refresh_metadata || (weread && !entry->metadata.author[0])) {
             char title[FOLIO_BOOK_TITLE_CAP] = {0}, author[FOLIO_CATALOG_AUTHOR_CAP] = {0}, error[160] = {0};
             const char* extension = strrchr(book->path, '.');
-            char id[64];
-            bool native = folio_wr_path_id(book->path, id, sizeof(id)) &&
+            bool pointer = extension && !strcasecmp(extension, ".wrb");
+            bool native = (weread || pointer) &&
                 folio_weread_cache_metadata(book->path,title,sizeof(title),author,sizeof(author),error,sizeof(error));
 
-            if (!native && extension && !strcasecmp(extension, ".epub") &&
-                !folio_epub_metadata(book->path, title, sizeof(title), author, sizeof(author), error, sizeof(error))) {
-                catalog_error(catalog, "部分 EPUB 元数据未能读取，暂时使用文件名。"); okay = false;
-            } else if(!native && extension && !strcasecmp(extension,".wrb") &&
-                !folio_weread_cache_metadata(book->path,title,sizeof(title),author,sizeof(author),error,sizeof(error))) {
+            if (extension && !strcasecmp(extension, ".epub") && (!native || !*author)) {
+                // A valid manifest may have a title but no author. Keep the
+                // native title while trying the EPUB's dc:creator separately.
+                char epub_title[FOLIO_BOOK_TITLE_CAP];
+                if (!folio_epub_metadata(book->path, native ? epub_title : title, sizeof(title),
+                                         author, sizeof(author), error, sizeof(error)) && !native) {
+                    catalog_error(catalog, "部分 EPUB 元数据未能读取，暂时使用文件名。"); okay = false;
+                }
+            } else if (pointer && !native) {
                 catalog_error(catalog,"部分微信读书缓存信息未能读取，暂时使用文件名。");okay=false;
             }
             if (!native && extension && !strcasecmp(extension,".pdf"))
                 folio_pdf_metadata(book->path,title,sizeof(title),author,sizeof(author));
             if (extension && !strcasecmp(extension,".txt")) text_byline(book->path,author,sizeof(author));
             if (!*title) copy_text(title, sizeof(title), book->title);
+            if (weread && !*author && *entry->metadata.author)
+                copy_text(author, sizeof(author), entry->metadata.author);
             if (changed || strcmp(entry->metadata.title, title) || strcmp(entry->metadata.author, author)) catalog->dirty = true;
             copy_text(entry->metadata.title, sizeof(entry->metadata.title), title);
             copy_text(entry->metadata.author, sizeof(entry->metadata.author), author);

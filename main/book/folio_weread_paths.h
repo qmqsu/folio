@@ -1,4 +1,5 @@
 #pragma once
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,22 +22,28 @@ static inline bool folio_wr_index_path(const char* path, char* out, size_t cap) 
                      (unsigned long long)folio_wr_path_hash(path));
     return n > 0 && (size_t)n < cap;
 }
-static inline bool folio_wr_index_read(const char* path, char* out, size_t cap) {
+static inline bool folio_wr_index_record(const char* path, char* out, size_t cap, uint64_t* size) {
     char index[256];
     if (!out || !cap || !folio_wr_index_path(path, index, sizeof(index))) return false;
     FILE* file = fopen(index, "rb");
     if (!file) return false;
     char value[80];
     size_t n = fread(value, 1, sizeof(value) - 1, file);
-    if (fclose(file)) return false;
+    bool complete = !ferror(file) && feof(file);
+    if (fclose(file) || !complete) return false;
     value[n] = 0;
     char* split = strpbrk(value, "\r\n");
     if (!split) return false;
     *split = 0; ++split;
-    unsigned long long expected = 0;
-    if (sscanf(split, "%llu", &expected) != 1) return false;
-    struct stat info;
-    if (stat(path, &info) != 0 || (unsigned long long)info.st_size != expected) return false;
+    if (*split == '\n') ++split;
+    if (*split < '0' || *split > '9') return false;
+    uint64_t expected = 0;
+    while (*split >= '0' && *split <= '9') {
+        unsigned digit = (unsigned)(*split++ - '0');
+        if (expected > (UINT64_MAX - digit) / 10) return false;
+        expected = expected * 10 + digit;
+    }
+    if (strcmp(split, "\n") && strcmp(split, "\r\n")) return false;
     n = strlen(value);
     if (!n || n >= cap) return false;
     for (size_t i = 0; i < n; ++i) {
@@ -45,6 +52,16 @@ static inline bool folio_wr_index_read(const char* path, char* out, size_t cap) 
               c == '_' || c == '-')) return false;
     }
     memcpy(out, value, n + 1);
+    *size = expected;
+    return true;
+}
+static inline bool folio_wr_index_read(const char* path, char* out, size_t cap) {
+    char id[64];
+    uint64_t expected;
+    struct stat info;
+    if (!out || !folio_wr_index_record(path, id, sizeof(id), &expected) || strlen(id) >= cap ||
+        stat(path, &info) != 0 || (uint64_t)info.st_size != expected) return false;
+    memcpy(out, id, strlen(id) + 1);
     return true;
 }
 static inline bool folio_wr_index_save(const char* path, const char* id) {
@@ -52,6 +69,10 @@ static inline bool folio_wr_index_save(const char* path, const char* id) {
     if (!id || !*id || !folio_wr_index_path(path, index, sizeof(index))) return false;
     struct stat info;
     if (stat(path, &info) != 0) return false;
+    char previous[64];
+    uint64_t size;
+    if (folio_wr_index_record(path, previous, sizeof(previous), &size) &&
+        !strcmp(previous, id) && size == (uint64_t)info.st_size) return true;
     (void)mkdir(FOLIO_SD_ROOT "/.folio/weread/public", 0777);
     int n = snprintf(temp, sizeof(temp), "%s.tmp", index);
     if (n <= 0 || (size_t)n >= sizeof(temp)) return false;
@@ -62,8 +83,19 @@ static inline bool folio_wr_index_save(const char* path, const char* id) {
     bool okay = written > 0 && (size_t)written < sizeof(content) &&
                 fwrite(content, 1, (size_t)written, file) == (size_t)written;
     if (fclose(file)) okay = false;
-    if (!okay || rename(temp, index)) { remove(temp); return false; }
-    return true;
+    if (okay && !rename(temp, index)) return true;
+    // FatFs refuses to rename over an existing sidecar after a chapter
+    // changes the EPUB size. Keep the old record until the update succeeds.
+    if (okay && errno == EEXIST) {
+        char backup[272];
+        snprintf(backup, sizeof(backup), "%s.bak", index);
+        if (!rename(index, backup)) {
+            if (!rename(temp, index)) { remove(backup); return true; }
+            (void)rename(backup, index);
+        }
+    }
+    remove(temp);
+    return false;
 }
 /* Stable book identity across the legacy pointer and public EPUB filename. */
 static inline bool folio_wr_path_id(const char *path, char *out, size_t cap) {

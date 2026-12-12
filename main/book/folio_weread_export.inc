@@ -255,7 +255,8 @@ static void wr_public_stem(const manifest_t* m, char* out, size_t cap) {
         }
     }
 }
-/* Public name is the sanitized title only; identity lives in a sidecar. A
+static bool export_stamp_matches(const char* path, uint64_t checksum, uint64_t size);
+/* Public name includes the author when known; identity lives in a sidecar. A
  * readable " (2)" suffix keeps two same-title books apart. */
 static bool wr_epub_name(const manifest_t *m, char out[PATH_CAP]) {
     char stem[192];
@@ -266,7 +267,16 @@ static bool wr_epub_name(const manifest_t *m, char out[PATH_CAP]) {
                         : snprintf(candidate, sizeof(candidate), BOOK_ROOT "/%s.epub", stem);
         if (n <= 0 || (size_t)n >= sizeof(candidate)) return false;
         if (cache_lstat(candidate, &st) != 0 || !ordinary_file(&st)) { copy_text(out, PATH_CAP, candidate); return true; }
-        if (folio_wr_path_id(candidate, id, sizeof(id)) && !strcmp(id, m->book_id)) { copy_text(out, PATH_CAP, candidate); return true; }
+        uint64_t indexed_size;
+        if (!folio_wr_index_record(candidate, id, sizeof(id), &indexed_size) || strcmp(id, m->book_id)) continue;
+        // An earlier FatFs re-export could leave the old size in the index.
+        // Only repair it for a file matching this book's export stamp.
+        char stamp[PATH_CAP];
+        if (indexed_size == (uint64_t)st.st_size || (named_path(stamp, m->book_id, "export.stamp") &&
+            export_stamp_matches(stamp, m->checksum, (uint64_t)st.st_size))) {
+            copy_text(out, PATH_CAP, candidate);
+            return true;
+        }
     }
     return false;
 }
@@ -381,8 +391,8 @@ static bool wr_write_chapter(wr_zip_t *z, const manifest_t *m, size_t index) {
                     if(image_digits==16){wr_image_ref(z,m,key);image_digits=-1;}
                     continue;
                 }
-                if(c==0x1d && h.version==2){heading=true;continue;}
-                if(c==0x1e && h.version==2){
+                if(c==0x1d && h.version>=CHAPTER_RICH){heading=true;continue;}
+                if(c==0x1e && h.version>=CHAPTER_RICH){
                     if(paragraph){wr_fputs(heading?"</h2>":"</p>",&z->out);paragraph=false;}
                     heading=false;
                     image_digits=0;continue;
@@ -619,17 +629,38 @@ bool folio_weread_cache_public_path(const char *path, char *out, size_t cap) {
             (void)rename(legacy, target);
     }
     if (okay) okay = cache_lstat(target, &st) == 0 && ordinary_file(&st);
-    if (okay) {
-        (void)folio_wr_index_save(target, m->book_id);
-        copy_text(out, cap, target);
-    }
+    if (okay) okay = folio_wr_index_save(target, m->book_id);
+    if (okay) copy_text(out, cap, target);
     free(m);
     folio_storage_unlock();
     return okay;
 }
-/* A resumed download that added nothing should not rewrite the whole EPUB.
- * The stamp is the manifest checksum the current file was built from. */
+/* The original two fields still identify an older export during migration.
+ * Only reuse an EPUB when its separately downloaded media also match. */
 typedef struct { uint64_t checksum, size; } export_stamp_t;
+static uint64_t wr_media_fingerprint(const char* id) {
+    char root[PATH_CAP];
+    if (!book_dir(root, id)) return 0;
+    DIR* dir = opendir(root);
+    if (!dir) return 0;
+    uint64_t fingerprint = HASH_INIT;
+    unsigned count = 0;
+    struct dirent* item;
+    while ((item = readdir(dir)) != NULL) {
+        if (++count > BOOK_FILE_LIMIT || cancelled()) { fingerprint = 0; break; }
+        const char* name = item->d_name;
+        if (strncmp(name, "img-", 4) && strncmp(name, "cover.", 6)) continue;
+        char path[PATH_CAP]; struct stat st;
+        if (!named_path(path, id, name) || cache_lstat(path, &st) || !ordinary_file(&st)) {
+            fingerprint = 0;
+            break;
+        }
+        uint64_t file = hash_bytes(hash(name, strlen(name)), &st.st_size, sizeof(st.st_size));
+        fingerprint ^= hash_bytes(file, &st.st_mtime, sizeof(st.st_mtime));
+    }
+    closedir(dir);
+    return fingerprint;
+}
 static bool export_stamp_matches(const char* path,uint64_t checksum,uint64_t size){
     FILE* f=fopen(path,"rb");
     if(!f)return false;
@@ -638,11 +669,20 @@ static bool export_stamp_matches(const char* path,uint64_t checksum,uint64_t siz
     if(fclose(f))okay=false;
     return okay;
 }
-static void export_stamp_save(const char* path,uint64_t checksum,uint64_t size){
+static bool export_media_matches(const char* path, uint64_t media) {
+    FILE* f = media ? fopen(path, "rb") : NULL;
+    if (!f) return false;
+    uint64_t saved;
+    bool okay = !fseek(f, sizeof(export_stamp_t), SEEK_SET) &&
+                fread(&saved, sizeof(saved), 1, f) == 1 && saved == media;
+    return !fclose(f) && okay;
+}
+static void export_stamp_save(const char* path,uint64_t checksum,uint64_t size,uint64_t media){
     FILE* f=fopen(path,"wb");
     if(!f)return;
     export_stamp_t saved={checksum,size};
-    (void)fwrite(&saved,sizeof(saved),1,f);
+    if (fwrite(&saved,sizeof(saved),1,f) == 1)
+        (void)fwrite(&media,sizeof(media),1,f);
     (void)fclose(f);
 }
 bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char *error,
@@ -674,8 +714,9 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
         } else if (unlink(backup))
             goto done;
     }
+    uint64_t media = wr_media_fingerprint(m->book_id);
     if (cache_lstat(final, &st) == 0 && ordinary_file(&st) &&
-        export_stamp_matches(stamp, m->checksum, (uint64_t)st.st_size)) {
+        export_stamp_matches(stamp, m->checksum, (uint64_t)st.st_size) && export_media_matches(stamp, media)) {
         copy_text(out, out_cap, final);
         okay = true;
         goto done;
@@ -704,7 +745,7 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
     if (existed)
         (void)unlink(backup);
     if (cache_lstat(final, &st) != 0) goto done;
-    export_stamp_save(stamp, m->checksum, (uint64_t)st.st_size);
+    export_stamp_save(stamp, m->checksum, (uint64_t)st.st_size, media);
     /* Preserve the exact pointer bytes: old reader fingerprints still match. */
     if (cache_lstat(hidden, &st) != 0) {
         if (!wr_move_aux(legacy, hidden))
@@ -728,8 +769,8 @@ bool folio_weread_cache_export(const char *path, char *out, size_t out_cap, char
     copy_text(out, out_cap, final);
     okay = true;
 done:
+    if (okay) okay = folio_wr_index_save(final, m->book_id);
     if (okay) {
-        (void)folio_wr_index_save(final, m->book_id);
         char legacy[PATH_CAP];
         if (wr_legacy_name(m, legacy) && strcmp(legacy, final)) {
             struct stat old;

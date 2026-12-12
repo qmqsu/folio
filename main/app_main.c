@@ -463,6 +463,7 @@ static void open_book(const folio_book_t* book, bool feedback) {
     if(s_catalog) (void)folio_catalog_touch(s_catalog,book->path,folio_power_unix_time());
     snprintf(s_current_book, sizeof(s_current_book), "%s", book->path);
     s_reader_cover=folio_reader_page_number(s_reader)==1 && !(restored && restored_position);s_reader_notice=NULL;
+    s_note_open=false;
     activity_record_book(); activity_flush();
     if (!folio_session_save(s_current_book)) {
         show_error("上次阅读的书籍未能保存，当前仍可阅读。请检查 TF 卡空间。", VIEW_READING); return;
@@ -480,6 +481,7 @@ static bool open_active_font(const char* path) {
     s_active_font[0] = '\0';
     if (!path || !*path || (!folio_font_is_builtin_path(path) && !s_card_ready)) return false;
     s_font = folio_font_open(path, s_settings.font_size);
+    if (s_card_ready && s_font) folio_font_enable_fallback(s_font, path);
     folio_font_set_weight(s_font,s_settings.weight_step);
     if (s_font) snprintf(s_active_font, sizeof(s_active_font), "%s", path);
     return s_font != NULL;
@@ -652,6 +654,7 @@ static bool handle_card_lost(void) {
     s_wr_reader_path[0]=s_wr_open_path[0]=s_current_book[0]=0;
     s_reader_save_due=0; s_reflow_pending=false;
     catalog_close(); activity_close(); folio_cover_clear_cache();
+    folio_font_disable_fallback(s_font);
     // A resident native font remains usable even when its resource later becomes
     // unavailable. Do not replace it with Songti merely because the card vanished.
     if (!s_font || folio_font_paged_asset(s_font) || !folio_font_is_builtin_path(s_active_font) || !folio_font_builtin_label(s_active_font)) {
@@ -682,6 +685,10 @@ static bool rescan_library(void) {
     return s_card_ready && !folio_power_shutdown_pending();
 }
 static void turn_page(bool next) {
+    if (s_note_open) {
+        note_tap(next ? width() * 3 / 4 : width() / 4, height() / 2);
+        return;
+    }
     activity_track(false, false);
     (void)folio_font_set_size(s_font, s_settings.font_size);
     s_reader_notice=NULL;
@@ -1143,8 +1150,14 @@ static void handle_tap(int x,int y) {
             if(row>=0 && i<s_shelf_count)open_book_absolute(s_shelf_indexes[i],true); }
     } else if(s_view==VIEW_READING) {
         if(s_note_open){note_tap(x,y);return;}
-        const char* note=folio_reader_note_at(s_reader,x,y);
-        if(note && note_open(note)){show_view(VIEW_READING,false);return;}
+        const char* note=s_reader_cover?NULL:folio_reader_note_at(s_reader,x,y);
+        if(note){
+            if(!note_open(note)){
+                s_reader_notice="注释暂不可用";
+                s_reader_notice_until=esp_timer_get_time()+2000000;
+            }
+            show_view(VIEW_READING,false);return;
+        }
         int w=width(), h=height();
         if (x>=w/3 && x<2*w/3 && y>=h/3 && y<2*h/3) {
             show_view(VIEW_TOOLS,true);

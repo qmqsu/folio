@@ -26,12 +26,15 @@ static int percent=0, read_posts=0, network_calls=0;
 static bool rename_failure=false;
 static int64_t tick=1000000;
 static bool station=true;
+static bool reject_station,rotate_on_shelf;
+static int station_starts,media_status;
 static int tasks_created=0;
 static bool login_timeout, expire_progress;
 static bool time_only, phone_moves_during_verify;
 static bool empty_web_record, keep_empty_after_write;
 static unsigned progress_reads;
 static bool media_request,media_redirect,sent_cookie;
+static int media_requests;
 static const esp_http_client_config_t* media_cfg;
 static std::string media_data;
 static std::vector<unsigned char> stored_session,pending_session;
@@ -82,6 +85,7 @@ void EspTransport(const HttpRequest& q,HttpResponse* r,CancelCheck cancel,void*)
  if(q.url.find("getLoginInfo")!=std::string::npos){assert(q.timeout_ms>0 && q.timeout_ms<=(q.url.find("&otp=")!=std::string::npos?30000u:kQrWindowMs));if(login_timeout){r->failure=ErrorCode::Timeout;return;}r->body="{\"succeed\":true}";r->set_cookies={"wr_vid="+account,"wr_skey=NO_REAL_ACCOUNT"};return;}
  assert(q.cookie.find("wr_vid="+account)!=std::string::npos);
  if(q.url.find("shelf/sync")!=std::string::npos){++shelf_calls;if(shelf_failures>0){--shelf_failures;r->failure=ErrorCode::Transport;return;}assert(q.consume);
+   if(rotate_on_shelf)r->set_cookies={"wr_skey=NEXT","wr_rt=NEXT_REFRESH"};
    auto feed=[&](const std::string& text){r->failure=q.consume(q.consume_context,text.data(),text.size());assert(r->failure==ErrorCode::None);};
    feed("{\"books\":[");
    if(large_shelf)for(int i=0;i<6000;++i)feed("{\"bookId\":\"b"+std::to_string(i)+"\",\"title\":\"Test\",\"description\":\""+std::string(400,'x')+"\"},");
@@ -133,7 +137,11 @@ psa_status_t psa_crypto_init(void){return PSA_SUCCESS;}
 psa_status_t psa_hash_compute(psa_algorithm_t alg,const uint8_t* p,size_t n,uint8_t* out,size_t cap,size_t* written){assert(alg==PSA_ALG_SHA_256&&cap>=32);CC_SHA256(p,(CC_LONG)n,out);*written=32;return PSA_SUCCESS;}
 int64_t esp_timer_get_time(void){return fixture::tick;}
 void folio_network_get_status(folio_network_status_t* out){*out={};out->connected=out->clock_valid=out->running=fixture::station;}
-bool folio_network_start_station(char* error,size_t cap){if(error&&cap)*error=0;fixture::station=true;return true;}
+bool folio_network_start_station(char* error,size_t cap){
+ ++fixture::station_starts;
+ if(fixture::reject_station){snprintf(error,cap,"Offline");return false;}
+ if(error&&cap)*error=0;fixture::station=true;return true;
+}
 bool folio_network_stop(void){fixture::station=false;return true;}
 folio_utc_source_t folio_network_take_utc(uint32_t*){return FOLIO_UTC_NONE;}
 TaskHandle_t xTaskGetCurrentTaskHandle(void){return reinterpret_cast<void*>(1);}
@@ -150,10 +158,16 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* co
  using namespace fixture;std::string url=config->url;
  media_request=url!="https://img.qpic.cn/cover.png";
  if(media_request){
+     ++media_requests;
      media_cfg=config;cover_at=0;sent_cookie=false;
      media_redirect=url=="https://res.weread.qq.com/wrco/test_tar";
-     assert(media_redirect || url=="https://fixture.myqcloud.com/image.tar");
-     media_data=load(directory+"/images.tar");return reinterpret_cast<esp_http_client_handle_t>(1);
+     if(url=="https://img.qpic.cn/direct%20image.jpg?a=1&b=2")
+         media_data=load("tools/tests/fixtures/ui-cover-letter.jpg");
+     else {
+         assert(media_redirect || url=="https://fixture.myqcloud.com/image.tar");
+         media_data=load(directory+"/images.tar");
+     }
+     return reinterpret_cast<esp_http_client_handle_t>(1);
  }
  assert(fixture::cover_test && config->timeout_ms==5000 && config->disable_auto_redirect && config->crt_bundle_attach==esp_crt_bundle_attach);
  assert(std::string(config->url)=="https://img.qpic.cn/cover.png");++fixture::cover_requests;fixture::cover_at=0;return reinterpret_cast<esp_http_client_handle_t>(1);
@@ -161,6 +175,9 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* co
 int esp_http_client_set_header(esp_http_client_handle_t,const char* key,const char* value){
  using namespace fixture;
  if(!strcmp(key,"Cookie")){assert(media_redirect && strstr(value,"wr_vid=accountA"));sent_cookie=true;}
+ else if(!strcmp(key,"Accept"))assert(strstr(value,"image/png") && strstr(value,"image/jpeg"));
+ else if(!strcmp(key,"Accept-Encoding"))assert(!strcmp(value,"identity"));
+ else if(!strcmp(key,"Origin"))assert(!strcmp(value,"https://weread.qq.com"));
  else assert(!strcmp(key,"Referer") && strstr(value,"https://weread.qq.com/web/reader/"));
  return 0;
 }
@@ -169,9 +186,9 @@ int esp_http_client_close(esp_http_client_handle_t){return 0;}
 int esp_http_client_cleanup(esp_http_client_handle_t){return 0;}
 int esp_http_client_open(esp_http_client_handle_t,int){return 0;}
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t){using namespace fixture;
- if(media_request){if(media_redirect){assert(sent_cookie);esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,media_cfg->user_data,"Location","https://fixture.myqcloud.com/image.tar"};assert(media_cfg->event_handler(&event)==ESP_OK);}else assert(!sent_cookie);return media_data.size();}
+ if(media_request){if(media_redirect){assert(sent_cookie);esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,media_cfg->user_data,"Location","//fixture.myqcloud.com/image.tar"};assert(media_cfg->event_handler(&event)==ESP_OK);}else assert(!sent_cookie);return media_data.size();}
  if(cover_header_waits-->0)return -ESP_ERR_HTTP_EAGAIN;return cover_data.size();}
-int esp_http_client_get_status_code(esp_http_client_handle_t){return fixture::media_request && fixture::media_redirect?302:200;}
+int esp_http_client_get_status_code(esp_http_client_handle_t){return fixture::media_request && fixture::media_redirect?(fixture::media_status?fixture::media_status:302):200;}
 int esp_http_client_read(esp_http_client_handle_t,char* out,int size){
  if(fixture::media_request){using namespace fixture;size_t n=std::min<size_t>(size,media_data.size()-cover_at);memcpy(out,media_data.data()+cover_at,n);cover_at+=n;return (int)n;}
  if(fixture::cover_body_waits-->0)return -ESP_ERR_HTTP_EAGAIN;
@@ -179,6 +196,68 @@ int esp_http_client_read(esp_http_client_handle_t,char* out,int size){
 }
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t){return fixture::cover_at==(fixture::media_request?fixture::media_data:fixture::cover_data).size();}
 
+}
+static void test_saved_login_lifecycle(){
+ using namespace fixture;
+ char error[192]; Session saved;
+ stopping=false;requested_sync_path[0]=0;station=true;
+ begin_login();rotate_on_shelf=true;poll_login(nullptr);rotate_on_shelf=false;
+ assert(status.state==FOLIO_WR_SHELF && LoadSession(&saved)==SessionLoad::Loaded);
+ assert(!strcmp(saved.skey,"NEXT") && !strcmp(saved.rt,"NEXT_REFRESH"));
+ int requests=network_calls, commits=nvs_commits;
+ for(int boot=0;boot<3;++boot){
+     // Reopen first in RAM and then with only the saved NVS record.
+     if(boot){client.Logout();session_loaded=false;}
+     assert(folio_weread_start(error,sizeof(error)));
+     stop_worker_on_receive=true;worker(nullptr);stop_worker_on_receive=false;
+     assert(status.state==FOLIO_WR_SHELF && status.logged_in && status.item_count==1);
+     assert(folio_weread_stop() && network_calls==requests && nvs_commits==commits);
+     assert(client.ExportSession(&saved) && !strcmp(saved.skey,"NEXT") && !strcmp(saved.rt,"NEXT_REFRESH"));
+ }
+ // Exercise the UI command queue without racing the simulated worker.
+ stopping=false;worker_alive=true;status.running=true;
+ int starts=station_starts;
+ Command cmd{};
+ assert(folio_weread_command(FOLIO_WR_PAGE,0,nullptr) && xQueueReceive(commands,&cmd,0));
+ assert(station_starts==starts && !station && !cmd.restarted_station);
+ status.busy=false;reject_station=true;
+ assert(!folio_weread_command(FOLIO_WR_REFRESH,0,nullptr) && status.state==FOLIO_WR_ERROR);
+ assert(!status.busy && status.logged_in && !status.login_required && network_calls==requests);
+ reject_station=false;
+ assert(folio_weread_command(FOLIO_WR_RETRY,0,nullptr) && xQueueReceive(commands,&cmd,0));
+ assert(station_starts==starts+2 && station && cmd.restarted_station);
+ execute(cmd);++requests;assert(status.state==FOLIO_WR_SHELF && network_calls==requests);
+ assert(folio_weread_command(FOLIO_WR_REFRESH,0,nullptr) && xQueueReceive(commands,&cmd,0));
+ assert(station_starts==starts+2 && !cmd.restarted_station);
+ execute(cmd);++requests;assert(status.state==FOLIO_WR_SHELF && network_calls==requests);
+ worker_alive=false;status.running=false;
+ // An asset rejection is still a hard stop. Even across a reboot it must
+ // not erase the unrelated confirmed session on manual resume.
+ choose_book(0);media_status=401;requests=network_calls;
+ assert(!fetch_media(chapters[3].resource_tar,chapters[3],FOLIO_SD_ROOT "/failed-image",65536));
+ media_status=0;
+ assert(status.state==FOLIO_WR_PAUSED && !status.login_required && access_pause==AccessPause::Denied);
+ client.Logout();session_loaded=false;access_pause=AccessPause::None;
+ assert(folio_weread_start(error,sizeof(error)));
+ stop_worker_on_receive=true;worker(nullptr);stop_worker_on_receive=false;
+ assert(status.state==FOLIO_WR_PAUSED && network_calls==requests && !status.login_required);
+ stopping=false;execute({FOLIO_WR_RESUME,0,{}});
+ assert(status.state==FOLIO_WR_SHELF && network_calls==requests+1 && client.LoggedIn());
+ assert(LoadSession(&saved)==SessionLoad::Loaded && !strcmp(saved.skey,"NEXT"));
+ // A rejected replacement attempt does not invalidate the previous account.
+ begin_login();block_url="getLoginInfo";block_http=401;poll_login(nullptr);block_http=0;
+ assert(status.state==FOLIO_WR_PAUSED && !status.login_required && !client.LoggedIn());
+ requests=network_calls;execute({FOLIO_WR_RESUME,0,{}});
+ assert(network_calls==requests+1 && status.state==FOLIO_WR_SHELF);
+ assert(client.ExportSession(&saved) && !strcmp(saved.skey,"NEXT"));
+ // The account was confirmed, but the book's sync cache disappeared.
+ copy(requested_sync_path,FOLIO_SD_ROOT "/books/Missing [wr-6d697373696e67].epub");
+ begin_login();poll_login(nullptr);requests=network_calls;
+ assert(status.state==FOLIO_WR_ERROR && status.logged_in);
+ execute({FOLIO_WR_RETRY,0,{}});
+ assert(status.state==FOLIO_WR_ERROR && status.logged_in && network_calls==requests);
+ requested_sync_path[0]=0;
+ std::puts("Saved login survives cookie rotation, service re-entry, reboot, offline retry, resource and provisional QR denials");
 }
 static void test_standalone_epub(){
  using namespace fixture;
@@ -325,7 +404,23 @@ int main(int argc,char** argv){
  int first_before=shard_calls[0],middle_before=shard_calls[1],last_before=shard_calls[2];shard_failures=1;
  download(0,false);assert(status.state==FOLIO_WR_DOWNLOAD_ERROR&&shard_calls[0]==first_before+1&&shard_calls[1]==middle_before+1&&shard_calls[2]==last_before);
  execute({FOLIO_WR_RETRY_DOWNLOAD,0,{}});assert(status.can_read && shard_calls[2]==last_before+1);
- const std::string path=book_path;assert(path.find("[wr-626f6f6b31].epub")!=std::string::npos);
+ const std::string path=book_path;
+ assert(path==FOLIO_SD_ROOT "/books/Service Fixture（鲁迅）.epub");
+ {
+     char id[64];
+     assert(folio_wr_path_id(book_path,id,sizeof(id)) && !strcmp(id,"book1"));
+     folio_book_t downloaded{};
+     copy(downloaded.path,book_path);
+     copy(downloaded.title,"Service Fixture");
+     auto* catalog=folio_catalog_open();
+     assert(catalog && folio_catalog_sync(catalog,&downloaded,1,10,false));
+     assert(folio_catalog_save(catalog));
+     folio_catalog_free(catalog);
+     catalog=folio_catalog_open();
+     const auto* entry=folio_catalog_metadata(catalog,book_path);
+     assert(entry && !strcmp(entry->title,"Service Fixture") && !strcmp(entry->author,"鲁迅"));
+     folio_catalog_free(catalog);
+ }
  assert(status.completed==1 && status.total==1);
  const char* presence_ids[]={"c0","c1","missing"};bool hints[3]={};
  assert(folio_weread_cache_presence(book_path,presence_ids,3,hints)&&hints[0]&&!hints[1]&&!hints[2]);
@@ -379,6 +474,12 @@ int main(int argc,char** argv){
  check_sync();assert(status.sync_local);upload_position();
  assert(read_posts==sent+1 && uid=="c0" && percent>0 && percent<25);
  // Fetch the remaining chapter and reselect via the encoded cache-path API.
+ assert(media_url("/wrepub/web/book1/image.jpg")=="https://res.weread.qq.com/wrepub/web/book1/image.jpg");
+ assert(media_url("../Images/图 1.jpg")=="https://res.weread.qq.com/wrepub/web/book1/Images/%E5%9B%BE%201.jpg");
+ assert(media_url("../art.jpg","https://img.qpic.cn/books/1/chapter")=="https://img.qpic.cn/books/art.jpg");
+ assert(media_url("//evil.example/a","https://res.weread.qq.com/wrco/a").empty());
+ assert(media_url("http://img.qpic.cn@evil.example/b").empty());
+ assert(media_url("javascript:bad").empty());
  download(0,true);select_book();assert(status.can_read&&complete_cache_size());
  chapters.back().has_word_count=false;
  check_sync();assert(status.sync_local && local_percent==(int)(ledger().position*100/complete_cache_size()));
@@ -389,6 +490,20 @@ int main(int argc,char** argv){
      std::string key=text.substr(at+1,16);size_t size=0;uint8_t* art=folio_epub_illustration(path.c_str(),key.c_str(),&size);
      assert(art && std::string((char*)art,size)==load("tools/tests/fixtures/ui-cover-light.png"));
      free(art);folio_epub_free(&portable);
+     // A stale completion bit cannot hide a lost image. Rebuild once without
+     // it, then retry the same book using only saved chapter sources.
+     char cached_image[256];
+     assert(folio_weread_image_file(path.c_str(),key.c_str(),cached_image,sizeof(cached_image)));
+     assert(!unlink(cached_image));
+     assert(folio_weread_cache_export(path.c_str(),exported,sizeof(exported),error,sizeof(error)));
+     assert(load(exported).find("插图暂不可用")!=std::string::npos);
+     int before=media_requests, prior_shards=shard_calls[0];
+     download(0,true);
+     assert(media_requests==before+2 && shard_calls[0]==prior_shards && status.can_read);
+     assert(load(exported).find("插图暂不可用")==std::string::npos);
+     before=media_requests;
+     download(0,true);
+     assert(media_requests==before && shard_calls[0]==prior_shards && status.can_read);
  }
  forget_record();folio_weread_record(path.c_str(),0,0);assert(folio_weread_flush());t=ledger();assert(t.position==0);
  check_sync();assert(status.sync_local&&status.sync_cloud);
@@ -472,6 +587,7 @@ int main(int argc,char** argv){
      assert(access_pause==AccessPause::None && network_calls>requests_before+1);
  }
  assert(load(legacy_slot)==legacy);
+ test_saved_login_lifecycle();
  std::puts("Legacy account, position and file bytes verified before and after both sync directions");
  std::puts("HTTP 401/403/429: one request, zero repeats after queued actions, re-entry and simulated reboot");
  std::printf("WeRead service integration passed: position-only client/cache/storage; account isolation, partial-cache gate, verified position readback, and stale handoff lifecycle (%d mock requests)\n",network_calls);
