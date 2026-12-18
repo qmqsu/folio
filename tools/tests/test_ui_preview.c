@@ -2270,8 +2270,8 @@ static void test_setup(const char* directory) {
     folio_settings_t saved=s_settings;uint32_t saved_utc=mock_utc;
     enter_wifi();assert(s_view==VIEW_WIFI && s_wifi_scanning);
     s_wifi_scanning=false;s_wifi_count=2;
-    s_wifi_items[0]=(folio_network_ap_t){.ssid="Folio Home",.secured=true};
-    s_wifi_items[1]=(folio_network_ap_t){.ssid="访客网络",.secured=false};
+    s_wifi_items[0]=(folio_network_ap_t){.ssid="Folio Home",.secured=true,.signal=-43};
+    s_wifi_items[1]=(folio_network_ap_t){.ssid="访客网络",.secured=false,.signal=-79};
     snprintf(s_setup_message,sizeof(s_setup_message),"选择网络后输入密码");
     show_view(VIEW_WIFI,false);save_pgm(directory,"72-wifi-networks");
     tap_rect(wifi_row(0));assert(s_view==VIEW_WIFI_EDIT && !s_wifi_manual);
@@ -2301,13 +2301,18 @@ static void test_setup(const char* directory) {
     mock_network.connected=false;mock_network.connecting=true;
     refresh_setup();refresh_setup();
     assert(frames==wifi_frames+1 && s_wifi_connecting && strstr(s_setup_message,"正在连接"));
+    mock_network.weak_signal=true;
+    refresh_setup();refresh_setup();
+    assert(frames==wifi_frames+2 && s_wifi_connecting && strstr(s_setup_message,"信号弱"));
+    save_pgm(directory,"wifi-weak-retry");
+    mock_network.weak_signal=false;
     mock_network.connected=true;mock_network.connecting=false;
     refresh_setup();refresh_setup();
-    assert(frames==wifi_frames+2 && s_wifi_connected && strstr(s_setup_message,"已连接"));
+    assert(frames==wifi_frames+3 && s_wifi_connected && strstr(s_setup_message,"已连接"));
     mock_network.connected=false;
     snprintf(mock_network.message,sizeof(mock_network.message),"网络握手超时（15）");
     refresh_setup();refresh_setup();
-    assert(frames==wifi_frames+3 && !s_wifi_connected && !s_wifi_connecting && strstr(s_setup_message,"15"));
+    assert(frames==wifi_frames+4 && !s_wifi_connected && !s_wifi_connecting && strstr(s_setup_message,"15"));
     assert(s_last_activity==wifi_idle);
     mock_network.message[0]=0;
     tap_rect(wifi_row(1));assert(s_view==VIEW_WIFI_EDIT && !s_wifi_password[0]);
@@ -2765,6 +2770,40 @@ static void test_shelf_paging(const char* directory) {
     show_view(VIEW_LIBRARY,true);
     puts("Shelf paging: one first frame, touch interruption and retry, card loss, one cover refresh, warm return, grid/list settled pixels equal synchronous rendering");
 }
+static void test_reading_burst(void) {
+    // Earlier navigation uses direct taps, so simulate the idle release poll.
+    s_ignore_until_release = false;
+    folio_tap_layout_t saved = s_settings.tap_layout;
+    s_settings.tap_layout = FOLIO_TAP_NEXT_RIGHT;
+    uint32_t start = folio_reader_page_number(s_reader);
+    int64_t now = esp_timer_get_time();
+    cst836u_touch_t down = {.touched=true, .count=1, .x=600, .y=700}, up = {0};
+    for (unsigned round = 0; round < 2; ++round) {
+        down.x = round ? 64 : 600;
+        handle_tap(down.x, down.y);
+        for (int i = 0; i < 3; ++i) {
+            now += 100000;
+            sample_turn_touch(&down, now);
+            sample_turn_touch(&down, now+20000);
+            sample_turn_touch(&up, now+40000);
+        }
+        assert(s_turn_input.count == 3);
+        assert(consume_turn_input(now+50000));
+        assert(!consume_turn_input(now+60000));
+        assert(folio_reader_page_number(s_reader) == start + (round ? 0 : 4));
+    }
+    down.count = 2;
+    sample_turn_touch(&down, now);
+    sample_turn_touch(&up, now+20000);
+    assert(!s_turn_input.count);
+    assert(queued_turn((turn_gesture_t){600,700,600,700,true}) == TURN_MENU);
+    assert(queued_turn((turn_gesture_t){340,610,340,610,false}) == TURN_MENU);
+    assert(queued_turn((turn_gesture_t){600,700,210,700,false}) == TURN_NEXT);
+    assert(queued_turn((turn_gesture_t){400,1400,400,1400,false}) == TURN_NEXT);
+    s_settings.tap_layout = saved;
+    puts("Reading: four taps during refresh, reverse, held, swipe, keys and multi-touch passed");
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) { fprintf(stderr, "Usage: ui_preview font.ttf output_directory\n"); return 2; }
     assert(mkdir(argv[2], 0700) == 0 || errno == EEXIST);
@@ -2818,6 +2857,7 @@ int main(int argc, char** argv) {
     turn_page(false);assert(s_reader_notice&&!strcmp(s_reader_notice,"已经是第一页"));save_pgm(argv[2],"101-first-page-notice");
     advance_clock(3);refresh_home_clock();assert(!s_reader_notice);turn_page(true);assert(!s_reader_cover);
     assert_body_bounds(); show_view(VIEW_READING, false); save_pgm(argv[2], "03-reading");
+    test_reading_burst();
     test_clock_layouts(argv[2]);
     s_settings.reserved[0]=(s_settings.reserved[0]&0x9f)|0x20;
     show_view(VIEW_READING,false);save_pgm(argv[2],"78-reading-chapter-page");

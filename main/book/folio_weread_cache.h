@@ -75,8 +75,8 @@ bool folio_weread_cache_metadata(const char* path, char* title, size_t title_cap
 bool folio_weread_cache_book_id(const char* path, char* book_id, size_t capacity);
 bool folio_weread_cache_path(const char* book_id, char* path, size_t capacity);
 uint64_t folio_weread_cache_revision(const char* path);
-/* Chapters with text in the published cache. Reads only the manifest, unlike
- * cache_prepare() which materializes the whole book. */
+/* Count downloaded entries, including title pages with no printable text.
+ * Only the reader's visible TOC filters out empty chapters. */
 size_t folio_weread_cache_chapter_count(const char* path);
 /* Zero for a partial, reordered or unavailable book. Includes downloaded empty chapters in the TOC check. */
 uint32_t folio_weread_cache_complete_size(const char* path, const char* const* chapter_uids, size_t count);

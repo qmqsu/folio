@@ -4,9 +4,14 @@
 #include <stdint.h>
 
 typedef struct {
-    bool running, connecting, connected, has_credentials, clock_valid;
+    bool running, connecting, connected, has_credentials, clock_valid, weak_signal;
     char message[128];
 } folio_network_status_t;
+
+// Ignore unavailable RSSI readings from the Wi-Fi driver.
+static inline bool folio_network_weak_signal(int rssi) {
+    return rssi > -127 && rssi <= -75;
+}
 
 // UI task only. Uses RAM credentials or the selected internal-NVS Wi-Fi profile.
 // Starts only STA, with no AP or HTTP server.

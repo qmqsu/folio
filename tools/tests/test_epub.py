@@ -115,6 +115,23 @@ def main() -> None:
                 Path(str(note_cache) + '.notes').unlink()  # Regenerate a missing sidecar on the next open.
             count += 1
 
+        # Optional notes can produce tokens before their streaming CRC is known.
+        damaged = write_book('damaged-notes.epub', {
+            'OPS/book.opf': OPF.replace('</manifest>', '<item id="notes" href="Text/notes.xhtml" media-type="application/xhtml+xml"/></manifest>'),
+            'OPS/Text/one.xhtml': '<html><body><p><a href="notes.xhtml#cross">甲</a></p></body></html>',
+            'OPS/Text/notes.xhtml': '<html><body><p id="cross">optional</p><p>' + 'z' * 530000 + '</p></body></html>',
+        }, compression=zipfile.ZIP_STORED)
+        output = subprocess.check_output([str(binary), str(damaged)], text=True)
+        assert '\toptional\n' in output
+        corrupt = bytearray(damaged.read_bytes())
+        corrupt[corrupt.index(b'z' * 100) + 520000] = ord('x')
+        # Use a new path so a same-size, same-second rewrite cannot reuse the cache.
+        damaged_copy = folder / 'bad-crc-notes.epub'
+        damaged_copy.write_bytes(corrupt)
+        output = subprocess.check_output([str(binary), str(damaged_copy)], text=True)
+        assert '\toptional\n' not in output
+        count += 2
+
         linked = write_book('linked.epub', {
             'OPS/Text/one.xhtml': '<html><body><a href="two.xhtml#chapter">目录</a></body></html>',
             'OPS/Text/two.xhtml': '<html><body><section id="chapter"><p>正文<a href="#n">[1]</a>'
@@ -253,6 +270,34 @@ def main() -> None:
         long_text = ''.join(chr(0x4E00 + randomizer.randrange(4000)) for _ in range(50000))
         large, _, _ = run(write_book('chunked.epub', {'OPS/Text/one.xhtml': f'<html><body><p>{long_text}</p></body></html>'}))
         assert large is not None and long_text in large.read_text()
+        # Exercise both ZIP methods and splits inside UTF-8, entities and tags.
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            body = '<html><body><p>'
+            for marker in ('汉字', '&amp;', '<em title=">">跨块</em>', '<!-- <x> -->', '<![CDATA[<字>]]>'):
+                body += 'a' * (65536 - len(body.encode()) % 65536 - 1) + marker
+            body += '正文' * 100000 + '尾页</p></body></html>'
+            path = write_book(f'stream-{method}.epub', {'OPS/Text/one.xhtml': body}, compression=method)
+            cache, _, _ = run(path)
+            parsed = cache.read_text()
+            assert all(marker in parsed for marker in ('汉字', '&', '跨块', '<字>', '正文' * 100000 + '尾页'))
+            assert '<x>' not in parsed
+            run(path)
+            broken = bytearray(path.read_bytes())
+            with zipfile.ZipFile(path) as z:
+                local = z.getinfo('OPS/Text/one.xhtml').header_offset
+            offset = local + 30 + sum(struct.unpack_from('<HH', broken, local+26))
+            broken[offset+20] ^= 1
+            bad_stream = folder / f'bad-stream-{method}.epub'
+            bad_stream.write_bytes(broken)
+            run(bad_stream, False)
+        # A many-chapter book with a large optional, unreferenced resource.
+        items = ''.join(f'<item id="s{i}" href="s{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(2050))
+        spine = ''.join(f'<itemref idref="s{i}"/>' for i in range(2050))
+        long_book = {f'OPS/s{i}.xhtml': f'<html><body><p>第{i}页</p></body></html>' for i in range(2050)}
+        long_book['OPS/book.opf'] = f'<package><manifest>{items}</manifest><spine>{spine}</spine></package>'
+        long_book['OPS/fonts/unused.ttf'] = b'X' * (9 * 1024 * 1024)
+        cache, _, toc = run(write_book('long-spine.epub', long_book))
+        assert len(toc) == 2050 and '第2049页' in cache.read_text()
         run(write_book('doctype.epub', {'OPS/Text/one.xhtml': '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">' + BODY1}))
 
         for name, replacements in {
@@ -271,7 +316,7 @@ def main() -> None:
             'missing-semicolon': {'OPS/Text/one.xhtml': '<html><body>&amp</body></html>'},
             'bad-scalar': {'OPS/Text/one.xhtml': '<html><body>&#xD800;</body></html>'},
             'encrypted-resource': {'META-INF/encryption.xml': '<encryption/>'},
-            'oversized-chapter': {'OPS/Text/one.xhtml': '<html><body>' + 'x' * (512 * 1024) + '</body></html>'},
+            'unterminated-stream': {'OPS/Text/one.xhtml': '<html><body>' + 'x' * (512 * 1024) + '</html>'},
             'overdeep': {'OPS/Text/one.xhtml': '<html><body>' + '<div>' * 65 + 'x' + '</div>' * 65 + '</body></html>'},
             'fixed-layout': {'OPS/book.opf': OPF.replace('</metadata>', '<meta property="rendition:layout">pre-paginated</meta></metadata>')},
         }.items():

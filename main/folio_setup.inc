@@ -21,7 +21,13 @@ static void draw_wifi(void) {
     wr_paragraph(72,266,612,24,32,2,INK,s_setup_message);
     for(unsigned i=0;i<6;++i){size_t index=s_wifi_page*6+i;if(index>=s_wifi_count)break;
         EpdRect row=wifi_row(i);panel(row);label(72,row.y+42,556,30,INK,s_wifi_items[index].ssid);
-        label(72,row.y+76,556,22,MUTED,folio_network_saved_password(s_wifi_items[index].ssid,NULL,0)?"已保存密码":s_wifi_items[index].secured?"需要密码":"开放网络");
+        label(72,row.y+76,300,22,MUTED,folio_network_saved_password(s_wifi_items[index].ssid,NULL,0)?"已保存密码":s_wifi_items[index].secured?"需要密码":"开放网络");
+        int signal=s_wifi_items[index].signal;
+        if(signal>-127 && signal<0){
+            char value[40];
+            snprintf(value,sizeof(value),"%s%d dBm",folio_network_weak_signal(signal)?"信号弱 · ":"",signal);
+            right_label(556,row.y+76,22,MUTED,value);
+        }
         icon((EpdRect){588,row.y+36,24,24},FOLIO_ICON_CHEVRON_RIGHT,INK);
     }
     if(!s_wifi_count&&!s_wifi_connected&&!s_wifi_connecting)centered(342,576,588,30,MUTED,s_wifi_scanning?"正在扫描附近网络":"暂未发现网络，请重新扫描");
@@ -198,9 +204,11 @@ static void refresh_setup(void) {
         folio_network_status_t state;folio_network_get_status(&state);
         if(state.connecting && !s_wifi_connecting)s_setup_deadline=esp_timer_get_time()+35000000;
         bool joining=!state.connected && state.connecting && esp_timer_get_time()<=s_setup_deadline;
-        if(s_wifi_connected!=state.connected || s_wifi_connecting!=joining) {
+        const char* joining_message=state.weak_signal?"信号弱，正在重试。请靠近路由器。":"正在连接所选网络";
+        if(s_wifi_connected!=state.connected || s_wifi_connecting!=joining ||
+           (joining && strcmp(s_setup_message,joining_message))) {
             s_wifi_connected=state.connected;s_wifi_connecting=joining;
-            const char* message=state.connected?wifi_connected_message():joining?"正在连接所选网络":
+            const char* message=state.connected?wifi_connected_message():joining?joining_message:
                 !state.connecting && state.message[0]?state.message:"连接超时，请检查网络后重试。";
             snprintf(s_setup_message,sizeof(s_setup_message),"%s",message);
             int64_t idle=s_last_activity;show_view(VIEW_WIFI,false);s_last_activity=idle;

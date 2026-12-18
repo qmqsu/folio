@@ -8,6 +8,7 @@
 #include <zlib.h>
 #else
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "miniz.h"
@@ -16,9 +17,10 @@
 #define ZIP_MAX_ENTRIES 8192u
 #define ZIP_MAX_NAMES (512u * 1024u)
 #define ZIP_MAX_CENTRAL (1536u * 1024u)
-#define ZIP_MAX_ARCHIVE (128u * 1024u * 1024u)
-#define ZIP_MAX_MEMBER (8u * 1024u * 1024u)
+#define ZIP_MAX_ARCHIVE INT32_MAX
+#define ZIP_MAX_MEMBER (128u * 1024u * 1024u)
 #define ZIP_INPUT_BYTES 4096u
+#define ZIP_WINDOW 32768u
 __attribute__((weak, noinline)) bool folio_io_cancelled(void) { return false; }
 bool folio_epub_cancelled(void) { return folio_io_cancelled(); }
 
@@ -32,6 +34,10 @@ void* folio_epub_alloc(size_t size) {
 
 void folio_epub_yield(void) {
 #ifndef FOLIO_EPUB_HOST_TEST
+    static _Thread_local int64_t next;
+    int64_t now = esp_timer_get_time();
+    if (now < next) return;
+    next = now + 50000;
     vTaskDelay(1);
 #endif
 }
@@ -175,7 +181,7 @@ static bool open_zip(const char* path, folio_zip_t* zip, char* error, size_t cap
     if (fseek(zip->file, 0, SEEK_END) != 0) goto failed;
     long file_length = ftell(zip->file);
     if (file_length < 22 || (unsigned long)file_length > ZIP_MAX_ARCHIVE) {
-        reason = "EPUB exceeds 128 MiB or is truncated";
+        reason = "EPUB too large for 32-bit seek or truncated";
         goto failed;
     }
     zip->source_size = (uint32_t)file_length;
@@ -367,12 +373,14 @@ const folio_zip_entry_t* folio_zip_find(const folio_zip_t* zip, const char* name
     return bsearch(&key, zip->entries, zip->count, sizeof(*zip->entries), by_name);
 }
 
-static bool inflate_entry(FILE* file, const folio_zip_entry_t* entry, uint8_t* out) {
+static bool inflate_entry(FILE* file, const folio_zip_entry_t* entry, uint8_t* out,
+                          folio_zip_sink_t sink, void* context) {
     uint8_t* input = folio_epub_alloc(ZIP_INPUT_BYTES);
     if (input == NULL) return false;
     uint32_t remaining = entry->compressed;
     size_t input_pos = 0, input_count = 0, output_pos = 0;
     bool okay = false;
+    uint32_t crc = 0;
 #ifdef FOLIO_EPUB_HOST_TEST
     z_stream stream = {0};
     if (inflateInit2(&stream, -15) != Z_OK) { free(input); return false; }
@@ -389,30 +397,37 @@ static bool inflate_entry(FILE* file, const folio_zip_entry_t* entry, uint8_t* o
             remaining -= (uint32_t)input_count; input_pos = 0;
         }
         size_t in_size = input_count - input_pos;
-        size_t out_size = (size_t)entry->size + 1 - output_pos;
+        size_t offset = sink ? output_pos % ZIP_WINDOW : output_pos;
+        size_t out_size = sink ? ZIP_WINDOW - offset : (size_t)entry->size + 1 - output_pos;
         if (out_size > 64u * 1024u) out_size = 64u * 1024u;
         size_t consumed, produced;
         bool done, failed;
 #ifdef FOLIO_EPUB_HOST_TEST
         stream.next_in = input + input_pos; stream.avail_in = (uInt)in_size;
-        stream.next_out = out + output_pos; stream.avail_out = (uInt)out_size;
+        stream.next_out = out + offset; stream.avail_out = (uInt)out_size;
         int status = inflate(&stream, Z_NO_FLUSH);
         consumed = in_size - stream.avail_in; produced = out_size - stream.avail_out;
         done = status == Z_STREAM_END; failed = status < 0;
 #else
-        uint32_t flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF |
+        uint32_t flags = (sink ? 0 : TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) |
                          (remaining ? TINFL_FLAG_HAS_MORE_INPUT : 0);
         int status = tinfl_decompress(stream, input + input_pos, &in_size, out,
-                                      out + output_pos, &out_size, flags);
+                                      out + offset, &out_size, flags);
         consumed = in_size; produced = out_size;
         done = status == TINFL_STATUS_DONE; failed = status < TINFL_STATUS_DONE;
 #endif
+        if (failed || produced > entry->size - output_pos) break;
+        if (sink && produced) {
+            crc = folio_epub_crc32(crc, out + offset, produced);
+            if (!sink(context, out + offset, produced)) break;
+        }
         input_pos += consumed; output_pos += produced;
         if (done) {
-            okay = output_pos == entry->size && input_pos == input_count && remaining == 0;
+            okay = output_pos == entry->size && input_pos == input_count && remaining == 0 &&
+                   (!sink || crc == entry->crc);
             break;
         }
-        if (failed || output_pos > entry->size || (consumed == 0 && produced == 0)) break;
+        if (consumed == 0 && produced == 0) break;
         folio_epub_yield();
     }
 #ifdef FOLIO_EPUB_HOST_TEST
@@ -422,6 +437,30 @@ static bool inflate_entry(FILE* file, const folio_zip_entry_t* entry, uint8_t* o
 #endif
     free(input);
     return okay;
+}
+
+bool folio_zip_stream(const folio_zip_t* zip, const folio_zip_entry_t* entry,
+                      folio_zip_sink_t sink, void* context) {
+    if (!zip || !entry || !sink || !entry->size || entry->size > ZIP_MAX_MEMBER ||
+        folio_epub_cancelled() || fseek(zip->file, (long)entry->data_offset, SEEK_SET)) return false;
+    uint8_t* window = folio_epub_alloc(ZIP_WINDOW);
+    if (!window) return false;
+    bool okay;
+    if (entry->method == 0) {
+        uint32_t crc = 0, left = entry->size;
+        while (left && !folio_epub_cancelled()) {
+            size_t n = left < ZIP_WINDOW ? left : ZIP_WINDOW;
+            if (fread(window, 1, n, zip->file) != n || !sink(context, window, n)) break;
+            crc = folio_epub_crc32(crc, window, n);
+            left -= n;
+            folio_epub_yield();
+        }
+        okay = !left && crc == entry->crc;
+    } else {
+        okay = inflate_entry(zip->file, entry, window, sink, context);
+    }
+    free(window);
+    return okay && !folio_epub_cancelled();
 }
 
 uint8_t* folio_zip_read(const folio_zip_t* zip, const folio_zip_entry_t* entry,
@@ -436,7 +475,7 @@ uint8_t* folio_zip_read(const folio_zip_t* zip, const folio_zip_entry_t* entry,
     bool okay = fseek(zip->file, (long)entry->data_offset, SEEK_SET) == 0;
     if (okay) {
         okay = entry->method == 0 ? read_at(zip->file, entry->data_offset, output, entry->size) :
-                                  inflate_entry(zip->file, entry, output);
+                                  inflate_entry(zip->file, entry, output, NULL, NULL);
     }
     uint32_t crc = 0;
     for (size_t offset = 0; okay && offset < entry->size; offset += ZIP_INPUT_BYTES) {

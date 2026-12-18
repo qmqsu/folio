@@ -15,8 +15,9 @@
 #define EPUB_CACHE_ROOT FOLIO_SD_ROOT "/.folio/cache"
 #define EPUB_ITEM_LIMIT 8192
 #define EPUB_INDEX_BLOCK 32
-#define EPUB_TOC_LIMIT 2048
-#define EPUB_TEXT_LIMIT (32u * 1024u * 1024u)
+#define EPUB_TOC_LIMIT 8192
+#define EPUB_TEXT_LIMIT (128u * 1024u * 1024u)
+#define EPUB_XML_BUDGET (256u * 1024u * 1024u)
 #define EPUB_ID_CAP 96
 #define EPUB_FRAGMENT_CAP 128
 #define EPUB_COVER_LIMIT (2u * 1024u * 1024u)
@@ -41,6 +42,7 @@ typedef struct {
     const char* fragment;
     char title[FOLIO_EPUB_TITLE_CAP];
     uint32_t offset;
+    uint16_t next_path;
     bool anchored;
 } navigation_item_t;
 
@@ -67,6 +69,7 @@ typedef struct {
     string_block_t* strings;
     manifest_item_t* items[EPUB_ITEM_LIMIT / EPUB_INDEX_BLOCK];
     uint16_t id_heads[512]; // One-based indexes, zero terminates the chain.
+    uint16_t nav_heads[512];
     uint16_t* spine;
     navigation_item_t* nav[EPUB_TOC_LIMIT / EPUB_INDEX_BLOCK];
     size_t item_count, spine_count, nav_count;
@@ -76,7 +79,7 @@ typedef struct {
     char title[FOLIO_EPUB_TITLE_CAP];
     char message[128];
     FILE* output;
-    uint32_t written, text_crc;
+    uint32_t written, text_crc, xml_bytes;
     uint8_t write_buffer[1024];
     size_t write_used;
     bool pending_space, line_start, last_newline;
@@ -261,13 +264,22 @@ static bool resolve_path(const char* base, const char* uri, char* output, char* 
 
 static bool parse_resource(epub_context_t* context, const char* path,
                            folio_xml_callback_t callback, void* parse_context) {
-    size_t length = 0;
-    uint8_t* xml = folio_zip_read(&context->zip, folio_zip_find(&context->zip, path),
-                                 FOLIO_EPUB_XML_LIMIT, &length,
-                                 context->message, sizeof(context->message));
-    if (xml == NULL) return false;
-    bool okay = folio_xml_parse((const char*)xml, length, callback, parse_context);
-    free(xml);
+    const folio_zip_entry_t* entry = folio_zip_find(&context->zip, path);
+    if (!entry) return failure(context, "EPUB resource is missing");
+    if (entry->size > EPUB_XML_BUDGET - context->xml_bytes)
+        return failure(context, "EPUB XML exceeds 256 MiB");
+    context->xml_bytes += entry->size;
+    bool okay;
+    if (entry->size > FOLIO_EPUB_XML_LIMIT) {
+        okay = folio_xml_parse_member(&context->zip, entry, callback, parse_context);
+    } else {
+        size_t length = 0;
+        uint8_t* xml = folio_zip_read(&context->zip, entry, FOLIO_EPUB_XML_LIMIT, &length,
+                                     context->message, sizeof(context->message));
+        if (xml == NULL) return false;
+        okay = folio_xml_parse((const char*)xml, length, callback, parse_context);
+        free(xml);
+    }
     if (folio_epub_cancelled()) return failure(context, "EPUB operation cancelled");
     if (!okay && !context->message[0]) return failure(context, "Invalid or unsupported EPUB XML / UTF-8");
     return okay;
@@ -335,7 +347,7 @@ static bool package_token(void* userdata, const folio_xml_token_t* token) {
             char id[EPUB_ID_CAP], linear[16];
             if (!folio_xml_attr(token, "idref", id, sizeof(id))) return failure(context, "Invalid EPUB spine reference");
             if (folio_xml_attr(token, "linear", linear, sizeof(linear)) && strcmp(linear, "no") == 0) return true;
-            if (context->spine_count == EPUB_TOC_LIMIT) return failure(context, "EPUB spine exceeds 2048 chapters");
+            if (context->spine_count == EPUB_TOC_LIMIT) return failure(context, "EPUB spine exceeds 8192 chapters");
             size_t index = manifest_find(context, id);
             if (index == SIZE_MAX || !manifest_at(context, index)->html) return failure(context, "EPUB spine contains unsupported content");
             manifest_item_t* item = manifest_at(context, index);
@@ -363,7 +375,7 @@ static bool package_token(void* userdata, const folio_xml_token_t* token) {
 
 static navigation_item_t* add_navigation(epub_context_t* context, const char* base, const char* href) {
     size_t i = context->nav_count;
-    if (i == EPUB_TOC_LIMIT) { failure(context, "EPUB table of contents exceeds 2048 entries"); return NULL; }
+    if (i == EPUB_TOC_LIMIT) { failure(context, "EPUB table of contents exceeds 8192 entries"); return NULL; }
     if (i % EPUB_INDEX_BLOCK == 0) {
         context->nav[i / EPUB_INDEX_BLOCK] = folio_epub_alloc(EPUB_INDEX_BLOCK * sizeof(navigation_item_t));
         if (!context->nav[i / EPUB_INDEX_BLOCK]) { failure(context, "Not enough memory for EPUB contents"); return NULL; }
@@ -374,6 +386,9 @@ static navigation_item_t* add_navigation(epub_context_t* context, const char* ba
     if (!resolve_path(base, href, path, fragment)) { failure(context, "Invalid EPUB navigation URI"); return NULL; }
     item->path = save_string(context, path); item->fragment = save_string(context, fragment);
     if (!item->path || !item->fragment) return NULL;
+    unsigned bucket = id_bucket(path);
+    item->next_path = context->nav_heads[bucket];
+    context->nav_heads[bucket] = (uint16_t)(i + 1);
     ++context->nav_count;
     return item;
 }
@@ -469,7 +484,7 @@ static bool flush_output(epub_context_t* context) {
     context->write_used = 0; return true;
 }
 static bool write_bytes(epub_context_t* context, const char* bytes, size_t count) {
-    if (count > EPUB_TEXT_LIMIT - context->written) return failure(context, "EPUB text exceeds 32 MiB");
+    if (count > EPUB_TEXT_LIMIT - context->written) return failure(context, "EPUB text exceeds 128 MiB");
     for (size_t i = 0; i < count; ++i) {
         context->write_buffer[context->write_used++] = (uint8_t)bytes[i];
         ++context->written;
@@ -666,8 +681,19 @@ static void resolve_notes(epub_context_t* book, folio_epub_t* result) {
         manifest_item_t* item = manifest_at(book, i);
         if (!item->note_target) continue;
         body_context_t parser = {.book = book, .item = item, .capture_depth = -1, .skip_depth = -1, .block_depth = -1};
-        /* Broken optional note files do not make the main text unreadable. */
-        if (!parse_resource(book, item->path, note_target_token, &parser)) book->message[0] = 0;
+        // Streaming callbacks run before the final CRC. Discard provisional
+        // notes from a bad optional member without losing the readable book.
+        note_node_t* before = book->notes;
+        if (!parse_resource(book, item->path, note_target_token, &parser)) {
+            while (book->notes != before) {
+                note_node_t* note = book->notes;
+                book->notes = note->next;
+                book->note_bytes -= note->length;
+                --book->note_count;
+                free(note);
+            }
+            book->message[0] = 0;
+        }
     }
     for (size_t i = 0; i < book->ref_count; ++i) {
         folio_note_span_t ref = book->refs[i];
@@ -752,8 +778,8 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
         bool has_id = folio_xml_attr(token, "id", id, sizeof(id));
         if (!has_id && folio_xml_name(token->name, "a")) has_id = folio_xml_attr(token, "name", id, sizeof(id));
         if (has_id) {
-            for (size_t i = 0; i < book->nav_count; ++i) {
-                navigation_item_t* nav = nav_at(book, i);
+            for (uint16_t n = book->nav_heads[id_bucket(parser->item->path)]; n; n = nav_at(book, n-1)->next_path) {
+                navigation_item_t* nav = nav_at(book, n-1);
                 if (!nav->anchored && nav->fragment[0] && strcmp(nav->path, parser->item->path) == 0 && strcmp(nav->fragment, id) == 0) {
                     nav->offset = book->written; nav->anchored = true;
                 }
@@ -1395,9 +1421,9 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
     book->manifest_depth = book->spine_depth = book->metadata_depth = book->title_depth = book->layout_depth = -1;
     book->line_start = true;
     char temporary[272] = {0};
-    bool okay = false;
+    bool okay = false, trusted = false;
     if (!folio_zip_open_directory(path, &book->zip, book->message, sizeof(book->message))) goto cleanup;
-    bool trusted = identity_load(path, &book->zip);
+    trusted = identity_load(path, &book->zip);
     if (!trusted) {
         if (!folio_zip_fingerprint(&book->zip)) { failure(book, "Cannot read EPUB"); goto cleanup; }
     }
@@ -1456,8 +1482,9 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
         if (!newline(book)) goto cleanup;
         item->offset = book->written;
         size_t matching = 0;
-        for (size_t j = 0; j < book->nav_count; ++j) {
-            if (strcmp(nav_at(book, j)->path, item->path) == 0) { nav_at(book, j)->offset = item->offset; ++matching; }
+        for (uint16_t k = book->nav_heads[id_bucket(item->path)]; k; k = nav_at(book, k-1)->next_path) {
+            navigation_item_t* nav = nav_at(book, k-1);
+            if (!strcmp(nav->path, item->path)) { nav->offset = item->offset; ++matching; }
         }
         body_context_t parser = {.book = book, .item = item, .body_depth = -1, .skip_depth = -1, .heading_depth = -1,
                                  .note_depth = -1, .capture_depth = -1,

@@ -56,6 +56,9 @@ static credentials_t s_ram_credentials;
 static bool s_have_credentials, s_network_running, s_connecting;
 static bool s_awaiting_ip;
 static unsigned s_last_disconnect;
+static int8_t s_last_rssi;
+static int64_t s_retry_at;
+static void connect_station(void);
 static void disconnect_message_locked(unsigned reason);
 static uint32_t s_pending_utc;
 static folio_utc_source_t s_pending_source;
@@ -75,20 +78,27 @@ void folio_transfer_get_status(folio_transfer_status_t* out) {
     if (!out) return;
     portENTER_CRITICAL(&s_mux); *out=s_status; portEXIT_CRITICAL(&s_mux);
 }
-void folio_network_get_status(folio_network_status_t* out) {
-    if(!out)return;
-    time_t now=time(NULL);
-    int64_t monotonic=esp_timer_get_time();
-    portENTER_CRITICAL(&s_mux);
+static bool weak_auth_locked(void) {
+    return s_last_disconnect==WIFI_REASON_AUTH_EXPIRE && folio_network_weak_signal(s_last_rssi);
+}
+static void expire_station_locked(int64_t monotonic) {
     if(s_connecting && s_connect_deadline && monotonic>=s_connect_deadline) {
-        s_connecting=false;s_sta_requested=false;
+        s_connecting=false;s_sta_requested=false;s_retry_at=0;
         if(s_awaiting_ip)
             snprintf(s_status.message,sizeof(s_status.message),"获取 IP 地址超时，请检查路由器的 DHCP 设置。");
         else if(s_last_disconnect)disconnect_message_locked(s_last_disconnect);
         else snprintf(s_status.message,sizeof(s_status.message),"Wi-Fi 连接超时，请检查网络后重试。");
     }
+}
+void folio_network_get_status(folio_network_status_t* out) {
+    if(!out)return;
+    time_t now=time(NULL);
+    int64_t monotonic=esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    expire_station_locked(monotonic);
     *out=(folio_network_status_t){.running=s_network_running,.connecting=s_connecting,
         .connected=s_status.sta_connected,.has_credentials=s_have_credentials,
+        .weak_signal=s_connecting && !s_awaiting_ip && weak_auth_locked(),
         .clock_valid=now>=FOLIO_UTC_MIN && now<=FOLIO_UTC_MAX};
     snprintf(out->message,sizeof(out->message),"%s",s_status.message);
     portEXIT_CRITICAL(&s_mux);
@@ -97,6 +107,10 @@ folio_utc_source_t folio_network_take_utc(uint32_t* utc) {
     if(!utc)return FOLIO_UTC_NONE;
     int64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&s_mux);
+    // The UI loop services delayed retries without blocking the event task.
+    expire_station_locked(now);
+    bool retry=s_retry_at && now>=s_retry_at && s_connecting && !s_awaiting_ip;
+    if(retry)s_retry_at=0;
     uint64_t adjusted=s_pending_utc;
     if(adjusted && now>s_pending_utc_at)adjusted+=(uint64_t)(now-s_pending_utc_at)/1000000;
     *utc=adjusted<=FOLIO_UTC_MAX?(uint32_t)adjusted:0;s_pending_utc=0;
@@ -105,6 +119,7 @@ folio_utc_source_t folio_network_take_utc(uint32_t* utc) {
     bool start = !adjusted && s_status.sta_connected && !s_time_sync &&
         !atomic_load(&s_stopping) && now >= s_next_auto_sync;
     portEXIT_CRITICAL(&s_mux);
+    if(retry && s_sta_requested && !atomic_load(&s_stopping))connect_station();
     if(start) start_time_sync();
     return source;
 }
@@ -262,7 +277,7 @@ static bool station_configure(const credentials_t* credentials,bool remember,cha
     int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
     portENTER_CRITICAL(&s_mux);
     s_ram_credentials=*credentials;s_have_credentials=true;s_connecting=true;s_connect_deadline=deadline;
-    s_awaiting_ip=false;s_last_disconnect=0;
+    s_awaiting_ip=false;s_last_disconnect=0;s_last_rssi=0;s_retry_at=0;
     s_status.sta_connected=false;s_status.sta_url[0]=0;s_sta_ip[0]=0;
     portEXIT_CRITICAL(&s_mux);
     s_retries=0; s_sta_requested=true;
@@ -276,6 +291,10 @@ static void connect_station(void) {
     }
 }
 static void disconnect_message_locked(unsigned reason) {
+    if(reason==WIFI_REASON_AUTH_EXPIRE && weak_auth_locked()){
+        snprintf(s_status.message,sizeof(s_status.message),"认证超时（%u），信号 %d dBm。请靠近路由器重试。",reason,(int)s_last_rssi);
+        return;
+    }
     const char* description="Wi-Fi 连接中断，请重试";
     switch(reason) {
         case WIFI_REASON_NO_AP_FOUND:description="未找到网络，请检查距离和 2.4 GHz 网络";break;
@@ -298,31 +317,35 @@ static void network_event(void* arg,esp_event_base_t base,int32_t id,void* data)
     if(base==WIFI_EVENT && id==WIFI_EVENT_SCAN_DONE)atomic_store(&s_scan_done,true);
     if(base==WIFI_EVENT && id==WIFI_EVENT_STA_START && s_sta_requested)connect_station();
     if(base==WIFI_EVENT && id==WIFI_EVENT_STA_CONNECTED && s_sta_requested) {
-        portENTER_CRITICAL(&s_mux);s_awaiting_ip=true;portEXIT_CRITICAL(&s_mux);
+        portENTER_CRITICAL(&s_mux);s_awaiting_ip=true;s_retry_at=0;portEXIT_CRITICAL(&s_mux);
 #if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
         const wifi_event_sta_connected_t* link=data;
         if(link)ESP_LOGI("folio_wifi","Associated channel=%u auth=%d, awaiting IP",link->channel,link->authmode);
 #endif
     }
     if(base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED) {
-        unsigned reason=data?((wifi_event_sta_disconnected_t*)data)->reason:0;
+        const wifi_event_sta_disconnected_t* lost=data;
+        unsigned reason=lost?lost->reason:0;
+        int8_t rssi=lost?lost->rssi:0;
 #ifdef ESP_PLATFORM
-        ESP_LOGW("folio_wifi","STA disconnected: reason=%u, retry=%u",reason,(unsigned)s_retries);
+        ESP_LOGW("folio_wifi","STA disconnected: reason=%u, retry=%u, rssi=%d",reason,(unsigned)s_retries,(int)rssi);
 #endif
-        int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
+        int64_t now=esp_timer_get_time();
         portENTER_CRITICAL(&s_mux);
-        bool retry=s_sta_requested && s_retries++<3;
-        if(!s_connect_deadline)s_connect_deadline=deadline;
-        s_awaiting_ip=false;s_last_disconnect=reason;
+        if(!s_sta_requested || s_retry_at){portEXIT_CRITICAL(&s_mux);return;}
+        if(!s_connect_deadline)s_connect_deadline=now+INT64_C(30000000);
+        s_awaiting_ip=false;s_last_disconnect=reason;s_last_rssi=rssi;
+        bool delayed=s_station_only && weak_auth_locked();
+        bool retry=now<s_connect_deadline && s_retries++<(delayed?4u:3u);
+        if(retry && delayed)s_retry_at=now+INT64_C(1000000);
         s_status.sta_connected=false;s_connecting=retry;s_status.sta_url[0]=0;s_sta_ip[0]=0;
         if(s_sta_requested && !retry) {
             s_sta_requested=false;
             disconnect_message_locked(reason);
         }
         portEXIT_CRITICAL(&s_mux);
-        if(retry && s_sta_requested) {
-            // Retry transient link failures with a narrower channel. Keep the
-            // original security policy and the same bounded retry budget.
+        if(retry && !delayed && s_sta_requested) {
+            // Retry transient link failures with a narrower channel.
             if(reason==WIFI_REASON_AUTH_EXPIRE || reason==WIFI_REASON_BEACON_TIMEOUT ||
                reason==WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY ||
                reason==WIFI_REASON_HANDSHAKE_TIMEOUT || reason==WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
@@ -339,7 +362,7 @@ static void network_event(void* arg,esp_event_base_t base,int32_t id,void* data)
         if(!s_sta_requested){portEXIT_CRITICAL(&s_mux);return;}
         snprintf(s_sta_ip,sizeof(s_sta_ip),"%s",ip);snprintf(s_status.sta_url,sizeof(s_status.sta_url),"%s",url);
         s_status.sta_connected=true;s_connecting=false;s_connect_deadline=0;
-        s_awaiting_ip=false;s_last_disconnect=0;
+        s_awaiting_ip=false;s_last_disconnect=0;s_last_rssi=0;s_retry_at=0;
         portEXIT_CRITICAL(&s_mux);
 #if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
         ESP_LOGI("folio_wifi","Station obtained IP");
@@ -797,7 +820,7 @@ bool folio_transfer_stop(void) {
     atomic_store(&s_stopping,true);s_sta_requested=false;
     // The UI may consume a valid reply after the network owner has left.
     stop_time_sync(false);
-    portENTER_CRITICAL(&s_mux);s_connecting=false;portEXIT_CRITICAL(&s_mux);
+    portENTER_CRITICAL(&s_mux);s_connecting=false;s_retry_at=0;portEXIT_CRITICAL(&s_mux);
     if(s_server){
         bool stopped=false;
         for(unsigned attempt=0;attempt<3;++attempt){if(httpd_stop(s_server)==ESP_OK){stopped=true;break;}vTaskDelay(pdMS_TO_TICKS(25));}

@@ -69,5 +69,6 @@ set_source_files_properties("net/weread/vendor/cjson/cJSON.c" PROPERTIES COMPILE
 target_compile_definitions(${COMPONENT_LIB} PRIVATE FOLIO_RELEASE_SEQUENCE=${FOLIO_RELEASE_SEQUENCE}u)
 
 # Leave room in both 3 MiB OTA slots. These network paths are I/O bound.
-set_source_files_properties("net/weread/folio_weread_client.cc"
+set_source_files_properties("net/weread/folio_weread_client.cc" "net/folio_weread.cpp"
+    "book/folio_weread_cache.c" "book/folio_epub.c" "book/folio_xml.c" "book/folio_zip.c"
     PROPERTIES COMPILE_OPTIONS "-Os")

@@ -480,7 +480,23 @@ int main(int argc,char** argv){
  assert(media_url("//evil.example/a","https://res.weread.qq.com/wrco/a").empty());
  assert(media_url("http://img.qpic.cn@evil.example/b").empty());
  assert(media_url("javascript:bad").empty());
- download(0,true);select_book();assert(status.can_read&&complete_cache_size());
+ // A persistent interruption saves the first chapter. Retry restarts Wi-Fi,
+ // skips saved shards and survives one more transient read failure.
+ first_before=shard_calls[0];shard_failures=2;
+ download(0,true);
+ assert(status.state==FOLIO_WR_DOWNLOAD_ERROR && status.downloaded==1 && status.partial);
+ assert(shard_calls[0]==first_before+2 && !shard_failures);
+ commands=xQueueCreate(1,sizeof(Command));assert(commands);
+ station=false;worker_alive=true;status.running=true;reject_station=true;
+ assert(!folio_weread_command(FOLIO_WR_RETRY_DOWNLOAD,0,nullptr));
+ assert(!status.busy && status.state==FOLIO_WR_DOWNLOAD_ERROR && !station);
+ reject_station=false;Command resume{};
+ assert(folio_weread_command(FOLIO_WR_RETRY_DOWNLOAD,0,nullptr) && xQueueReceive(commands,&resume,0));
+ assert(station && resume.restarted_station);
+ first_before=shard_calls[0];shard_failures=1;
+ execute(resume);assert(shard_calls[0]==first_before+4 && !shard_failures);
+ worker_alive=false;status.running=false;
+ select_book();assert(status.can_read&&complete_cache_size());
  chapters.back().has_word_count=false;
  check_sync();assert(status.sync_local && local_percent==(int)(ledger().position*100/complete_cache_size()));
  chapters.back().has_word_count=true;

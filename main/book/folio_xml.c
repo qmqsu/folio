@@ -2,6 +2,7 @@
 #include "folio_zip.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 #define XML_MAX_DEPTH 64
 
@@ -142,7 +143,13 @@ static bool skip_until(const char* data, size_t size, size_t* pos, const char* e
     return false;
 }
 
-bool folio_xml_parse(const char* data, size_t size, folio_xml_callback_t callback, void* context) {
+typedef struct {
+    folio_xml_span_t stack[XML_MAX_DEPTH];
+    unsigned depth, roots;
+    bool started;
+} xml_state_t;
+
+static bool parse_part(xml_state_t* state, const char* data, size_t size, folio_xml_callback_t callback, void* context) {
     if (data == NULL || callback == NULL) return false;
     size_t pos = 0;
     // Validate the whole byte stream first, including skipped comments/attributes.
@@ -152,9 +159,10 @@ bool folio_xml_parse(const char* data, size_t size, folio_xml_callback_t callbac
         uint32_t cp; if (!utf8_next(data, size, &pos, &cp)) return false;
         if (pos - checked >= 4096) { if (folio_epub_cancelled()) return false; checked = pos; }
     }
-    pos = span_at(data, size, 0, "\xEF\xBB\xBF") ? 3 : 0;
-    folio_xml_span_t stack[XML_MAX_DEPTH];
-    unsigned depth = 0, roots = 0;
+    pos = !state->started && span_at(data, size, 0, "\xEF\xBB\xBF") ? 3 : 0;
+    state->started = true;
+    folio_xml_span_t* stack = state->stack;
+    unsigned depth = state->depth, roots = state->roots;
     size_t yielded = 0;
     while (pos < size) {
         if (pos - yielded >= 8192) { folio_epub_yield(); yielded = pos; if (folio_epub_cancelled()) return false; }
@@ -239,5 +247,102 @@ bool folio_xml_parse(const char* data, size_t size, folio_xml_callback_t callbac
         if (self_close) { token.kind = FOLIO_XML_END; if (!callback(context, &token)) return false; }
         else stack[depth++] = token.name;
     }
-    return roots == 1 && depth == 0;
+    state->roots = roots;
+    state->depth = depth;
+    return true;
+}
+
+bool folio_xml_parse(const char* data, size_t size, folio_xml_callback_t callback, void* context) {
+    xml_state_t state = {0};
+    return parse_part(&state, data, size, callback, context) && state.roots == 1 && state.depth == 0;
+}
+
+typedef struct {
+    xml_state_t state;
+    folio_xml_callback_t callback;
+    void* context;
+    char names[XML_MAX_DEPTH][128];
+    size_t used;
+    char bytes[64 * 1024];
+} xml_stream_t;
+
+// Keep partial markup, entities and UTF-8 sequences for the next block.
+// One tag/comment/CDATA section must fit the window. Text nodes can span it.
+static size_t complete_prefix(const char* data, size_t size) {
+    size_t pos = 0;
+    while (pos < size) {
+        size_t start = pos;
+        if (data[pos] != '<') {
+            while (pos < size && data[pos] != '<') ++pos;
+            if (pos != size) continue;
+            if (data[size-1] == ';') return size;
+            // Retain the final scalar and any possible unfinished entity.
+            size_t cut = size - 1;
+            while (cut > start && ((unsigned char)data[cut] & 0xC0) == 0x80) --cut;
+            for (size_t i = size; i > start && size - i < 26;) {
+                char c = data[--i];
+                if (c == ';') break;
+                if (c == '&') { cut = i; break; }
+            }
+            return cut;
+        }
+        const char* end = span_at(data, size, pos, "<!--") ? "-->" :
+                          span_at(data, size, pos, "<![CDATA[") ? "]]>" :
+                          span_at(data, size, pos, "<?") ? "?>" : NULL;
+        if (end) {
+            if (!skip_until(data, size, &pos, end)) return start;
+        } else {
+            char quote = 0;
+            while (pos < size) {
+                char c = data[pos++];
+                if (quote) { if (c == quote) quote = 0; }
+                else if (c == '"' || c == '\'') quote = c;
+                else if (c == '>') break;
+            }
+            if (quote || data[pos-1] != '>') return start;
+        }
+    }
+    return pos;
+}
+
+static bool feed_xml(void* context, const uint8_t* data, size_t size) {
+    xml_stream_t* stream = context;
+    while (size) {
+        size_t n = sizeof(stream->bytes) - stream->used;
+        if (n > size) n = size;
+        memcpy(stream->bytes + stream->used, data, n);
+        stream->used += n;
+        data += n;
+        size -= n;
+        if (stream->used < sizeof(stream->bytes)) continue;
+        size_t consumed = complete_prefix(stream->bytes, stream->used);
+        if (!consumed || !parse_part(&stream->state, stream->bytes, consumed, stream->callback, stream->context))
+            return false;
+        // Open tags outlive their original decompression block.
+        for (unsigned i = 0; i < stream->state.depth; ++i) {
+            folio_xml_span_t* name = &stream->state.stack[i];
+            if (name->data != stream->names[i]) {
+                memcpy(stream->names[i], name->data, name->size);
+                name->data = stream->names[i];
+            }
+        }
+        stream->used -= consumed;
+        memmove(stream->bytes, stream->bytes + consumed, stream->used);
+    }
+    return true;
+}
+
+bool folio_xml_parse_member(const folio_zip_t* zip, const folio_zip_entry_t* entry,
+                            folio_xml_callback_t callback, void* context) {
+    xml_stream_t* stream = folio_epub_alloc(sizeof(*stream));
+    if (!stream) return false;
+    stream->state = (xml_state_t){0};
+    stream->callback = callback;
+    stream->context = context;
+    stream->used = 0;
+    bool okay = folio_zip_stream(zip, entry, feed_xml, stream) &&
+                parse_part(&stream->state, stream->bytes, stream->used, callback, context) &&
+                stream->state.depth == 0 && stream->state.roots == 1;
+    free(stream);
+    return okay;
 }

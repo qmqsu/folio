@@ -47,6 +47,10 @@ void folio_zip_close(folio_zip_t* zip);
 const folio_zip_entry_t* folio_zip_find(const folio_zip_t* zip, const char* name);
 uint8_t* folio_zip_read(const folio_zip_t* zip, const folio_zip_entry_t* entry,
                         size_t limit, size_t* size, char* error, size_t cap);
+/* Output is provisional until the size and CRC have both been verified. */
+typedef bool (*folio_zip_sink_t)(void* context, const uint8_t* data, size_t size);
+bool folio_zip_stream(const folio_zip_t* zip, const folio_zip_entry_t* entry,
+                      folio_zip_sink_t sink, void* context);
 
 /* Permit the optional line ending used by older EPUB builders. */
 bool folio_epub_valid_mime(const uint8_t* data, size_t size);

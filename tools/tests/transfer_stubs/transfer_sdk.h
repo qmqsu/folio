@@ -34,7 +34,7 @@ esp_err_t esp_wifi_set_bandwidth(int,int);
 #define WIFI_REASON_HANDSHAKE_TIMEOUT 204
 #define WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY 210
 #define WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD 211
-typedef struct{uint8_t reason;} wifi_event_sta_disconnected_t;
+typedef struct{uint8_t reason;int8_t rssi;} wifi_event_sta_disconnected_t;
 #define WIFI_IF_STA 0
 #define WIFI_IF_AP 1
 #define WIFI_STORAGE_RAM 1

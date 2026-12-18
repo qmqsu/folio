@@ -1033,9 +1033,16 @@ static bool load_resume_file(const char* path, const char* id, manifest_t* out) 
     if (cache_lstat(path, &st) || !ordinary_file(&st)) return false;
     FILE* f = fopen(path, "rb"); if (!f) return false;
     bool okay = false;
-    if ((uint64_t)st.st_size == sizeof(manifest_t)) {
+    // At exactly 512 or 4096 chapters a packed checkpoint is the same
+    // length as a full manifest. The magic, not its size, selects the layout.
+    uint32_t magic;
+    if (fread(&magic, sizeof(magic), 1, f) != 1 || fseek(f, 0, SEEK_SET)) {
+        fclose(f);
+        return false;
+    }
+    if (magic == MANIFEST_MAGIC && (uint64_t)st.st_size == sizeof(manifest_t)) {
         okay = fread(out, 1, sizeof(*out), f) == sizeof(*out) && !ferror(f);
-    } else if ((uint64_t)st.st_size == sizeof(legacy_manifest_t)) {
+    } else if (magic == MANIFEST_MAGIC && (uint64_t)st.st_size == sizeof(legacy_manifest_t)) {
         legacy_manifest_t* old = allocate(sizeof(*old));
         okay = old && fread(old, 1, sizeof(*old), f) == sizeof(*old) && !ferror(f) &&
                convert_legacy_manifest(old, out);
@@ -1071,25 +1078,35 @@ static bool checkpoint(folio_weread_cache_writer_t* w) {
     if (w->manifest.sequence == UINT32_MAX) return false;
     char path[PATH_CAP]; unsigned slot = w->resume_slot == 0 ? 1 : 0;
     if (!resume_path(path, w->manifest.book_id, slot) || !writable_path(path)) return false;
-    struct stat st; uint64_t add = cache_lstat(path, &st) == 0 ? 0 : resume_bytes(&w->manifest);
-    if (w->used_bytes + add > FOLIO_WEREAD_BOOK_BYTES) return false;
-    ++w->manifest.sequence; w->manifest.checksum = hash(&w->manifest, offsetof(manifest_t, checksum));
-    bool okay = write_resume(path, &w->manifest);
-    if (!okay) { --w->manifest.sequence; w->manifest.checksum = hash(&w->manifest, offsetof(manifest_t, checksum)); return false; }
-    w->used_bytes += add; w->resume_slot = (int)slot; return true;
+    struct stat st;
+    uint64_t old_size = cache_lstat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+    if (old_size > w->used_bytes) return false;
+    uint64_t used = w->used_bytes - old_size + resume_bytes(&w->manifest);
+    if (used > FOLIO_WEREAD_BOOK_BYTES) return false;
+    // write_resume hashes the compact records. Only publication needs the
+    // full manifest checksum, which includes all 4096 record slots.
+    ++w->manifest.sequence;
+    if (!write_resume(path, &w->manifest)) {
+        --w->manifest.sequence;
+        (void)usage(w->manifest.book_id, &w->used_bytes);
+        return false;
+    }
+    w->used_bytes = used; w->resume_slot = (int)slot; return true;
 }
-static manifest_t* load_resume(const char* id, int* slot) {
-    manifest_t* best = allocate(sizeof(manifest_t)); manifest_t* next = allocate(sizeof(manifest_t));
-    if (!best || !next) { free(best); free(next); return NULL; }
+// Reuse the empty writer as scratch. An allocation failure must never be
+// mistaken for a new book and trigger collection of the previous checkpoint.
+static bool load_resume(const char* id, int* slot, manifest_t* next, manifest_t** previous) {
+    manifest_t* best = allocate(sizeof(*best));
+    if (!best) return false;
     *slot = -1;
     for (unsigned i = 0; i < 2; ++i) {
         char path[PATH_CAP];
         if (resume_path(path, id, i) && load_resume_file(path, id, next) &&
             (*slot < 0 || next->sequence > best->sequence)) { memcpy(best, next, sizeof(*best)); *slot = (int)i; }
     }
-    free(next);
-    if (*slot < 0 && !load_published(id, best, false)) { free(best); return NULL; }
-    return best;
+    if (*slot < 0 && !load_published(id, best, false)) { free(best); best = NULL; }
+    *previous = best;
+    return true;
 }
 
 static const char* skip_byline_space(const char* p) {
@@ -1120,11 +1137,13 @@ folio_weread_cache_writer_t* folio_weread_cache_begin(const char* id, const char
     folio_weread_cache_writer_t* w = NULL; char dir[PATH_CAP];
     if (writer_active || !root_ready() || !book_dir(dir, id) || !directory(dir) || cancelled()) goto failed;
     w = allocate(sizeof(*w)); if (!w) goto failed;
-    w->resume_slot = -1; w->manifest.magic = MANIFEST_MAGIC; w->manifest.version = FORMAT;
+    manifest_t* old;
+    if (!load_resume(id, &w->resume_slot, &w->manifest, &old)) goto failed;
+    memset(&w->manifest, 0, sizeof(w->manifest));
+    w->manifest.magic = MANIFEST_MAGIC; w->manifest.version = FORMAT;
     w->manifest.count = (uint32_t)count; copy_text(w->manifest.book_id, 64, id);
     copy_text(w->manifest.title, 128, title);
-    int old_slot; manifest_t* old = load_resume(id, &old_slot);
-    if (old) { w->resume_slot = old_slot; w->manifest.sequence = old->sequence; }
+    if (old) w->manifest.sequence = old->sequence;
     // A partial shelf response must not erase an already known byline.
     author = skip_byline_space(author);
     copy_text(w->manifest.author, sizeof(w->manifest.author), !*author && old ? old->author : author);
@@ -1139,8 +1158,7 @@ folio_weread_cache_writer_t* folio_weread_cache_begin(const char* id, const char
         copy_text(w->manifest.records[i].chapter.title, 128, chapters[i].title);
     }
     free(old);
-    if (!usage(id, &w->used_bytes)) w->used_bytes = 0;
-    if (cancelled() || !collect(&w->manifest) || !checkpoint(w)) goto failed;
+    if (cancelled() || !collect(&w->manifest) || !usage(id, &w->used_bytes) || !checkpoint(w)) goto failed;
     writer_active = true; folio_storage_unlock(); return w;
 failed:
     free(w); folio_storage_unlock(); fail(error, cap, cancelled() ? "缓存操作已取消。" : "无法准备缓存，工作者正忙、空间不足或 TF 卡不可用。"); return NULL;
@@ -1173,7 +1191,7 @@ bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t ind
         const chapter_record_t* c = i == index ? &r : &w->manifest.records[i];
         total += c->source_size + (uint64_t)c->text_size * 2;
     }
-    /* collect() re-reads both published manifests (119 KB each) to decide what
+    /* collect() re-reads both published manifests to decide what
      * is unreferenced. Doing that for every chapter cost more than the chapter
      * itself; begin() and publish() still reclaim space. */
     if (total > FOLIO_WEREAD_BOOK_BYTES ||
@@ -1202,7 +1220,7 @@ bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t ind
     if (!checkpoint(w)) { w->manifest.records[index] = previous; goto io; }
     okay = true; goto done;
 io:
-    fail(error, cap, cancelled() ? "缓存操作已取消。" : "章节未提交：TF 卡写入失败、内容损坏或超过每书 32 MiB 缓存上限。");
+    fail(error, cap, cancelled() ? "缓存操作已取消。" : "章节未提交：TF 卡写入失败、内容损坏或超过每书 64 MiB 缓存上限。");
 done:
     folio_storage_unlock(); return okay;
 }
@@ -1454,7 +1472,7 @@ size_t folio_weread_cache_chapter_count(const char* path) {
     if (!folio_storage_lock(WAIT_MS)) return 0;
     manifest_t* m = open_manifest(path, NULL, 0, false); size_t count = 0;
     if (m) for (size_t i = 0; i < m->count; ++i)
-        if (m->records[i].key && m->records[i].text_size) ++count;
+        if (m->records[i].key) ++count;
     free(m); folio_storage_unlock(); return count;
 }
 uint32_t folio_weread_cache_complete_size(const char* path, const char* const* uids, size_t count) {
@@ -1482,7 +1500,7 @@ bool folio_weread_cache_presence(const char* path, const char* const* uids, size
     if (m) for (size_t i = 0; i < count; ++i) {
         if (!uids[i] || !id_valid(uids[i])) continue;
         for (size_t j = 0; j < m->count; ++j) if (!strcmp(uids[i], m->records[j].chapter.uid)) {
-            present[i] = m->records[j].key && m->records[j].text_size;
+            present[i] = m->records[j].key != 0;
             break;
         }
     }

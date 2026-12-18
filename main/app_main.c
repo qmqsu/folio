@@ -13,6 +13,9 @@
 #include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#ifdef ESP_PLATFORM
+#include "freertos/semphr.h"
+#endif
 #include "epdiy.h"
 #include "folio_activity.h"
 #include "folio_catalog.h"
@@ -147,6 +150,71 @@ static atomic_bool s_file_cancel;
 static bool s_ignore_until_release;
 static bool s_loading_shelf_cover;
 static cst836u_touch_t s_shelf_touch;
+// During a synchronous page refresh the sampler owns the touch controller.
+// The UI consumes only complete gestures after the sampler has stopped.
+typedef struct {
+    int16_t sx, sy, x, y;
+    bool held;
+} turn_gesture_t;
+typedef struct {
+    turn_gesture_t down, queue[12];
+    int64_t started;
+    unsigned count;
+    bool pressed, cancelled;
+} turn_input_t;
+static turn_input_t s_turn_input;
+
+static void sample_turn_touch(const cst836u_touch_t* touch, int64_t now) {
+    turn_input_t* in = &s_turn_input;
+    if (touch->touched) {
+        if (!in->pressed) {
+            in->started = now;
+            in->down.sx = touch->x;
+            in->down.sy = touch->y;
+            in->pressed = true;
+            in->cancelled = false;
+        }
+        if (touch->count != 1) in->cancelled = true;
+        in->down.x = touch->x;
+        in->down.y = touch->y;
+    } else if (in->pressed) {
+        in->pressed = false;
+        if (!in->cancelled && now - in->started < 8000000 &&
+            in->count < sizeof(in->queue) / sizeof(in->queue[0])) {
+            in->down.held = now - in->started >= 600000;
+            in->queue[in->count++] = in->down;
+        }
+    }
+}
+
+#ifdef ESP_PLATFORM
+static TaskHandle_t s_turn_sampler;
+static SemaphoreHandle_t s_turn_stopped;
+static atomic_bool s_turn_sampling;
+
+static void turn_sampler(void* unused) {
+    (void)unused;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (atomic_load(&s_turn_sampling)) {
+            cst836u_touch_t touch;
+            if (cst836u_read(s_hw.touch, &touch) == ESP_OK)
+                sample_turn_touch(&touch, esp_timer_get_time());
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        xSemaphoreGive(s_turn_stopped);
+    }
+}
+
+static void init_turn_sampler(void) {
+    if (!s_hw.touch_ready) return;
+    s_turn_stopped = xSemaphoreCreateBinary();
+    if (s_turn_stopped && xTaskCreate(turn_sampler, "turn_touch", 3072, NULL, 3, &s_turn_sampler) == pdPASS) return;
+    if (s_turn_stopped) vSemaphoreDelete(s_turn_stopped);
+    s_turn_sampler = NULL;
+    ESP_LOGW(TAG, "Page refresh touch capture unavailable");
+}
+#endif
 static esp_err_t read_ui_touch(cst836u_touch_t* touch) {
     if(!s_shelf_touch.touched)return cst836u_read(s_hw.touch,touch);
     *touch=s_shelf_touch;
@@ -367,6 +435,7 @@ static bool save_reader(void) {
     return false;
 }
 static void close_reader(void) {
+    s_turn_input = (turn_input_t){0};
     folio_page_turn_release();
     if (s_card_detaching || read_pico_sd_media_lost()) {
         folio_reader_discard(s_reader); s_reader=NULL;
@@ -684,7 +753,7 @@ static bool rescan_library(void) {
     }
     return s_card_ready && !folio_power_shutdown_pending();
 }
-static void turn_page(bool next) {
+static void advance_pages(bool next, unsigned count) {
     if (s_note_open) {
         note_tap(next ? width() * 3 / 4 : width() / 4, height() / 2);
         return;
@@ -705,6 +774,18 @@ static void turn_page(bool next) {
             show_view(VIEW_READING,false);activity_track(true,false);}
         return;
     }
+    // Keep every layout step and render just the final page of a burst.
+    for (unsigned i = 1; i < count && !folio_power_shutdown_pending() && !read_pico_sd_media_lost(); ++i) {
+        if (!folio_reader_turn(s_reader, next)) {
+            const char* error = folio_reader_error(s_reader);
+            if (error && *error) {
+                s_reader_save_due = esp_timer_get_time() + 3000000;
+                show_error(error, VIEW_READING);
+                return;
+            }
+            break;
+        }
+    }
     s_page_turn_pending = true;
     s_page_turn_next = next;
     show_view(VIEW_READING, false);
@@ -712,6 +793,26 @@ static void turn_page(bool next) {
     // Progress is persisted after the reader pauses; every exit path saves too.
     s_reader_save_due = esp_timer_get_time() + 3000000;
 }
+
+static void turn_pages(bool next, unsigned count) {
+#ifdef ESP_PLATFORM
+    bool capture = s_turn_sampler && s_hw.touch_ready && !s_note_open && !s_ignore_until_release;
+    if (capture) {
+        atomic_store(&s_turn_sampling, true);
+        xTaskNotifyGive(s_turn_sampler);
+    }
+#endif
+    advance_pages(next, count);
+#ifdef ESP_PLATFORM
+    if (capture) {
+        atomic_store(&s_turn_sampling, false);
+        xSemaphoreTake(s_turn_stopped, portMAX_DELAY);
+    }
+#endif
+    if (s_view != VIEW_READING || s_note_open) s_turn_input = (turn_input_t){0};
+}
+
+static void turn_page(bool next) { turn_pages(next, 1); }
 static void refresh_reader_save(void) {
     if (!s_reader_save_due || esp_timer_get_time() < s_reader_save_due) return;
     s_reader_save_due = 0;
@@ -902,6 +1003,7 @@ static void refresh_locked_time(void* context) {
     draw_lock(false);present(false);s_last_activity=idle;
 }
 static void suspend_device(bool shutdown) {
+    s_turn_input = (turn_input_t){0};
     if(s_card_detaching || (s_card_ready && read_pico_sd_media_lost())){(void)handle_card_lost();return;}
     if(!stop_transfer()){s_suspend_pending=true;s_suspend_power_off=shutdown;return;}
     s_suspend_pending=false;s_online_wifi_setup=false;
@@ -1303,6 +1405,68 @@ static void handle_tap(int x,int y) {
     }
 }
 static int key_at(int x,int y) {return y>=KEY_AREA_TOP && x>=0 && x<KEY_AREA_WIDTH?x/KEY_PITCH:-1;}
+
+// Resolve against the reading layout, never against a link on a later page.
+enum { TURN_PREVIOUS = -1, TURN_IGNORE, TURN_NEXT, TURN_MENU };
+static int queued_turn(turn_gesture_t g) {
+    int first = key_at(g.sx, g.sy), last = key_at(g.x, g.y);
+    if (first >= 0 || last >= 0) {
+        if (first != last) return TURN_IGNORE;
+        return first == 1 ? TURN_MENU : first == 2 ? TURN_NEXT : TURN_PREVIOUS;
+    }
+    int sx = g.sx, sy = g.sy, x = g.x, y = g.y;
+    screen_to_view(&sx, &sy);
+    screen_to_view(&x, &y);
+    if (x < 0 || x >= width() || y < 0 || y >= height()) return TURN_IGNORE;
+    if (abs(x-sx) >= 100 && abs(y-sy) < 80) return x < sx ? TURN_NEXT : TURN_PREVIOUS;
+    if (abs(x-sx) >= 36 || abs(y-sy) >= 36) return TURN_IGNORE;
+    if (g.held || (x >= width()/3 && x < 2*width()/3 && y >= height()/3 && y < 2*height()/3))
+        return TURN_MENU;
+    bool second = tap_layout_vertical(s_settings.tap_layout) ? y >= height()/2 : x >= width()/2;
+    return second == tap_next_second_half(s_settings.tap_layout) ? TURN_NEXT : TURN_PREVIOUS;
+}
+
+static bool consume_turn_input(int64_t now) {
+    turn_input_t* in = &s_turn_input;
+    if (!in->count && !in->pressed) return false;
+    if (s_view != VIEW_READING || !s_reader || s_note_open || s_ignore_until_release ||
+        s_suspend_pending || s_card_detaching || read_pico_sd_media_lost()) {
+        *in = (turn_input_t){0};
+        return false;
+    }
+    if (in->pressed) {
+        cst836u_touch_t touch;
+        if (now - in->started >= 8000000) {
+            in->pressed = false;
+            s_ignore_until_release = true;
+            return true;
+        }
+        if (cst836u_read(s_hw.touch, &touch) == ESP_OK) sample_turn_touch(&touch, now);
+    }
+    if (!in->count) return true;
+    int action = queued_turn(in->queue[0]);
+    if (action == TURN_MENU) {
+        s_ignore_until_release = in->pressed;
+        *in = (turn_input_t){0};
+        show_view(VIEW_TOOLS, true);
+        return true;
+    }
+    // Crossing the cover boundary needs its own refresh.
+    unsigned limit = s_reader_cover ? 1 : in->count;
+    if (action == TURN_PREVIOUS && !s_reader_cover) {
+        uint32_t page = folio_reader_page_number(s_reader);
+        if (page > 1 && limit >= page) limit = page - 1;
+    }
+    unsigned n = 1;
+    while (n < limit && queued_turn(in->queue[n]) == action) ++n;
+    in->count -= n;
+    memmove(in->queue, in->queue + n, in->count * sizeof(in->queue[0]));
+    if (action != TURN_IGNORE) {
+        activity_track(true, true);
+        turn_pages(action == TURN_NEXT, n);
+    }
+    return true;
+}
 static void handle_screen_press(int x,int y,bool held) {
     if(held && s_view==VIEW_READING &&
        hit((EpdRect){0,0,epd_height(),epd_width()},x,y)) {
@@ -1430,6 +1594,9 @@ void app_main(void) {
     epd_poweron(); epd_clear(); epd_poweroff();
     // load_card owns bounded, PMU-aware waiting and late probe completion.
     load_card(false, true);
+#ifdef ESP_PLATFORM
+    init_turn_sampler();
+#endif
     folio_debug_init();
     if(!folio_update_confirm_boot(s_hw.touch_ready && s_hw.pmu_ready && !s_first_present))
         ESP_LOGW(TAG,"OTA boot verification is still pending");
@@ -1466,7 +1633,8 @@ void app_main(void) {
         // A lost release sample would otherwise merge every later tap into one
         // press and block background refreshes and the idle lock.
         if (pressed && now - press_time > 8000000) pressed = false;
-        if (s_hw.touch_ready) {
+        if (s_hw.touch_ready && !consume_turn_input(esp_timer_get_time())) {
+            now = esp_timer_get_time();
             cst836u_touch_t touch = {0};
             if (read_ui_touch(&touch) == ESP_OK) {
                 if (s_ignore_until_release) {
@@ -1514,7 +1682,8 @@ void app_main(void) {
             next_activity_save=now+30000000;
             activity_record_book(); activity_flush(); (void)catalog_save();
         }
-        refresh_shake(pressed,esp_timer_get_time());
+        bool touching = pressed || s_turn_input.pressed || s_turn_input.count;
+        refresh_shake(touching,esp_timer_get_time());
         uint32_t utc;
         folio_utc_source_t source=folio_network_take_utc(&utc);
         if(source!=FOLIO_UTC_NONE) {
@@ -1522,9 +1691,9 @@ void app_main(void) {
             setup_time_received(saved);
             if(!saved)ESP_LOGW(TAG,"PMU time could not be saved");
         }
-        if(!pressed){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
+        if(!touching){refresh_reader_save();refresh_reader_pagination();refresh_home_clock();refresh_lock_preview();refresh_transfer_status();refresh_weread();refresh_setup();}
         if(!pressed && !s_ignore_until_release)refresh_library_covers();
-        if (idle_lock_due(pressed)) suspend_device(false);
+        if (idle_lock_due(touching)) suspend_device(false);
         read_pico_epd_service();
         // Short taps must be sampled down and up; slower polling loses them.
         vTaskDelay(pdMS_TO_TICKS(10));

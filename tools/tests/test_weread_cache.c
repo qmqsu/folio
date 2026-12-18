@@ -166,9 +166,17 @@ static void test_complete_toc(void) {
     write_chapter(w, 1, "words", FOLIO_WEREAD_TEXT);
     publish(w);
     assert(!folio_weread_cache_complete_size(path, ids, 3));
+    bool present[3];
+    assert(folio_weread_cache_chapter_count(path) == 2);
+    assert(folio_weread_cache_presence(path, ids, 3, present));
+    assert(present[0] && present[1] && !present[2]);
     write_chapter(w, 2, "last", FOLIO_WEREAD_TEXT);
     publish(w);
     assert(folio_weread_cache_complete_size(path, ids, 3) && !w->manifest.records[0].text_size);
+    assert(folio_weread_cache_chapter_count(path) == 3);
+    folio_epub_t readable;
+    assert(folio_weread_cache_prepare(path, &readable, error, sizeof(error)) && readable.chapter_count == 2);
+    free(readable.chapters);
     const char* reordered[] = {"20", "10", "30"};
     assert(!folio_weread_cache_complete_size(path, reordered, 3));
     folio_weread_cache_close(w);
@@ -347,10 +355,21 @@ static void test_revision_and_maximum_toc(void) {
         snprintf(many[i].uid, sizeof(many[i].uid), "uid%zu", i); snprintf(many[i].title, sizeof(many[i].title), "Chapter %zu", i);
     }
     w = folio_weread_cache_begin("max_toc", "Many", "", many, FOLIO_WEREAD_CHAPTER_LIMIT, error, sizeof(error)); assert(w);
-    write_chapter(w, FOLIO_WEREAD_CHAPTER_LIMIT - 1, "Last", FOLIO_WEREAD_TEXT); publish(w);
+    write_chapter(w, FOLIO_WEREAD_CHAPTER_LIMIT - 1, "Last", FOLIO_WEREAD_TEXT);
+    folio_weread_cache_close(w);
+    w = folio_weread_cache_begin("max_toc", "Many", "", many, FOLIO_WEREAD_CHAPTER_LIMIT, error, sizeof(error));
+    assert(w && folio_weread_cache_has_chapter(w, FOLIO_WEREAD_CHAPTER_LIMIT - 1));
+    publish(w);
     folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
     char expected[32]; snprintf(expected, sizeof(expected), "Chapter %zu", (size_t)FOLIO_WEREAD_CHAPTER_LIMIT - 1);
     assert(p.chapter_count == 1 && !strcmp(p.chapters[0].title, expected)); free(p.chapters);
+    folio_weread_cache_close(w);
+    w = folio_weread_cache_begin("old_size", "Many", "", many, 512, error, sizeof(error));
+    assert(w);
+    write_chapter(w, 256, "Halfway", FOLIO_WEREAD_TEXT);
+    folio_weread_cache_close(w);
+    w = folio_weread_cache_begin("old_size", "Many", "", many, 512, error, sizeof(error));
+    assert(w && folio_weread_cache_has_chapter(w, 256) && !folio_weread_cache_has_chapter(w, 257));
     folio_weread_cache_close(w); free(many);
 }
 /* An upgraded firmware must keep reading a version 1 manifest: chapter
