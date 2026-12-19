@@ -132,18 +132,11 @@ static bool fetch_media(std::string url,const Chapter& chapter,const char* targe
     }
     return false;
 }
-static bool install_illustration(const char* tmp,Illustration& image) {
-    unsigned char sig[8];File file=open_file(tmp,"rb");
-    if(!file || fread(sig,1,sizeof(sig),file.get())!=sizeof(sig))return false;
-    file.reset();
-    const char* ext=!memcmp(sig,"\x89PNG\r\n\x1a\n",8)?"png":sig[0]==0xff && sig[1]==0xd8?"jpg":nullptr;
+static bool install_illustration(folio_weread_cache_writer_t* writer, Illustration& image) {
+    image.saved = folio_weread_install_image(writer, image.key.c_str());
 #ifdef ESP_PLATFORM
-    if(!ext)ESP_LOGW("folio_wr_img","unsupported image signature %02x%02x%02x%02x key=%s",
-        sig[0],sig[1],sig[2],sig[3],image.key.c_str());
+    if (!image.saved) ESP_LOGW("folio_wr_img", "image validation or install failed key=%s", image.key.c_str());
 #endif
-    if(!ext)return false;
-    char name[32],path[256];snprintf(name,sizeof(name),"img-%s.%s",image.key.c_str(),ext);
-    image.saved=media_path(name,path) && rename(tmp,path)==0;
     return image.saved;
 }
 static bool tar_octal(const unsigned char* field,size_t size,uint32_t* result) {
@@ -184,7 +177,8 @@ static size_t suffix_match(const std::string& a, const std::string& b) {
     }
     return matched;
 }
-static void unpack_illustrations(const char* archive,const char* tmp,std::vector<Illustration>& images,size_t& room) {
+static void unpack_illustrations(folio_weread_cache_writer_t* writer, const char* archive, const char* tmp,
+                                 std::vector<Illustration>& images, size_t& room) {
     File tar=open_file(archive,"rb");if(!tar)return;
     struct stat st;if(fstat(fileno(tar.get()),&st) || st.st_size<=0 || (uint64_t)st.st_size>=room)return;
     struct Match { std::string path; size_t score=0; long offset=0; uint32_t size=0; };
@@ -231,7 +225,7 @@ static void unpack_illustrations(const char* archive,const char* tmp,std::vector
             left-=(uint32_t)n;
         }
         bool okay=!left && !fflush(f) && !fsync(fileno(f));if(fclose(f))okay=false;
-        if(okay && install_illustration(tmp,images[i]))room-=entry.size;
+        if(okay && install_illustration(writer,images[i]))room-=entry.size;
         else unlink(tmp);
     }
 }
@@ -242,16 +236,16 @@ static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
         return folio_weread_cache_mark_images(writer,index);
     }
     StorageLock lock;if(!lock.held)return false;
-    char tmp[256],tar[256];if(!media_path("image.part",tmp) || !media_path("images.tar.part",tar))return false;
+    char tmp[256],tar[256];if(!media_path(FOLIO_WEREAD_IMAGE_PART,tmp) || !media_path("images.tar.part",tar))return false;
     unlink(tmp);unlink(tar);
     const Chapter& chapter=chapters[index];
-    /* One directory scan per chapter instead of one per image. */
+    /* The cache reserves space for any unpublished text. */
     const size_t initial_room=folio_weread_cache_media_room(writer);
     size_t room=initial_room;
     if(!chapter.resource_tar.empty() &&
        fetch_media(chapter.resource_tar,chapter,tar,std::min<size_t>(room,16u*1024*1024))){
         // If the match table cannot fit, still try the individual resources.
-        try { unpack_illustrations(tar,tmp,images,room); }
+        try { unpack_illustrations(writer,tar,tmp,images,room); }
         catch (const std::bad_alloc&) {}
         unlink(tar);
     }
@@ -261,7 +255,7 @@ static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
         if(access_pause!=AccessPause::None || cancelled(nullptr)){okay=false;break;}
         size_t size=0;
         if(!fetch_media(media_url(image.url),chapter,tmp,std::min<size_t>(room,2u*1024*1024),&size) ||
-           !install_illustration(tmp,image)){unlink(tmp);okay=false;continue;}
+           !install_illustration(writer,image)){unlink(tmp);okay=false;continue;}
         room-=size;
     }
     folio_weread_cache_media_added(writer,initial_room-room);

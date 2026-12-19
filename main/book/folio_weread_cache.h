@@ -40,6 +40,10 @@ typedef struct {
 folio_weread_cache_writer_t* folio_weread_cache_begin(
     const char* book_id, const char* title, const char* author,
     const folio_weread_chapter_t* chapters, size_t count, char* error, size_t cap);
+/* Use the published chapter sources only. Leave the download journal,
+ * published body and reader offsets untouched. Close with cache_close. */
+folio_weread_cache_writer_t* folio_weread_cache_open_images(
+    const char* book_id, const char* const* uids, size_t count, char* error, size_t cap);
 bool folio_weread_cache_has_chapter(const folio_weread_cache_writer_t* writer, size_t index);
 typedef bool (*folio_wr_image_visitor_t)(void* context,const char* url,const char* key);
 /* Enumerate preferred image sources and refresh older presentation markers. */
@@ -49,6 +53,9 @@ bool folio_weread_cache_images(folio_weread_cache_writer_t* writer,size_t index,
  * chapters in case an image was lost or an older converter overlooked it. */
 bool folio_weread_cache_mark_images(folio_weread_cache_writer_t* writer,size_t index);
 bool folio_weread_image_file(const char* path,const char* key,char* file,size_t cap);
+/* Commit a completed download under its detected type. Caller holds the storage lock. */
+#define FOLIO_WEREAD_IMAGE_PART "image.part"
+bool folio_weread_install_image(folio_weread_cache_writer_t* writer, const char* key);
 size_t folio_weread_cache_media_room(folio_weread_cache_writer_t* writer);
 void folio_weread_cache_media_added(folio_weread_cache_writer_t* writer, size_t bytes);
 bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* writer, size_t index,

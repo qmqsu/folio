@@ -6,9 +6,9 @@ static void draw_transfer_qr(const char* value,EpdRect rect) {
     if(rect.height/(size+8)<scale)scale=rect.height/(size+8);
     if(scale<1)return;
     int left=rect.x+(rect.width-size*scale)/2,top=rect.y+(rect.height-size*scale)/2;
-    epd_fill_rect(rect,PAPER,fb());
+    folio_gfx_fill_rect(fb(), rect, PAPER);
     for(int y=0;y<size;++y)for(int x=0;x<size;++x)
-        if(qrcodegen_getModule(code,x,y))epd_fill_rect((EpdRect){left+x*scale,top+y*scale,scale,scale},INK,fb());
+        if(qrcodegen_getModule(code,x,y))folio_gfx_fill_rect(fb(), (EpdRect){left+x*scale,top+y*scale,scale,scale}, INK);
 }
 // Shared QWERTY keyboard: staggered 10/9/7 rows, Shift and Backspace,
 // then mode, space and clear. Drawing and hit-testing share these rectangles.
@@ -38,18 +38,18 @@ static void draw_keyboard(unsigned mode) {
     }
 }
 static void refresh_keyboard(unsigned mode) {
-    EpdRect r={24,640,636,404};epd_fill_rect(r,PAPER,fb());draw_keyboard(mode);present_region(r);
+    EpdRect r={24,640,636,404};folio_gfx_fill_rect(fb(), r, PAPER);draw_keyboard(mode);present_region(r);
 }
 static void draw_search_input(const char* query) {
-    EpdRect r={48,540,588,76};epd_fill_rect(r,PAPER,fb());panel(r);
+    EpdRect r={48,540,588,76};folio_gfx_fill_rect(fb(), r, PAPER);panel(r);
     label(68,baseline_for_center_y(30,*query?query:"输入关键词",578),616,30,*query?INK:MUTED,*query?query:"输入关键词");
 }
 static void draw_catalog(void) {
     page_header("书架","查找书籍","书名、作者、无声调拼音或首字母");
     const char* filters[]={"全部","最近","未读"};
-    for(unsigned i=0;i<3;++i)action((EpdRect){48+(int)i*200,252,188,72},filters[i],s_catalog_options.filter==i);
+    for(unsigned i=0;i<3;++i)choice((EpdRect){48+(int)i*200,252,188,72},filters[i],s_catalog_options.filter==i);
     const char* sorts[]={"最近阅读","书名","作者","加入时间"};
-    for(unsigned i=0;i<4;++i)action((EpdRect){48+(int)(i%2)*300,348+(int)(i/2)*84,288,72},sorts[i],s_catalog_options.sort==i);
+    for(unsigned i=0;i<4;++i)choice((EpdRect){48+(int)(i%2)*300,348+(int)(i/2)*84,288,72},sorts[i],s_catalog_options.sort==i);
     draw_search_input(s_search);
     draw_keyboard(s_search_keys);
     action(done_rect(),"显示结果",true);
@@ -84,7 +84,7 @@ static void draw_storage(void) {
     uint64_t cumulative=0;int left=72;
     for(unsigned i=0;i<5;++i) {
         cumulative+=amounts[i];int right=72+(sum?(int)(540*cumulative/sum):0);
-        if(right>left)epd_fill_rect((EpdRect){left,348,right-left,24},colors[i],fb());
+        if(right>left)folio_gfx_fill_rect(fb(), (EpdRect){left,348,right-left,24}, colors[i]);
         left=right;
         int y=444+(int)i*84;folio_gfx_fill_round_rect(fb(),(EpdRect){72,y+20,28,28},4,colors[i]);
         if(i==4)folio_gfx_round_rect(fb(),(EpdRect){72,y+20,28,28},4,RULE,1);
@@ -174,8 +174,8 @@ static void draw_transfer(void) {
         else snprintf(status,sizeof(status),"正在接收  %u%%",progress);
     } else snprintf(status,sizeof(status),"%s",s_transfer_status.completed?"文件已保存，可继续传输":"等待手机或电脑上传");
     label(48,608,400,26,INK,status);
-    epd_fill_rect((EpdRect){48,632,588,s_transfer_status.busy?8:2},RULE,fb());
-    if(s_transfer_status.busy && progress)epd_fill_rect((EpdRect){48,632,(int)(588*progress/100),8},INK,fb());
+    folio_gfx_fill_rect(fb(), (EpdRect){48,632,588,s_transfer_status.busy?8:2}, RULE);
+    if(s_transfer_status.busy && progress)folio_gfx_fill_rect(fb(), (EpdRect){48,632,(int)(588*progress/100),8}, INK);
     label(48,688,340,28,INK,"最近记录");right_label(636,688,22,MUTED,"最近5条 · 新记录在上");
     panel((EpdRect){48,708,588,368});
     unsigned count=s_transfer_status.recent_count;

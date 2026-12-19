@@ -1,8 +1,9 @@
 #include "folio_gfx.h"
 
-#include <ctype.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 // Compact, authored 5x7 fallback alphabet for recovery and font setup screens.
 // Reading text uses the user-selected TrueType font.
@@ -59,18 +60,21 @@ static const uint8_t* glyph_for(char ch) {
 void folio_gfx_text(uint8_t* fb, int x, int y, int scale, const char* text, uint8_t color) {
     if (fb == NULL || text == NULL || scale < 1 || scale > 8) return;
     int cursor = x;
+    int width = epd_rotated_display_width(), height = epd_rotated_display_height();
     for (const char* p = text; *p; ++p) {
+        if (y >= height) break;
         if (*p == '\n') {
             cursor = x;
             y += 9 * scale;
             continue;
         }
+        if (cursor >= width) continue;
         const uint8_t* glyph = glyph_for(*p);
         for (int row = 0; row < 7; ++row) {
             for (int col = 0; col < 5; ++col) {
                 if ((glyph[row] & (1u << (4 - col))) != 0) {
-                    epd_fill_rect((EpdRect){cursor + col * scale, y + row * scale, scale, scale},
-                                  color, fb);
+                    folio_gfx_fill_rect(fb, (EpdRect){cursor + col * scale, y + row * scale,
+                                                       scale, scale}, color);
                 }
             }
         }
@@ -79,13 +83,64 @@ void folio_gfx_text(uint8_t* fb, int x, int y, int scale, const char* text, uint
 }
 
 void folio_gfx_rule(uint8_t* fb, int x, int y, int width, uint8_t color) {
-    if (fb == NULL || width <= 0) return;
-    epd_fill_rect((EpdRect){x, y, width, 2}, color, fb);
+    folio_gfx_fill_rect(fb, (EpdRect){x, y, width, 2}, color);
 }
 
 void folio_gfx_outline(uint8_t* fb, EpdRect rect, uint8_t color) {
-    if (fb == NULL || rect.width <= 0 || rect.height <= 0) return;
-    epd_draw_rect(rect, color, fb);
+    folio_gfx_round_rect(fb, rect, 0, color, 1);
+}
+
+bool folio_gfx_blend_overlay(uint8_t* fb, const uint8_t* pixels, unsigned sw, unsigned sh,
+                             enum EpdRotation rotation) {
+    int w = epd_rotated_display_width(), h = epd_rotated_display_height();
+    if (!fb || !pixels || w <= 0 || h <= 0 || (unsigned)rotation > EPD_ROT_INVERTED_PORTRAIT)
+        return false;
+    bool resized = sw != (unsigned)w || sh != (unsigned)h;
+    if (resized && (sw != (unsigned)h || sh != (unsigned)w)) return false;
+
+    // After an orientation change, keep the whole design centered and upright.
+    int dw = w, dh = h;
+    if (resized) {
+        if (w > h) dw = (int)(sw * h / sh);
+        else dh = (int)(sh * w / sw);
+    }
+    if (!dw || !dh) return false;
+    int turn = rotation;
+#ifndef ESP_PLATFORM
+    // The preview framebuffer is byte-per-pixel in upright glass coordinates.
+    turn = (turn + 1) % 4;
+#endif
+    int origin = 0, dx = 1, dy = w;
+    switch (turn) {
+        case EPD_ROT_PORTRAIT: origin = h - 1; dx = h; dy = -1; break;
+        case EPD_ROT_INVERTED_LANDSCAPE: origin = w*h - 1; dx = -1; dy = -w; break;
+        case EPD_ROT_INVERTED_PORTRAIT: origin = (w - 1)*h; dx = -h; dy = 1; break;
+        default: break;
+    }
+    origin += (w - dw)/2 * dx + (h - dh)/2 * dy;
+    for (int y = 0; y < dh; ++y) {
+        const uint8_t* row = pixels + (size_t)(resized ? (unsigned)y * sh / dh : (unsigned)y) * sw;
+        int pos = origin + y * dy;
+        for (int x = 0; x < dw; ++x, pos += dx) {
+            uint8_t pixel = row[resized ? (unsigned)x * sw / dw : (unsigned)x];
+            unsigned alpha = pixel & 15;
+            if (!alpha) continue;
+#ifdef ESP_PLATFORM
+            uint8_t* pair = fb + pos / 2;
+            unsigned shift = (pos & 1) * 4;
+            unsigned paper = (*pair >> shift) & 15;
+#else
+            unsigned paper = fb[pos] >> 4;
+#endif
+            unsigned gray = ((pixel >> 4) * alpha + paper * (15 - alpha) + 7) / 15;
+#ifdef ESP_PLATFORM
+            *pair = (uint8_t)((*pair & ~(15u << shift)) | (gray << shift));
+#else
+            fb[pos] = (uint8_t)(gray * 17);
+#endif
+        }
+    }
+    return true;
 }
 
 static int round_radius(EpdRect rect, int radius) {
@@ -110,17 +165,54 @@ static int round_inset(int height, int radius, int row) {
     return low;
 }
 
-static void round_span(uint8_t* fb, int64_t left, int64_t right, int y, uint8_t color) {
-    int screen_width = epd_rotated_display_width();
+static void round_span(uint8_t* fb, int screen_width, int64_t left, int64_t right, int y, uint8_t color) {
     if (left < 0) left = 0;
     if (right > screen_width) right = screen_width;
-    for (int64_t x = left; x < right; ++x) epd_draw_pixel((int)x, y, color, fb);
+    if (left >= right) return;
+#ifdef ESP_PLATFORM
+    // EPDiy stores even x in the low nibble and odd x in the high nibble.
+    uint8_t* row = fb + (size_t)y * (screen_width / 2);
+    int start = (int)left, end = (int)right;
+    if (start & 1) {
+        row[start / 2] = (row[start / 2] & 0x0f) | (color & 0xf0);
+        ++start;
+    }
+    if (end & 1) {
+        row[end / 2] = (row[end / 2] & 0xf0) | (color >> 4);
+        --end;
+    }
+    if (start < end) memset(row + start / 2, (color >> 4) * 17, (end - start) / 2);
+#else
+    // The host UI preview uses a byte per pixel in logical coordinates.
+    for (int x = (int)left; x < (int)right; ++x) epd_draw_pixel(x, y, color, fb);
+#endif
 }
 
 static void round_rect_draw(uint8_t* fb, EpdRect rect, int radius, uint8_t color,
-                           int thickness, int fill) {
+                           int thickness, bool fill) {
     if (fb == NULL || rect.width <= 0 || rect.height <= 0 || (!fill && thickness <= 0)) return;
+    int screen_width = epd_rotated_display_width();
     int screen_height = epd_rotated_display_height();
+    if (rect.x >= screen_width || rect.y >= screen_height ||
+        rect.x <= -rect.width || rect.y <= -rect.height) return;
+#ifdef ESP_PLATFORM
+    // Rotate the whole shape once. Only visible rectangles reach this point,
+    // so the reflected origins fit in int even for INT_MAX dimensions.
+    int mirror_x = screen_width - rect.width - rect.x;
+    int mirror_y = screen_height - rect.height - rect.y;
+    switch (epd_get_rotation()) {
+        case EPD_ROT_LANDSCAPE: break;
+        case EPD_ROT_PORTRAIT:
+            rect = (EpdRect){mirror_y, rect.x, rect.height, rect.width}; break;
+        case EPD_ROT_INVERTED_LANDSCAPE:
+            rect = (EpdRect){mirror_x, mirror_y, rect.width, rect.height}; break;
+        case EPD_ROT_INVERTED_PORTRAIT:
+            rect = (EpdRect){rect.y, mirror_x, rect.height, rect.width}; break;
+        default: return;
+    }
+    screen_width = epd_width();
+    screen_height = epd_height();
+#endif
     int64_t top = rect.y, bottom = top + rect.height;
     if (top < 0) top = 0;
     if (bottom > screen_height) bottom = screen_height;
@@ -128,7 +220,7 @@ static void round_rect_draw(uint8_t* fb, EpdRect rect, int radius, uint8_t color
     radius = round_radius(rect, radius);
     int side = rect.width < rect.height ? rect.width : rect.height;
     // Compare before doubling so even INT_MAX thickness is harmless.
-    int has_inner = !fill && thickness <= (side - 1) / 2;
+    bool has_inner = !fill && thickness <= (side - 1) / 2;
     int inner_height = has_inner ? rect.height - 2 * thickness : 0;
     int inner_radius = has_inner && radius > thickness ? radius - thickness : 0;
     for (int64_t y = top; y < bottom; ++y) {
@@ -139,19 +231,23 @@ static void round_rect_draw(uint8_t* fb, EpdRect rect, int radius, uint8_t color
             int inner_inset = round_inset(inner_height, inner_radius, row - thickness);
             int64_t inner_left = (int64_t)rect.x + thickness + inner_inset;
             int64_t inner_right = (int64_t)rect.x + rect.width - thickness - inner_inset;
-            round_span(fb, left, inner_left < right ? inner_left : right, (int)y, color);
-            round_span(fb, inner_right > left ? inner_right : left, right, (int)y, color);
-        } else round_span(fb, left, right, (int)y, color);
+            round_span(fb, screen_width, left, inner_left < right ? inner_left : right, (int)y, color);
+            round_span(fb, screen_width, inner_right > left ? inner_right : left, right, (int)y, color);
+        } else round_span(fb, screen_width, left, right, (int)y, color);
     }
 }
 
+void folio_gfx_fill_rect(uint8_t* fb, EpdRect rect, uint8_t color) {
+    round_rect_draw(fb, rect, 0, color, 0, true);
+}
+
 void folio_gfx_fill_round_rect(uint8_t* fb, EpdRect rect, int radius, uint8_t color) {
-    round_rect_draw(fb, rect, radius, color, 0, 1);
+    round_rect_draw(fb, rect, radius, color, 0, true);
 }
 
 void folio_gfx_round_rect(uint8_t* fb, EpdRect rect, int radius,
                           uint8_t color, int thickness) {
-    round_rect_draw(fb, rect, radius, color, thickness, 0);
+    round_rect_draw(fb, rect, radius, color, thickness, false);
 }
 
 static void stroke_pixel(uint8_t* fb, int x, int y, uint8_t color, int thickness) {
@@ -172,6 +268,14 @@ void folio_gfx_line(uint8_t* fb, int x1, int y1, int x2, int y2,
     // UI coordinates are tiny. Reject nonsensical inputs before abs/arithmetic.
     if (x1 < -32768 || x1 > 32767 || x2 < -32768 || x2 > 32767 ||
         y1 < -32768 || y1 > 32767 || y2 < -32768 || y2 > 32767) return;
+    if (x1 == x2 || y1 == y2) {
+        // The union of the square pen footprints is a single rectangle.
+        int left = (x1 < x2 ? x1 : x2) - thickness / 2;
+        int top = (y1 < y2 ? y1 : y2) - thickness / 2;
+        folio_gfx_fill_rect(fb, (EpdRect){left, top, abs(x2 - x1) + thickness,
+                                          abs(y2 - y1) + thickness}, color);
+        return;
+    }
     int dx = abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
     int dy = -abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
     int error = dx + dy;
@@ -251,6 +355,12 @@ void folio_gfx_icon(uint8_t* fb, EpdRect rect, folio_icon_t icon, uint8_t color)
             break;
         case FOLIO_ICON_BOOKMARK:
             icon_path(&c, (icon_point_t[]){{6,4},{18,4},{18,21},{12,17},{6,21},{6,4}}, 6); break;
+        case FOLIO_ICON_BOOKMARK_ADD:
+        case FOLIO_ICON_BOOKMARK_REMOVE:
+            icon_path(&c, (icon_point_t[]){{5,3},{19,3},{19,21},{12,17},{5,21},{5,3}}, 6);
+            icon_line(&c, 8, 10, 16, 10);
+            if (icon == FOLIO_ICON_BOOKMARK_ADD) icon_line(&c, 12, 6, 12, 14);
+            break;
         case FOLIO_ICON_TYPE:
             icon_path(&c, (icon_point_t[]){{4,20},{10,4},{16,20}}, 3);
             icon_line(&c, 6, 14, 14, 14); icon_line(&c, 18, 11, 22, 11);
@@ -289,6 +399,12 @@ void folio_gfx_icon(uint8_t* fb, EpdRect rect, folio_icon_t icon, uint8_t color)
             icon_path(&c, (icon_point_t[]){{5,12},{8,10},{12,9},{16,10},{19,12}},5);
             icon_path(&c, (icon_point_t[]){{8,16},{10,14},{14,14},{16,16}},4);
             icon_line(&c,12,19,12,20); break;
+        case FOLIO_ICON_SYNC:
+            icon_line(&c, 3, 7, 21, 7);
+            icon_path(&c, (icon_point_t[]){{17,3},{21,7},{17,11}}, 3);
+            icon_line(&c, 21, 17, 3, 17);
+            icon_path(&c, (icon_point_t[]){{7,13},{3,17},{7,21}}, 3);
+            break;
         case FOLIO_ICON_COUNT: break;
     }
 }

@@ -74,5 +74,7 @@ def main():
         assert card.resolve().parent == folder and not downloaded.exists()
         card.rename(downloaded)
         subprocess.run([str(binary),str(folder),'--standalone'],check=True,timeout=60)
+        card.rename(folder/'standalone-card')
+        subprocess.run([str(binary),str(folder),'--repair'],check=True,timeout=60)
 
 if __name__=='__main__':main()

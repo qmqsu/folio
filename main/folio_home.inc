@@ -34,25 +34,6 @@ static void home_minutes(uint32_t seconds,char* text,size_t capacity) {
     else snprintf(text,capacity,"%lu",(unsigned long)(seconds/60));
 }
 
-static void home_title(int x,int baseline,int right,int size,int leading,const char* title) {
-    // Keep a full first line, then let label add an ellipsis to the last line.
-    // Book titles are bounded to 127 UTF-8 bytes by the history record.
-    (void)folio_font_set_size(s_font,size);
-    const char* cursor=title; const char* split=title; int used=0;
-    while(*cursor) {
-        const char* start=cursor; uint32_t cp=folio_utf8_next(&cursor);
-        int advance=folio_font_advance(s_font,cp,0);
-        if(cp=='\n' || used+advance>right-x) {split=start;break;}
-        used+=advance; split=cursor;
-    }
-    char first[128]; size_t count=(size_t)(split-title);
-    if(count>=sizeof(first))count=sizeof(first)-1;
-    memcpy(first,title,count); first[count]='\0';
-    label(x,baseline,right,size,INK,first);
-    if(*split=='\n')++split;
-    if(*split)label(x,baseline+leading,right,size,INK,split);
-}
-
 static int32_t home_epoch_day(uint32_t utc) {
     int64_t seconds=(int64_t)utc+(int64_t)s_settings.timezone_minutes*60;
     return (int32_t)(seconds>=0?seconds/86400:(seconds-86399)/86400);
@@ -66,16 +47,9 @@ static void home_day_label(int32_t day,char* text,size_t capacity) {
     else snprintf(text,capacity,"-");
 }
 
-static const char* home_book_format(const folio_recent_book_t* book) {
-    const char* ext=strrchr(book->path,'.');
-    return ext && !strcasecmp(ext,".pdf") ? "PDF" : ext && strcasecmp(ext,".epub")==0?"EPUB":"TXT";
-}
-
 static bool home_book_available(const folio_recent_book_t* book) {
-    if(!book || !s_books) return false;
-    for(size_t i=0;i<s_book_count;++i)
-        if(strcmp(s_books[i].path,book->path)==0) return true;
-    return false;
+    folio_book_t downloaded;
+    return book && resolve_recent(book->path, &downloaded) != NULL;
 }
 
 static void home_metric(int x,int right,const char* caption,const char* value) {
@@ -98,7 +72,8 @@ static void home_heatmap(int32_t today) {
         uint8_t shade=!seconds?PAPER:seconds<15*60?0xB0:seconds<30*60?0x60:INK;
         EpdRect cell=home_heat_cell(i);
         folio_gfx_fill_round_rect(fb(),cell,4,shade);
-        if(!seconds)folio_gfx_round_rect(fb(),cell,4,RULE,1);
+        if (i == 27) folio_gfx_round_rect(fb(),cell,4,INK,3);
+        else if(!seconds)folio_gfx_round_rect(fb(),cell,4,RULE,1);
     }
 }
 
@@ -122,24 +97,31 @@ static void home_bars(int32_t today) {
     }
 }
 
-static void home_continue(void) {
+static void home_continue(bool available) {
     panel(home_continue_rect());
     const folio_recent_book_t* book=folio_activity_recent(s_activity,0);
     if(book) {
-        cover((EpdRect){72,176,168,240},book->path,book->title,home_book_format(book),false);
-        label(264,204,612,24,MUTED,"继续阅读");
-        home_title(264,262,612,38,48,book->title);
+        EpdRect thumb = {72,176,168,240};
+        if (!available || !folio_cover_draw(book->path,fb(),thumb))
+            cover_placeholder(thumb,book->title,book_format(book->path),true);
+        icon((EpdRect){264,182,30,30},FOLIO_ICON_BOOK,MUTED);
+        label(306,206,560,26,MUTED,available ? "继续阅读" : "上次阅读");
+        icon((EpdRect){580,181,32,32},FOLIO_ICON_CHEVRON_RIGHT,INK);
+        book_title((EpdRect){264,224,348,120},42,book->title,false);
         char progress[64];
-        if(!home_book_available(book)) snprintf(progress,sizeof(progress),"文件缺失 · 记录保留");
-        else if(book->page) snprintf(progress,sizeof(progress),"第 %lu 页  ·  %lu%%",
-                               (unsigned long)book->page,(unsigned long)book->percent);
-        else snprintf(progress,sizeof(progress),"从上次停下的地方继续");
-        label(264,352,612,24,MUTED,progress);
-        rule_at(264,374,348,RULE);
-        unsigned percent=book->percent>100?100:book->percent;
-        if(percent) epd_fill_rect((EpdRect){264,373,(int)(348*percent/100),3},INK,fb());
-        label(264,baseline_for_center_y(30,"接着读",400),564,30,INK,"接着读");
-        icon((EpdRect){580,386,28,28},FOLIO_ICON_CHEVRON_RIGHT,INK);
+        if (available && book->page) {
+            unsigned percent = book->percent > 100 ? 100 : book->percent;
+            snprintf(progress,sizeof(progress),"第 %lu 页",(unsigned long)book->page);
+            label(264,382,520,26,MUTED,progress);
+            snprintf(progress,sizeof(progress),"%u%%",percent);
+            right_label(612,382,26,INK,progress);
+            EpdRect bar = {264,402,348,6};
+            folio_gfx_fill_round_rect(fb(),bar,3,0xC0);
+            bar.width = (int)(348 * percent / 100);
+            if (bar.width) folio_gfx_fill_round_rect(fb(),bar,3,INK);
+        } else {
+            label(264,394,612,26,MUTED,available ? "从上次停下的地方继续" : "文件缺失 · 记录保留");
+        }
     } else {
         icon((EpdRect){72,184,64,64},FOLIO_ICON_BOOK,INK);
         label(72,300,612,42,INK,"从第一本书开始");
@@ -149,7 +131,7 @@ static void home_continue(void) {
     }
 }
 
-static void home_recents(void) {
+static void home_recents(bool first_available) {
     size_t count=folio_activity_recent_count(s_activity);
     if(count>FOLIO_RECENT_LIMIT) count=FOLIO_RECENT_LIMIT;
     panel((EpdRect){48,732,588,372});
@@ -158,16 +140,25 @@ static void home_recents(void) {
         const folio_recent_book_t* book=folio_activity_recent(s_activity,i);
         if(!book) break;
         EpdRect card=home_recent_rect(i);
-        bool available=home_book_available(book);
-        cover((EpdRect){card.x,card.y+6,56,84},book->path,book->title,home_book_format(book),false);
-        label(152,baseline_for_center_y(32,book->title,card.y+30),560,32,available?INK:MUTED,book->title);
+        bool available = i == 0 ? first_available : home_book_available(book);
+        EpdRect thumb = {card.x,card.y+6,56,84};
+        // The first cover was just checked in home_continue().
+        bool drawn = available && (i == 0
+            ? folio_cover_draw_cached(book->path,fb(),thumb) == FOLIO_COVER_DRAWN
+            : folio_cover_draw(book->path,fb(),thumb));
+        const char* format = book_format(book->path);
+        if (!drawn) cover_placeholder(thumb,book->title,format,true);
+        label(152,baseline_for_center_y(32,book->title,card.y+30),520,32,available?INK:MUTED,book->title);
         char progress[64];
         if(!available)snprintf(progress,sizeof(progress),"文件缺失 · 记录保留");
-        else if(book->page)snprintf(progress,sizeof(progress),"第 %lu 页  ·  %lu%%",
-                                   (unsigned long)book->page,(unsigned long)book->percent);
-        else snprintf(progress,sizeof(progress),"%s",home_book_format(book));
+        else if(book->page)snprintf(progress,sizeof(progress),"%s  ·  第 %lu 页",format,
+                                   (unsigned long)book->page);
+        else snprintf(progress,sizeof(progress),"%s",format);
         label(152,baseline_for_center_y(24,progress,card.y+66),560,24,MUTED,progress);
-        icon((EpdRect){card.x+card.width-24,card.y+36,24,24},FOLIO_ICON_CHEVRON_RIGHT,available?INK:MUTED);
+        if (available && book->page) {
+            snprintf(progress,sizeof(progress),"%lu%%",(unsigned long)book->percent);
+            right_label(612,baseline_for_center_y(26,progress,card.y+48),26,MUTED,progress);
+        } else icon((EpdRect){584,card.y+34,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
         if(i+1<count)rule_at(152,card.y+98,460,RULE);
     }
     if(!count) {
@@ -178,10 +169,12 @@ static void home_recents(void) {
     }
 }
 
-static void draw_home(void) {
-    epd_hl_set_all_white(&s_hw.hl);
+static int32_t s_home_day;
+static bool s_home_save_warning;
+
+static bool draw_home_header(uint32_t utc) {
     label(48,baseline_for_center_y(52,"页间 Folio",80),388,52,INK,"页间 Folio");
-    struct tm local; uint32_t utc=folio_power_unix_time();
+    struct tm local;
     s_home_clock_minute=utc/60;
     bool dated=utc!=0 && folio_power_datetime(&local,s_settings.timezone_minutes);
     char date[72],clock[24];
@@ -204,7 +197,17 @@ static void draw_home(void) {
     s_home_status_checked=esp_timer_get_time();
     snprintf(battery_label,sizeof(battery_label),"电量 %s",battery);
     label(48,126,300,24,MUTED,battery_label);
-    home_continue();
+    return dated;
+}
+
+static void draw_home(void) {
+    epd_hl_set_all_white(&s_hw.hl);
+    uint32_t utc = folio_power_unix_time();
+    bool dated = draw_home_header(utc);
+    s_home_day = dated ? home_epoch_day(utc) : INT32_MIN;
+    s_home_save_warning = s_activity_save_failed;
+    bool first_available = home_book_available(folio_activity_recent(s_activity,0));
+    home_continue(first_available);
     panel((EpdRect){48,460,588,252});
     label(72,500,352,30,INK,"阅读时长");
     right_label(612,500,22,MUTED,s_settings.home_chart?"近7天 · 分钟":"近28天");
@@ -219,6 +222,7 @@ static void draw_home(void) {
         s_activity_load_failed && records?"累计（已恢复）":
         folio_activity_undated_seconds(s_activity)?"累计（含未分日）":"累计阅读";
     home_metric(72,326,"今日阅读",today); home_metric(356,612,total_caption,total);
+    folio_gfx_fill_rect(fb(), (EpdRect){340,518,1,62}, RULE);
     if(!records) {
         centered(342,634,540,28,INK,"阅读记录暂不可用");
         centered(342,678,540,24,MUTED,"请检查 TF 卡后重新扫描书架");
@@ -228,7 +232,25 @@ static void draw_home(void) {
         centered(342,690,540,24,MUTED,"校准日期后，可按天查看阅读统计");
     } else if(s_settings.home_chart) home_bars(home_epoch_day(utc));
     else home_heatmap(home_epoch_day(utc));
-    home_recents(); draw_root_nav(VIEW_HOME);
+    home_recents(first_available); draw_root_nav(VIEW_HOME);
+}
+
+// Same-day ticks must not read covers or rebuild the history and charts.
+static void refresh_home_header(void) {
+    uint32_t utc = folio_power_unix_time();
+    int32_t day = utc ? home_epoch_day(utc) : INT32_MIN;
+    if (day != s_home_day || s_home_save_warning != s_activity_save_failed || s_first_present) {
+        show_view(VIEW_HOME, false);
+        return;
+    }
+    EpdRect header = {0, 0, width(), 148};
+    folio_gfx_fill_rect(fb(), header, PAPER);
+    if (draw_home_header(utc) != (s_home_day != INT32_MIN)) {
+        show_view(VIEW_HOME, false);
+        return;
+    }
+    present_frame_area(false, false, &header);
+    (void)folio_font_set_size(s_font, s_settings.font_size);
 }
 
 static void draw_home_settings(void) {
@@ -236,16 +258,17 @@ static void draw_home_settings(void) {
     settings_tabs();
     label(48,384,636,26,MUTED,"首页阅读统计");
     const char* charts[]={"热力图","条形图"};
-    for(unsigned i=0;i<2;++i)action((EpdRect){48+(int)i*300,400,288,96},charts[i],s_settings.home_chart==i);
+    for(unsigned i=0;i<2;++i)choice((EpdRect){48+(int)i*300,400,288,96},charts[i],s_settings.home_chart==i);
     label(48,560,636,26,MUTED,"锁屏显示");label(48,736,636,26,MUTED,"关机显示");
-    const char* lock_styles[]={"书籍封面","阅读正文","时间显示"};
+    const char* lock_styles[]={"书籍封面","透明书封","时间显示"};
     const char* off_styles[]={"书籍封面","阅读正文","图片壁纸"};
     for(unsigned i=0;i<3;++i){
-        action((EpdRect){48+(int)i*200,576,188,96},lock_styles[i],FOLIO_LOCK_STYLE(&s_settings)==i);
-        action((EpdRect){48+(int)i*200,752,188,96},off_styles[i],FOLIO_OFF_STYLE(&s_settings)==i);
+        choice((EpdRect){48+(int)i*200,576,188,96},lock_styles[i],FOLIO_LOCK_STYLE(&s_settings)==i);
+        choice((EpdRect){48+(int)i*200,752,188,96},off_styles[i],FOLIO_OFF_STYLE(&s_settings)==i);
     }
-    action((EpdRect){48,864,588,96},"选择关机壁纸",false);
+    action((EpdRect){48,864,282,96},"选择透明书封",false);
+    action((EpdRect){354,864,282,96},"选择关机壁纸",false);
     action((EpdRect){48,976,282,96},"预览锁屏",false);action((EpdRect){354,976,282,96},"预览关机",false);
-    centered_in((EpdRect){48,1088,588,64},24,MUTED,"锁屏时间按分钟更新 · 关机保留静态画面");
+    centered_in((EpdRect){48,1088,588,64},24,MUTED,FOLIO_LOCK_STYLE(&s_settings)==1 ?
+                "透明 PNG 叠在正文上，未选图时保留正文" : "锁屏时间按分钟更新 · 关机保留静态画面");
 }
-

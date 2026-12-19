@@ -27,6 +27,26 @@ void esp_sntp_init(void){++ntp_starts;}
 void esp_sntp_stop(void){++ntp_stops;}
 
 static int fail_http_stop,fail_wifi_stop,fail_wifi_deinit,fail_unregister,fail_loop_delete,fail_set_clock,fail_connect;
+static bool fail_http_task,fail_route,defer_stop;
+static bool fail_scan_start,fail_scan_read;
+static unsigned scan_index,scan_clears;
+static void (*deferred_stop)(void*);
+static unsigned stop_tasks,delay_ticks;
+int xTaskCreate(void (*entry)(void*),const char* name,unsigned stack,void* arg,unsigned priority,TaskHandle_t* handle) {
+    assert(entry && name && stack && !arg && priority && !handle && !deferred_stop);
+    if(fail_http_task)return 0;
+    ++stop_tasks;
+    if(defer_stop)deferred_stop=entry;
+    else entry(arg);
+    return pdPASS;
+}
+void vTaskDelay(unsigned ticks){delay_ticks+=ticks;}
+void vTaskDelete(TaskHandle_t task){assert(!task);}
+static void finish_pending_stop(void) {
+    assert(deferred_stop);
+    deferred_stop(NULL);
+    deferred_stop=NULL;
+}
 static time_t test_utc;
 static int64_t test_monotonic=1000000;
 static uint32_t test_rtc;
@@ -48,12 +68,18 @@ static char response_status[64];
 static const char* request_token;
 static const char* request_origin;
 static const char* request_host;
-static char response_body[16384],last_list_path[256];
+static char response_body[TRANSFER_PAGE_BYTES + 1],last_list_path[256];
+static const char* request_encoding;
+static bool response_gzip, response_csp;
 static size_t response_used;
 static unsigned session_routes;
 static uint8_t persisted_profiles[1024],pending_profiles[1024];
 static size_t persisted_profile_size,pending_profile_size;
-static bool fail_nvs_commit,validation_ok;
+static uint8_t persisted_sta[128],pending_sta[128];
+static size_t persisted_sta_size,pending_sta_size;
+static size_t max_blob_size = sizeof(persisted_profiles);
+static bool fail_nvs_read,fail_sta_read,fail_nvs_commit,drop_nvs_write,validation_ok;
+static unsigned nvs_reads;
 bool folio_transfer_saved_only(const char* path,folio_upload_kind_t kind){(void)path;return folio_upload_saved_only(kind);}
 
 static int fake_settimeofday(const struct timeval* value,const void* zone){(void)zone;++set_clock_calls;if(fail_set_clock)return -1;test_utc=value->tv_sec;return 0;}
@@ -88,26 +114,99 @@ int64_t esp_timer_get_time(void){return test_monotonic;}
 void bootloader_random_enable(void){assert(!driver_started);entropy=true;}
 void bootloader_random_disable(void){entropy=false;}
 esp_err_t nvs_flash_init(void){return ESP_OK;}
-esp_err_t nvs_open(const char* n,int mode,nvs_handle_t* out){(void)n;*out=1;if(mode==NVS_READWRITE){memcpy(pending_profiles,persisted_profiles,sizeof(pending_profiles));pending_profile_size=persisted_profile_size;}return ESP_OK;}
-esp_err_t nvs_get_blob(nvs_handle_t h,const char* n,void* p,size_t* len){(void)h;if(strcmp(n,"profiles")||!persisted_profile_size)return ESP_ERR_NVS_NOT_FOUND;if(*len<persisted_profile_size)return ESP_FAIL;memcpy(p,persisted_profiles,persisted_profile_size);*len=persisted_profile_size;return ESP_OK;}
-esp_err_t nvs_set_blob(nvs_handle_t h,const char* n,const void* p,size_t len){(void)h;assert(!strcmp(n,"profiles") && len<=sizeof(pending_profiles));memcpy(pending_profiles,p,len);pending_profile_size=len;++nvs_writes;return ESP_OK;}
-esp_err_t nvs_commit(nvs_handle_t h){(void)h;if(fail_nvs_commit)return ESP_FAIL;memcpy(persisted_profiles,pending_profiles,sizeof(persisted_profiles));persisted_profile_size=pending_profile_size;return ESP_OK;}
-esp_err_t nvs_erase_key(nvs_handle_t h,const char* n){(void)h;if(strcmp(n,"profiles"))return ESP_ERR_NVS_NOT_FOUND;pending_profile_size=0;return ESP_OK;}
+esp_err_t nvs_open(const char* name,int mode,nvs_handle_t* out) {
+    assert(!strcmp(name,"folio_wifi"));
+    *out=1;
+    if(mode==NVS_READWRITE) {
+        memcpy(pending_profiles,persisted_profiles,sizeof(pending_profiles));
+        pending_profile_size=persisted_profile_size;
+        memcpy(pending_sta,persisted_sta,sizeof(pending_sta));
+        pending_sta_size=persisted_sta_size;
+    }
+    return ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t h,const char* key,void* data,size_t* len) {
+    (void)h;
+    ++nvs_reads;
+    if(fail_nvs_read)return ESP_FAIL;
+    bool single=!strcmp(key,"sta");
+    assert(single || !strcmp(key,"profiles"));
+    if(single && fail_sta_read)return ESP_ERR_NVS_INVALID_LENGTH;
+    size_t size=single?persisted_sta_size:persisted_profile_size;
+    if(!size)return ESP_ERR_NVS_NOT_FOUND;
+    size_t capacity=*len;
+    *len=size;
+    if(!data)return ESP_OK;
+    if(capacity<size)return ESP_ERR_NVS_INVALID_LENGTH;
+    memcpy(data,single?persisted_sta:persisted_profiles,size);
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h,const char* key,const void* data,size_t len) {
+    (void)h;
+    bool single=!strcmp(key,"sta");
+    assert(single || !strcmp(key,"profiles"));
+    assert(len==(single?sizeof(credentials_t):sizeof(wifi_profiles_t)));
+    if(len>max_blob_size)return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+    memcpy(single?pending_sta:pending_profiles,data,len);
+    if(single)pending_sta_size=len;
+    else pending_profile_size=len;
+    ++nvs_writes;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h) {
+    (void)h;
+    if(fail_nvs_commit)return ESP_FAIL;
+    if(drop_nvs_write)return ESP_OK;
+    memcpy(persisted_profiles,pending_profiles,sizeof(persisted_profiles));
+    persisted_profile_size=pending_profile_size;
+    memcpy(persisted_sta,pending_sta,sizeof(persisted_sta));
+    persisted_sta_size=pending_sta_size;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h,const char* key) {
+    (void)h;
+    bool single=!strcmp(key,"sta");
+    assert(single || !strcmp(key,"profiles"));
+    size_t* size=single?&pending_sta_size:&pending_profile_size;
+    if(!*size)return ESP_ERR_NVS_NOT_FOUND;
+    *size=0;
+    return ESP_OK;
+}
 void nvs_close(nvs_handle_t h){(void)h;}
 esp_err_t httpd_start(httpd_handle_t* out,const httpd_config_t* c){assert(c->max_req_hdr_len>=2048 && c->recv_wait_timeout==1 && c->send_wait_timeout==1);++http_start_calls;*out=(void*)3;return ESP_OK;}
 esp_err_t httpd_stop(httpd_handle_t h){assert(h==(void*)3);++http_stop_calls;return fail_http_stop?ESP_FAIL:ESP_OK;}
-esp_err_t httpd_register_uri_handler(httpd_handle_t h,const httpd_uri_t* r){assert(h&&r->handler);assert(strcmp(r->uri,"/api/login"));if(!strcmp(r->uri,"/api/session")){assert(r->method==HTTP_GET && r->handler==session_handler);++session_routes;}return ESP_OK;}
-esp_err_t httpd_resp_set_hdr(httpd_req_t* r,const char* a,const char* b){(void)r;(void)b;assert(strncmp(a,"Access-Control-",15));return ESP_OK;}
+esp_err_t httpd_register_uri_handler(httpd_handle_t h,const httpd_uri_t* r){assert(h&&r->handler);assert(strcmp(r->uri,"/api/login"));if(!strcmp(r->uri,"/api/session")){assert(r->method==HTTP_GET && r->handler==session_handler);++session_routes;}return fail_route?ESP_FAIL:ESP_OK;}
+esp_err_t httpd_resp_set_hdr(httpd_req_t* r,const char* a,const char* b){
+    (void)r;
+    assert(strncmp(a,"Access-Control-",15));
+    if(!strcmp(a,"Content-Encoding")) {assert(!strcmp(b,"gzip"));response_gzip=true;}
+    if(!strcmp(a,"Content-Security-Policy")) response_csp=strstr(b,"frame-ancestors 'none'")!=NULL;
+    return ESP_OK;
+}
 esp_err_t httpd_resp_set_status(httpd_req_t* r,const char* value){(void)r;snprintf(response_status,sizeof(response_status),"%s",value);return ESP_OK;}
 esp_err_t httpd_resp_set_type(httpd_req_t* r,const char* t){(void)r;(void)t;return ESP_OK;}
 esp_err_t httpd_resp_send_chunk(httpd_req_t* r,const char* p,ssize_t n){(void)r;if(!p)return ESP_OK;if(n==HTTPD_RESP_USE_STRLEN)n=(ssize_t)strlen(p);assert(response_used+(size_t)n<sizeof(response_body));memcpy(response_body+response_used,p,(size_t)n);response_used+=(size_t)n;response_body[response_used]=0;return ESP_OK;}
 esp_err_t httpd_resp_send(httpd_req_t* r,const char* p,ssize_t n){response_used=0;return httpd_resp_send_chunk(r,p,n);}
 size_t httpd_req_get_hdr_value_len(httpd_req_t* r,const char* name){(void)r;return !strcmp(name,"X-Folio-Token")?strlen(request_token?request_token:s_token):!strcmp(name,"Origin")&&request_origin?strlen(request_origin):!strcmp(name,"X-Folio-Directory")&&request_directory?strlen(request_directory):0;}
-esp_err_t httpd_req_get_hdr_value_str(httpd_req_t* r,const char* name,char* out,size_t cap){(void)r;const char* value=!strcmp(name,"Host")?(request_host?request_host:"192.168.4.1"):!strcmp(name,"X-Folio-Token")?(request_token?request_token:s_token):!strcmp(name,"Origin")?request_origin:!strcmp(name,"X-Folio-Name")?request_name:!strcmp(name,"X-Folio-Directory")?request_directory:NULL;if(!value||strlen(value)>=cap)return ESP_FAIL;snprintf(out,cap,"%s",value);return ESP_OK;}
+esp_err_t httpd_req_get_hdr_value_str(httpd_req_t* r,const char* name,char* out,size_t cap){(void)r;const char* value=!strcmp(name,"Accept-Encoding")?request_encoding:!strcmp(name,"Host")?(request_host?request_host:"192.168.4.1"):!strcmp(name,"X-Folio-Token")?(request_token?request_token:s_token):!strcmp(name,"Origin")?request_origin:!strcmp(name,"X-Folio-Name")?request_name:!strcmp(name,"X-Folio-Directory")?request_directory:NULL;if(!value||strlen(value)>=cap)return ESP_FAIL;snprintf(out,cap,"%s",value);return ESP_OK;}
 esp_err_t httpd_req_get_url_query_str(httpd_req_t* r,char* out,size_t cap){(void)r;if(!request_query||strlen(request_query)>=cap)return ESP_FAIL;snprintf(out,cap,"%s",request_query);return ESP_OK;}
 esp_err_t httpd_query_key_value(const char* form,const char* key,char* out,size_t cap){size_t n=strlen(key);while(*form){if(!strncmp(form,key,n)&&form[n]=='='){form+=n+1;size_t len=strcspn(form,"&");if(len>=cap)return ESP_FAIL;memcpy(out,form,len);out[len]=0;return ESP_OK;}const char* next=strchr(form,'&');if(!next)break;form=next+1;}return ESP_FAIL;}
 static size_t receive_limit;
-int httpd_req_recv(httpd_req_t* r,char* out,size_t cap){(void)r;++receive_calls;if(stop_on_receive){atomic_store(&s_stopping,true);return HTTPD_SOCK_ERR_TIMEOUT;}if(receive_timeouts){--receive_timeouts;return HTTPD_SOCK_ERR_TIMEOUT;}if(!request_body)return 0;size_t n=strlen(request_body);if(n>cap)n=cap;if(receive_limit && n>receive_limit)n=receive_limit;memcpy(out,request_body,n);request_body+=n;return (int)n;}
+static int64_t receive_interval;
+int httpd_req_recv(httpd_req_t* r,char* out,size_t cap) {
+    (void)r;
+    ++receive_calls;
+    test_monotonic += receive_interval;
+    if(stop_on_receive){atomic_store(&s_stopping,true);return HTTPD_SOCK_ERR_TIMEOUT;}
+    if(receive_timeouts){--receive_timeouts;return HTTPD_SOCK_ERR_TIMEOUT;}
+    if(!request_body)return 0;
+    size_t n=strlen(request_body);
+    if(n>cap)n=cap;
+    if(receive_limit && n>receive_limit)n=receive_limit;
+    memcpy(out,request_body,n);
+    request_body+=n;
+    return (int)n;
+}
 bool folio_storage_lock(uint32_t ms){(void)ms;return true;}
 void folio_storage_unlock(void){}
 bool folio_storage_validate_parent(const char* p,char* error,size_t cap){(void)p;(void)error;(void)cap;return true;}
@@ -116,6 +215,221 @@ bool folio_storage_preview_delete(const char* p,folio_storage_preview_t* preview
 bool folio_storage_commit_delete(const folio_storage_preview_t* p,char* e,size_t cap){(void)p;(void)e;(void)cap;return true;}
 void folio_storage_cancel_delete(void){}
 bool folio_transfer_validate(const char* p,folio_upload_kind_t k,char* e,size_t cap){snprintf(last_validation_path,sizeof(last_validation_path),"%s",p);(void)k;(void)e;(void)cap;return validation_ok;}
+
+static void check_wifi_profile_recovery(void) {
+    char error[160],password[65];
+    credentials_t selected;
+    wifi_profiles_t mixed={
+        .magic=WIFI_PROFILE_MAGIC,.count=6,.active=0,
+        .items={{"Home","selected-pass"},{"Guest","guest-pass"},{"Home","stale-pass"},
+                {"Office","office-pass"},{"Bad","short"},{"Office",""}}
+    };
+    memset(mixed.items[4].ssid,'x',sizeof(mixed.items[4].ssid));
+    memcpy(persisted_profiles,&mixed,sizeof(mixed));
+    persisted_profile_size=sizeof(mixed);
+    unsigned before=nvs_writes;
+    assert(folio_network_saved_password("Guest",password,sizeof(password)) && !strcmp(password,"guest-pass"));
+    assert(folio_network_saved_password("Office",password,sizeof(password)) && !strcmp(password,"office-pass"));
+    assert(credentials_load(&selected) && !strcmp(selected.password,"selected-pass"));
+    assert(nvs_writes==before);
+    assert(!folio_network_configure("Home","",error,sizeof(error)) && strstr(error,"忘记"));
+    assert(nvs_writes==before && !memcmp(&mixed,persisted_profiles,sizeof(mixed)));
+    assert(folio_network_configure("New","new-pass",error,sizeof(error)));
+    memcpy(&mixed,persisted_profiles,sizeof(mixed));
+    assert(mixed.count==4 && mixed.active==3 && !strcmp(mixed.items[3].ssid,"New"));
+    assert(!mixed.items[4].ssid[0] && !mixed.items[5].ssid[0]);
+
+    mixed.active=255;
+    memcpy(persisted_profiles,&mixed,sizeof(mixed));
+    assert(folio_network_saved_password("Home",password,sizeof(password)) && !strcmp(password,"selected-pass"));
+    assert(folio_network_configure("Guest","updated-pass",error,sizeof(error)));
+    wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;
+    assert(credentials_load(&selected) && !strcmp(selected.password,"updated-pass"));
+    before=nvs_writes;
+    fail_nvs_read=true;
+    assert(!folio_network_configure("New","newer-pass",error,sizeof(error)) && strstr(error,"读取"));
+    fail_nvs_read=false;
+    --persisted_profile_size;
+    assert(!folio_network_configure("New","newer-pass",error,sizeof(error)));
+    ++persisted_profile_size;
+    assert(nvs_writes==before);
+    drop_nvs_write=true;
+    assert(!folio_network_configure("Guest","unwritten",error,sizeof(error)));
+    drop_nvs_write=false;
+    assert(folio_network_saved_password("Guest",password,sizeof(password)) && !strcmp(password,"updated-pass"));
+    assert(folio_transfer_forget_wifi());
+
+    // A malformed legacy record must not block a fresh save.
+    memset(persisted_sta,'x',sizeof(persisted_sta));
+    persisted_sta_size=sizeof(credentials_t);
+    assert(folio_network_configure("Home","password8",error,sizeof(error)));
+    assert(!persisted_sta_size && persisted_profile_size==sizeof(wifi_profiles_t));
+    assert(folio_transfer_forget_wifi());
+    persisted_sta_size=sizeof(persisted_sta);
+    assert(folio_network_configure("Home","password8",error,sizeof(error)));
+    assert(!persisted_sta_size && folio_transfer_forget_wifi());
+    assert(folio_network_configure("Open","",error,sizeof(error)));
+    assert(!folio_network_saved_password("Open",NULL,0));
+    assert(folio_network_saved_password("Open",password,sizeof(password)) && !password[0]);
+    assert(folio_network_forget("Open",error,sizeof(error)));
+    assert(!folio_network_saved_password("Open",password,sizeof(password)));
+    assert(folio_transfer_forget_wifi());
+}
+
+static void check_saved_mask(void) {
+    char error[160];
+    assert(folio_network_configure("Home","password8",error,sizeof(error)));
+    assert(folio_network_configure("Open","",error,sizeof(error)));
+    assert(folio_network_configure("Office","office-pass",error,sizeof(error)));
+    const folio_network_ap_t items[33] = {
+        {.ssid="Home"}, {.ssid="Open"}, {.ssid="Unknown"}, {.ssid="Office"},
+        {.ssid="home"}, {.ssid="Home"}, [31]={.ssid="Office"}, [32]={.ssid="Home"}
+    };
+    unsigned before = nvs_reads, writes = nvs_writes;
+    assert(!folio_network_saved_mask(NULL,6) && !folio_network_saved_mask(items,0));
+    assert(nvs_reads==before);
+    assert(folio_network_saved_mask(items,6)==UINT32_C(0x29) && nvs_reads==before+1);
+    assert(folio_network_saved_mask(items,33)==UINT32_C(0x80000029) && nvs_reads==before+2);
+    fail_nvs_read=true;
+    assert(!folio_network_saved_mask(items,6) && nvs_reads==before+3);
+    fail_nvs_read=false;
+    assert(nvs_writes==writes);
+    assert(folio_network_forget("Home",error,sizeof(error)));
+    assert(folio_network_saved_mask(items,6)==UINT32_C(0x08));
+    assert(folio_transfer_forget_wifi());
+}
+
+static void check_wifi_limited_space(void) {
+    char error[160],password[65];
+    credentials_t selected;
+    max_blob_size=sizeof(credentials_t);
+    fail_nvs_commit=true;
+    assert(!folio_network_configure("Home","password8",error,sizeof(error)));
+    assert(!persisted_sta_size && !persisted_profile_size && !s_have_credentials);
+    fail_nvs_commit=false;
+    assert(folio_network_configure("Home","password8",error,sizeof(error)));
+    assert(persisted_sta_size==sizeof(credentials_t) && !persisted_profile_size);
+    const folio_network_ap_t legacy[]={{.ssid="Unknown"},{.ssid="Home"}};
+    assert(folio_network_saved_mask(legacy,2)==2);
+    wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;
+    assert(credentials_load(&selected) && !strcmp(selected.ssid,"Home") && !strcmp(selected.password,"password8"));
+    fail_sta_read=true;
+    assert(!folio_network_configure("Home","changed-pass",error,sizeof(error)) && strstr(error,"读取"));
+    fail_sta_read=false;
+    assert(!folio_network_configure("Home","",error,sizeof(error)) && strstr(error,"忘记"));
+    assert(!folio_network_configure("Second","second-pass",error,sizeof(error)) && strstr(error,"空间不足"));
+    assert(folio_network_saved_password("Home",password,sizeof(password)) && !strcmp(password,"password8"));
+    assert(!folio_network_saved_password("Second",NULL,0));
+    assert(folio_network_configure("Home","updated-pass",error,sizeof(error)));
+    fail_nvs_commit=true;
+    assert(!folio_network_forget("Home",error,sizeof(error)));
+    assert(folio_network_saved_password("Home",password,sizeof(password)) && !strcmp(password,"updated-pass"));
+    fail_nvs_commit=false;
+    assert(folio_network_forget("Home",error,sizeof(error)));
+    assert(!persisted_sta_size && !persisted_profile_size && !credentials_load(&selected));
+    assert(folio_network_configure("Home","password8",error,sizeof(error)));
+
+    // Never erase the only copy until the multi-network save is durable.
+    max_blob_size=sizeof(persisted_profiles);
+    fail_nvs_commit=true;
+    assert(!folio_network_configure("Second","second-pass",error,sizeof(error)));
+    fail_nvs_commit=false;
+    assert(persisted_sta_size && !persisted_profile_size);
+    drop_nvs_write=true;
+    assert(!folio_network_configure("Second","second-pass",error,sizeof(error)));
+    drop_nvs_write=false;
+    assert(persisted_sta_size && !persisted_profile_size);
+    assert(folio_network_configure("Second","second-pass",error,sizeof(error)));
+    assert(!persisted_sta_size && persisted_profile_size==sizeof(wifi_profiles_t));
+    assert(folio_network_forget("Home",error,sizeof(error)));
+    assert(!folio_network_saved_password("Home",NULL,0));
+    max_blob_size=sizeof(credentials_t);
+    assert(!folio_network_configure("Second","updated-pass",error,sizeof(error)) && strstr(error,"空间不足"));
+    assert(!persisted_sta_size);
+    assert(folio_network_saved_password("Second",password,sizeof(password)) && !strcmp(password,"second-pass"));
+    max_blob_size=sizeof(persisted_profiles);
+    assert(folio_transfer_forget_wifi() && !credentials_load(&selected));
+}
+
+static void check_delayed_shutdown(void) {
+    char error[160];
+    assert(folio_transfer_start(NULL,error,sizeof(error)));
+    unsigned started=stop_tasks,stops=http_stop_calls,wifi_stops=wifi_stop_calls;
+    unsigned destroyed=netif_destroys;
+    defer_stop=true;
+    delay_ticks=0;
+    assert(!folio_transfer_stop() && deferred_stop && delay_ticks==200);
+    for(unsigned i=0;i<20;++i)assert(!folio_network_stop());
+    assert(delay_ticks==200 && stop_tasks==started+1 && http_stop_calls==stops);
+    assert(wifi_stop_calls==wifi_stops && netif_destroys==destroyed && driver_started);
+    assert(!folio_transfer_start(NULL,error,sizeof(error)) && !folio_network_connect(error,sizeof(error)));
+    assert(!folio_transfer_forget_wifi() && session_handler(&(httpd_req_t){0})==ESP_FAIL);
+    // A failed worker preserves its handle. Even retry creation failure must be safe.
+    fail_http_stop=1;
+    finish_pending_stop();
+    fail_http_stop=0;
+    fail_http_task=true;
+    assert(!folio_transfer_stop() && s_server && !deferred_stop && driver_started);
+    fail_http_task=false;
+    delay_ticks=0;
+    assert(!folio_transfer_stop() && deferred_stop && !delay_ticks);
+    finish_pending_stop();
+    assert(!s_server && driver_started && netif_destroys==destroyed && http_stop_calls==stops+4);
+    assert(!folio_transfer_start(NULL,error,sizeof(error)) && !folio_network_connect(error,sizeof(error)));
+    assert(folio_transfer_stop() && folio_transfer_stop());
+    assert(wifi_stop_calls==wifi_stops+1 && netif_destroys==destroyed+2 && !driver_started);
+
+    // Partial startup still owns a live HTTP server when route registration fails.
+    fail_route=true;
+    assert(!folio_transfer_start(NULL,error,sizeof(error)) && deferred_stop && driver_started);
+    fail_route=false;
+    assert(!folio_transfer_stop() && !folio_transfer_start(NULL,error,sizeof(error)));
+    finish_pending_stop();
+    assert(folio_transfer_stop() && netif_destroys==netif_creates);
+    defer_stop=false;
+}
+
+static void check_scan_cleanup(void) {
+    char error[160];
+    folio_network_ap_t aps[2];
+    size_t count;
+    fail_scan_start=true;
+    assert(!folio_network_scan_start(error,sizeof(error)) && !driver_started && netif_creates==netif_destroys);
+    fail_scan_start=false;
+    unsigned before=scan_clears;
+    assert(folio_network_scan_start(error,sizeof(error)));
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_SCAN_DONE,NULL);
+    assert(folio_network_scan_result(aps,1,&count) && count==1 && scan_clears==before+1);
+    assert(!strcmp(aps[0].ssid,"Home") && aps[0].signal==-40);
+    assert(folio_network_scan_start(error,sizeof(error)));
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_SCAN_DONE,NULL);
+    fail_scan_read=true;
+    assert(folio_network_scan_result(aps,2,&count) && count==0 && scan_clears==before+2);
+    fail_scan_read=false;
+    assert(folio_network_scan_start(error,sizeof(error)));
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_SCAN_DONE,NULL);
+    assert(folio_network_stop() && !folio_network_scan_result(aps,2,&count));
+}
+
+static void test_page_encoding(httpd_req_t* request) {
+    char html[TRANSFER_PAGE_BYTES];
+    FILE* file = fopen("main/net/folio_transfer_page.html","rb");
+    assert(file && fread(html,1,sizeof(html),file)==sizeof(html) && fgetc(file)==EOF && !ferror(file));
+    assert(!fclose(file));
+    const char* headers[]={"gzip, deflate, br","br,\tGZiP  ",NULL,"gzip;q=0","xgzip","identity","  , "};
+    for (size_t i=0;i<sizeof(headers)/sizeof(headers[0]);++i) {
+        request_encoding=headers[i];
+        response_csp=response_gzip=false;
+        assert(page_handler(request)==ESP_OK && response_csp && response_gzip==(i<2));
+        if (response_gzip) {
+            assert(response_used==sizeof(transfer_page_gzip) && !memcmp(response_body,transfer_page_gzip,response_used));
+        } else {
+            assert(response_used==sizeof(html) && !memcmp(response_body,html,response_used));
+        }
+    }
+    request_encoding=NULL;
+    puts("Transfer HTML: gzip negotiation, CSP and byte-exact uncompressed fallback passed");
+}
 
 int main(void){
     assert(mkdir(FOLIO_SD_ROOT,0700)==0);char error[160];folio_transfer_status_t state;
@@ -127,6 +441,7 @@ int main(void){
     assert(state.running && !strcmp(state.ssid,"Folio") && !strcmp(state.ap_password,"foliomuki") && !strcmp(state.url,"http://192.168.4.1/"));
     assert(!state.access_code[0] && !strchr(state.url,'#'));
     httpd_req_t session_req={0};request_body=NULL;receive_calls=0;
+    test_page_encoding(&session_req);
     request_origin="https://evil.example";
     assert(session_handler(&session_req)==ESP_FAIL);request_origin=NULL;
     assert(session_handler(&session_req)==ESP_OK && !receive_calls && session_routes==1);
@@ -211,6 +526,18 @@ int main(void){
     FILE* upload_file=fopen(FOLIO_SD_ROOT "/books/batched.txt","rb");assert(upload_file);
     assert(fread(uploaded,1,sizeof(uploaded),upload_file)==sizeof(body)-1);
     assert(!memcmp(uploaded,body,sizeof(body)-1));fclose(upload_file);receive_limit=0;
+    // Progress extends the idle deadline through validation, but never past 30 minutes.
+    receive_limit=1;
+    receive_interval=INT64_C(120000000);
+    request_name="slow.txt";request_body="hello";req.content_len=5;
+    assert(upload_handler(&req)==ESP_OK && access(FOLIO_SD_ROOT "/books/slow.txt",F_OK)==0);
+    request_name="too-slow.txt";request_body="abcdefghijklmnop";req.content_len=16;
+    assert(upload_handler(&req)==ESP_FAIL && access(FOLIO_SD_ROOT "/books/too-slow.txt",F_OK)!=0);
+    folio_transfer_get_status(&state);assert(state.recent[0].result==FOLIO_UPLOAD_TRUNCATED);
+    request_name="stalled.txt";request_body="hello";req.content_len=5;
+    receive_timeouts=3;receive_calls=0;
+    assert(upload_handler(&req)==ESP_FAIL && receive_calls==3 && access(FOLIO_SD_ROOT "/books/stalled.txt",F_OK)!=0);
+    receive_limit=0;receive_interval=0;
     validation_ok=false;
     request_name="abort.txt";request_body="hello";req.content_len=5;stop_on_receive=true;receive_calls=0;
     assert(upload_handler(&req)==ESP_FAIL && receive_calls==1 && atomic_load(&s_stopping));stop_on_receive=false;
@@ -248,8 +575,19 @@ int main(void){
     assert(!strcmp((const char*)configured_sta.sta.ssid,"ReadingRoom") && !strcmp((const char*)configured_sta.sta.password,"private-pass"));
     before=netif_creates;assert(folio_network_start_station(error,sizeof(error)) && netif_creates==before);
     assert(!folio_transfer_start(NULL,error,sizeof(error)) && netif_creates==before);
-    ip_event_got_ip_t ip={.ip_info.ip.addr=0xc0a80106};callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
+    ip_event_got_ip_t ip={.esp_netif=s_sta,.ip_info.ip.addr=0xc0a80106};
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
+    folio_network_get_status(&network);assert(network.connecting && !network.connected);
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,NULL);
+    ip_event_got_ip_t stale={.esp_netif=NULL,.ip_info.ip.addr=0xc0a80109};
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&stale);
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,NULL);
+    folio_network_get_status(&network);assert(network.connecting && !network.connected);
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
     folio_network_get_status(&network);assert(network.running && network.connected && !network.connecting);
+    ip.ip_info.ip.addr=0xc0a80107;
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
+    assert(!strcmp(s_sta_ip,"192.168.1.7"));
     unsigned existing_inits=wifi_init_calls;test_utc=0;test_rtc=0;
     assert(!folio_network_start_station(error,sizeof(error)) && wifi_init_calls==existing_inits);
     test_rtc=1793102400;
@@ -293,12 +631,15 @@ int main(void){
     assert(narrow_attempts==4);
     callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,NULL);
     test_monotonic+=INT64_C(31000000);
+    ip.esp_netif=s_sta;
+    callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
     folio_network_get_status(&network);
-    assert(!network.connecting && strstr(network.message,"DHCP") && !strstr(network.message,"201"));
+    assert(!network.connecting && !network.connected && strstr(network.message,"DHCP") && !strstr(network.message,"201"));
     assert(folio_network_stop() && folio_network_start_station(error,sizeof(error)));
     test_monotonic+=INT64_C(31000000);
     folio_network_get_status(&network);assert(!network.connecting && !network.connected && !s_sta_requested);
     assert(strstr(network.message,"连接超时") && !strstr(network.message,"DHCP"));
+    ip.esp_netif=s_sta;
     callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);folio_network_get_status(&network);assert(!network.connected);
     assert(!folio_network_weak_signal(-127) && !folio_network_weak_signal(0));
     assert(folio_network_weak_signal(-126) && folio_network_weak_signal(-75) && !folio_network_weak_signal(-74));
@@ -307,6 +648,8 @@ int main(void){
     initial_connects=connect_attempts;
     for(unsigned i=0;i<4;++i){
         callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
+        ip.esp_netif=s_sta;
+        callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
         callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
         folio_network_get_status(&network);
         assert(network.connecting && network.weak_signal);
@@ -349,12 +692,27 @@ int main(void){
     before=wifi_init_calls;
     assert(folio_network_configure("Home","simple-pass",error,sizeof(error)) && s_wifi_initialized && wifi_init_calls==before);
     assert(folio_network_connect(error,sizeof(error)) && s_sta_requested && !s_ap && !s_server);
+    test_monotonic+=INT64_C(31000000);
+    assert(folio_network_configure("Home","simple-pass",error,sizeof(error)) && !s_wifi_initialized);
+    assert(folio_network_connect(error,sizeof(error)) && wifi_init_calls==before+1);
     assert(folio_network_stop() && netif_creates==netif_destroys);
     char restored[65];assert(folio_network_saved_password("Home",restored,sizeof(restored)) && !strcmp(restored,"simple-pass"));
     // Simulated reboot loses RAM but reloads the selected network from NVS.
     wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;
     assert(folio_network_connect(error,sizeof(error)) && !strcmp((char*)configured_sta.sta.ssid,"Home"));
+    assert(!strcmp((char*)configured_sta.sta.password,"simple-pass"));
+    disconnect.reason=WIFI_REASON_AUTH_EXPIRE;disconnect.rssi=-68;
+    before=connect_attempts;
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&disconnect);
+    fail_connect=1;
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_START,NULL);
+    fail_connect=0;
+    folio_network_get_status(&network);
+    assert(connect_attempts==before+1 && network.connecting && s_sta_requested);
+    callback(NULL,WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,NULL);
+    ip.esp_netif=s_sta;
     callback(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip);
+    folio_network_get_status(&network);assert(network.connected);
     assert(!folio_network_take_utc(&pending) && ntp_starts==2);
     test_monotonic+=INT64_C(3600000000);
     assert(!folio_network_take_utc(&pending) && ntp_starts==3);
@@ -402,14 +760,24 @@ int main(void){
     assert(!folio_network_saved_password("Guest",restored,sizeof(restored)) && !folio_network_configure("Guest","new-pass",error,sizeof(error)));
     persisted_profiles[0]^=0x80;
     assert(folio_transfer_forget_wifi() && !folio_network_saved_password("Guest",restored,sizeof(restored)));
-    printf("transfer lifecycle: no-code session/Host/Origin/token/no-CORS, fixed AP/rotating token, picture aliases, 255-byte UTF8 paths/percent-header/delete-form, save-only responses/recent ring, disconnect, Wi-Fi persistence/SNTP/resource ownership passed\n");
+    check_wifi_profile_recovery();
+    check_saved_mask();
+    check_wifi_limited_space();
+    check_delayed_shutdown();
+    check_scan_cleanup();
+    printf("transfer lifecycle: no-code session/Host/Origin/token/no-CORS, fixed AP/rotating token, picture aliases, 255-byte UTF8 paths/percent-header/delete-form, save-only responses/recent ring, upload deadlines, delayed shutdown, disconnect, Wi-Fi scans/leases/persistence/SNTP/resource ownership passed\n");
     return 0;
 }
 
-esp_err_t esp_wifi_scan_start(const void* c,bool block){(void)c;assert(!block);return ESP_OK;}
-esp_err_t esp_wifi_scan_get_ap_records(uint16_t* n,wifi_ap_record_t* r){
-    assert(*n>=3);*n=3;
-    strcpy((char*)r[0].ssid,"Home");r[0].authmode=WIFI_AUTH_WPA2_PSK;r[0].rssi=-40;
-    r[1]=r[0];strcpy((char*)r[2].ssid,"Guest");r[2].authmode=WIFI_AUTH_OPEN;return ESP_OK;
+esp_err_t esp_wifi_scan_start(const void* c,bool block){(void)c;assert(!block);scan_index=0;return fail_scan_start?ESP_FAIL:ESP_OK;}
+esp_err_t esp_wifi_scan_get_ap_record(wifi_ap_record_t* record){
+    // Repeated APs should not hide the next distinct network after row 16.
+    if(fail_scan_read || scan_index>=18)return ESP_FAIL;
+    memset(record,0,sizeof(*record));
+    strcpy((char*)record->ssid,scan_index<17?"Home":"Guest");
+    record->authmode=scan_index<17?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN;
+    record->rssi=-40-(int)scan_index++;
+    return ESP_OK;
 }
+esp_err_t esp_wifi_clear_ap_list(void){++scan_clears;scan_index=18;return ESP_OK;}
 uint32_t esp_random(void){uint32_t x;esp_fill_random(&x,sizeof(x));return x;}

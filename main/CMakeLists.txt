@@ -68,7 +68,14 @@ idf_component_register(
 set_source_files_properties("net/weread/vendor/cjson/cJSON.c" PROPERTIES COMPILE_DEFINITIONS "CJSON_NESTING_LIMIT=32")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE FOLIO_RELEASE_SEQUENCE=${FOLIO_RELEASE_SEQUENCE}u)
 
-# Leave room in both 3 MiB OTA slots. These network paths are I/O bound.
-set_source_files_properties("net/weread/folio_weread_client.cc" "net/folio_weread.cpp"
-    "book/folio_weread_cache.c" "book/folio_epub.c" "book/folio_xml.c" "book/folio_zip.c"
-    PROPERTIES COMPILE_OPTIONS "-Os")
+# Preserve the previous optimization level on rendering and pagination hot paths.
+if(CONFIG_COMPILER_OPTIMIZATION_SIZE)
+    set_source_files_properties("folio_gfx.c" "folio_page_turn.c" "book/folio_font.c"
+        "book/folio_reader.c" "book/folio_text.c" "book/folio_jpeg.c"
+        PROPERTIES COMPILE_OPTIONS "-O2")
+else()
+    # Also keep I/O paths small in local performance builds.
+    set_source_files_properties("net/weread/folio_weread_client.cc" "net/folio_weread.cpp" "net/folio_transfer.c"
+        "book/folio_weread_cache.c" "book/folio_epub.c" "book/folio_xml.c" "book/folio_zip.c"
+        PROPERTIES COMPILE_OPTIONS "-Os")
+endif()

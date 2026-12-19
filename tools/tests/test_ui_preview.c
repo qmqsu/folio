@@ -19,6 +19,11 @@
 #include "../../main/book/folio_weread_cache.h"
 #include "../../main/book/folio_font.h"
 #include "../../main/book/folio_reader.h"
+static unsigned library_scans;
+static size_t preview_library_scan(folio_book_t* books, size_t capacity) {
+    ++library_scans;
+    return folio_library_scan(books, capacity);
+}
 static folio_font_t* preview_font_open(const char* path, int size);
 static folio_font_t* preview_font_open_builtin(int size);
 static folio_font_t* preview_font_open_first_on_card(int size, char* path, uint32_t cap);
@@ -48,6 +53,7 @@ int32_t folio_power_rtc_rate(uint32_t* span) { *span=0;return 0; }
 #define folio_font_open_first_on_card preview_font_open_first_on_card
 #define folio_reader_open_with_options preview_reader_open
 #define folio_reader_save preview_reader_save
+#define folio_library_scan preview_library_scan
 #define folio_reader_seek preview_reader_seek
 #define folio_wallpaper_decode_cropped preview_wallpaper_decode
 #define folio_storage_wallpaper_cache_load preview_wallpaper_cache_load
@@ -60,6 +66,7 @@ int32_t folio_power_rtc_rate(uint32_t* span) { *span=0;return 0; }
 #undef folio_wallpaper_decode_cropped
 #undef folio_reader_seek
 #undef folio_reader_save
+#undef folio_library_scan
 #undef folio_reader_open_with_options
 #undef folio_font_open_first_on_card
 #undef folio_font_open_builtin
@@ -144,7 +151,7 @@ static unsigned card_remount_calls, card_probe_reads;
 static bool mock_card_absent;
 static bool mock_shelf_touch, touch_during_png;
 static bool mock_media_lost;
-static bool fail_transfer_stop;
+static bool fail_transfer_stop, fail_transfer_start;
 static folio_transfer_status_t mock_transfer;
 static folio_weread_status_t mock_wr;
 static folio_network_status_t mock_network;
@@ -192,6 +199,12 @@ bool folio_online_update_is_worker(void){return mock_online_worker;}
 bool folio_online_update_cancel_requested(void){return mock_online_cancel || (mock_online_hooks.cancelled && mock_online_hooks.cancelled(NULL));}
 void folio_online_update_get_snapshot(folio_online_snapshot_t* snapshot){*snapshot=mock_online;}
 bool folio_network_saved_password(const char* name,char* password,size_t cap){(void)name;if(password && cap)snprintf(password,cap,"%s",mock_wifi_saved?"saved-password":"");return mock_wifi_saved;}
+static unsigned wifi_list_queries;
+uint32_t folio_network_saved_mask(const folio_network_ap_t* items, size_t count) {
+    assert(items && count && count <= 6);
+    ++wifi_list_queries;
+    return mock_wifi_saved ? (1u << count) - 1 : 0;
+}
 bool folio_network_forget(const char* name,char* error,size_t cap){(void)name;(void)error;(void)cap;mock_wifi_saved=false;return folio_network_stop();}
 static bool fail_weread_stop, mock_wr_handoff;
 static unsigned wr_starts, wr_stops, wr_commands, transfer_starts;
@@ -265,6 +278,7 @@ bool folio_weread_local_position(const char* path,uint32_t* position){
 static unsigned format_calls, restart_calls, update_calls;
 bool folio_transfer_start(const folio_transfer_config_t* config,char* error,size_t cap) {
     ++transfer_starts;assert(!mock_wr.running);
+    if (fail_transfer_start) { snprintf(error,cap,"start failed"); return false; }
     (void)config;if(cap)*error='\0';memset(&mock_transfer,0,sizeof(mock_transfer));mock_transfer.running=true;
     snprintf(mock_transfer.ssid,sizeof(mock_transfer.ssid),"Folio");
     snprintf(mock_transfer.ap_password,sizeof(mock_transfer.ap_password),"foliomuki");
@@ -530,10 +544,15 @@ void folio_power_status(char* text, size_t capacity, int timezone_minutes) {
     else snprintf(text, capacity, "--:--  %s",mock_battery);
 }
 static bool mock_lock_success, mock_lock_timed_out;
+static const uint8_t* expected_lock_frame;
+static uint64_t mock_sleep_reading_seconds;
 static uint16_t last_lock_minutes;
 static unsigned lock_refresh_calls;
 esp_err_t folio_power_lock(read_pico_handle_t* hardware){
     (void)hardware;++power_suspend_calls;
+    if (expected_lock_frame) assert(!memcmp(screen, expected_lock_frame, sizeof(screen)));
+    // Charge any awake work before the mock advances both clocks by five minutes.
+    mock_sleep_reading_seconds = folio_activity_total_seconds(s_activity);
     if(mock_lock_success){mock_us+=300000000;mock_utc+=300;return ESP_OK;}return ESP_FAIL;
 }
 esp_err_t folio_power_lock_refresh(read_pico_handle_t* hardware, void (*refresh)(void*), void* context) {
@@ -1134,7 +1153,7 @@ static void test_heatmap_calendar(const char* directory) {
             // Rounded corners retain the original background; even zero-reading
             // days must be painted, so skipped future slots cannot pass above.
             assert(screen[cell.y * SCREEN_W + cell.x] == 0x55);
-            assert(screen[cell.y * SCREEN_W + cell.x + cell.width/2] == (seconds ? shade : (RULE>>4)*17));
+            assert(screen[cell.y * SCREEN_W + cell.x + cell.width/2] == (index == 27 ? 0 : seconds ? shade : (RULE>>4)*17));
             for (unsigned previous = 0; previous < index; ++previous) {
                 EpdRect other = home_heat_cell(previous);
                 assert(cell.x >= other.x + other.width || other.x >= cell.x + cell.width ||
@@ -1194,7 +1213,7 @@ static void test_lock_personalization(const char* directory) {
     mock_utc = saved_utc; mock_clock_valid = saved_valid;
 
     // A new card has an accessible empty gallery and a static shutdown fallback.
-    handle_tap(342,884);
+    handle_tap(492,884);
     assert(s_view == VIEW_WALLPAPERS && !s_wallpaper_count && !s_wallpaper_total);
     save_pgm(directory,"111-wallpapers-empty");
     tap_rect(back_rect()); assert(s_view == VIEW_HOME_SETTINGS);
@@ -1211,7 +1230,7 @@ static void test_lock_personalization(const char* directory) {
     const char* second = FOLIO_SD_ROOT "/picture/02-letter.jpg";
     copy_file(FOLIO_TEST_FIXTURES "/ui-cover-mountain.png",first);
     copy_file(FOLIO_TEST_FIXTURES "/ui-cover-letter.jpg",second);
-    handle_tap(342,884);
+    handle_tap(492,884);
     assert(s_view == VIEW_WALLPAPERS && s_wallpaper_count == 2 && s_wallpaper_total == 2);
     assert(!strcmp(s_wallpaper_path,first));
     save_pgm(directory,"113-wallpapers-list");
@@ -1420,7 +1439,7 @@ static void test_large_wallpaper_integration(const char* directory) {
     assert(!folio_cover_validate_file(large)); // Book-cover limits remain unchanged.
     printf("Large wallpaper fixture: 1280x1920 RGB8, zlib level 0, %lld bytes\n", (long long)info.st_size);
     unsigned decodes = wallpaper_decodes, legacy = legacy_wallpaper_draws, hits = wallpaper_cache_hits;
-    handle_tap(342,884);
+    handle_tap(492,884);
     assert(s_view == VIEW_WALLPAPERS && s_wallpaper_count == 3 && s_wallpaper_total == 3);
     assert(!strcmp(s_file_entries[0].path, large) && s_file_entries[0].bytes == (uint64_t)info.st_size);
     assert(wallpaper_decodes == decodes); // Listing does not decode all candidates.
@@ -1485,7 +1504,7 @@ static void test_large_wallpaper_integration(const char* directory) {
     assert(FOLIO_OFF_STYLE(&s_settings) == 1);
     folio_settings_t old_settings = s_settings;
     assert(!memcmp(&persisted_settings, &old_settings, sizeof(old_settings)));
-    handle_tap(342,884); writes = settings_writes;
+    handle_tap(492,884); writes = settings_writes;
     fail_settings_write = true; tap_wallpaper_path(candidate); fail_settings_write = false;
     assert(s_view == VIEW_ERROR && s_error_return == VIEW_WALLPAPERS);
     assert(strstr(s_error, "壁纸已选择，关机样式尚未保存") && settings_writes == writes+1);
@@ -1534,6 +1553,108 @@ static void test_large_wallpaper_integration(const char* directory) {
     puts("Large wallpaper UI integration PASS: visible >7MiB/2MP PNG, real click/cache/reload/repeat draw, bad image + real cache write failure preserve A, NVS partial success, corrupt/missing fallback, four isolated PMU cases");
 }
 
+// Grayscale + alpha PNG with clear paper, translucent ridges and solid marks.
+static void fixture_overlay_png(const char* path) {
+    const int w = SCREEN_W, h = SCREEN_H, stride = 1 + 2 * w;
+    size_t bytes = (size_t)stride * h;
+    uint8_t* raw = calloc(1, bytes); assert(raw);
+    for (int x = 0; x < w; ++x) {
+        int ridges[3];
+        for (int k = 0; k < 3; ++k) {
+            double t = x + k * 113;
+            ridges[k] = 1090 + 40*k + (int)(32*sin(t/101) + 15*sin(t/39) +
+                        8*sin(t/16) + 3*sin(t/4.8) + 2*sin(t*1.35));
+        }
+        for (int y = 0; y < h; ++y) {
+            int gray = 255, alpha = 0;
+            if ((x-526)*(x-526)+(y-1036)*(y-1036) <= 44*44) { gray=102;alpha=119; }
+            for (int k = 0; k < 3; ++k) if (y >= ridges[k]) {
+                gray = (2-k)*51;
+                alpha = 102 + 68*k - (y-ridges[k])/2;
+                if (alpha < 17) alpha=17;
+            }
+            if (x>=594 && x<628 && y<80+abs(x-611)) {gray=0;alpha=255;}
+            if (x>=606 && x<=616 && y==61) {gray=255;alpha=255;}
+            raw[y*stride+1+2*x]=(uint8_t)gray;
+            raw[y*stride+2+2*x]=(uint8_t)alpha;
+        }
+    }
+    uLongf n = compressBound(bytes);
+    uint8_t* compressed = malloc(n); assert(compressed);
+    assert(compress2(compressed,&n,raw,bytes,Z_BEST_COMPRESSION)==Z_OK);
+    free(raw);
+    FILE* file=fopen(path,"wb"); assert(file);
+    assert(fwrite("\x89PNG\r\n\x1a\n",1,8,file)==8);
+    uint8_t header[13]={0};
+    wallpaper_png_u32(header,w); wallpaper_png_u32(header+4,h);
+    header[8]=8;header[9]=4;
+    wallpaper_png_chunk(file,"IHDR",header,13);
+    wallpaper_png_chunk(file,"IDAT",compressed,n);
+    wallpaper_png_chunk(file,"IEND",NULL,0);
+    assert(!fclose(file));free(compressed);
+}
+
+static void test_lock_overlay(const char* directory) {
+    folio_settings_t saved = s_settings;
+    assert(s_view==VIEW_HOME_SETTINGS && !s_reader);
+    const char* path=FOLIO_PICTURE_ROOT "/Folio-Mountains.png";
+    const char* opaque=FOLIO_PICTURE_ROOT "/Book.png";
+    const char* jpg=FOLIO_PICTURE_ROOT "/Off.jpg";
+    handle_tap(188,910);
+    assert(s_view==VIEW_WALLPAPERS && s_overlay_picker && !s_wallpaper_count);
+    save_pgm(directory,"overlay-empty");
+    tap_rect(back_rect());
+    fixture_overlay_png(path);
+    char dest[1024];
+    snprintf(dest,sizeof(dest),"%s/Folio-Mountains.png",directory);
+    copy_file(path,dest);
+    fixture_wallpaper_png(opaque,64,96,false);
+    copy_file(FOLIO_TEST_FIXTURES "/ui-cover-letter.jpg",jpg);
+    handle_tap(492,910); tap_wallpaper_path(jpg);
+    assert(s_view==VIEW_LOCK_PREVIEW && s_lock_preview_off);
+    uint8_t* off=malloc(sizeof(screen));
+    uint8_t* body=malloc(sizeof(screen));
+    uint8_t* locked=malloc(sizeof(screen));assert(off && body && locked);
+    memcpy(off,screen,sizeof(screen));
+    handle_tap(342,900);tap_rect(back_rect());
+    handle_tap(342,620);
+    assert(FOLIO_LOCK_STYLE(&s_settings)==1 && FOLIO_OFF_STYLE(&s_settings)==2);
+    assert(!draw_lock(false));memcpy(body,screen,sizeof(screen));
+    save_pgm(directory,"overlay-body");
+    show_view(VIEW_HOME_SETTINGS,true);save_pgm(directory,"overlay-settings");
+    handle_tap(188,910);
+    assert(s_view==VIEW_WALLPAPERS && s_overlay_picker && s_wallpaper_count==2 && !*s_wallpaper_path);
+    tap_wallpaper_path(path);
+    assert(s_view==VIEW_LOCK_PREVIEW && !s_lock_preview_off && s_lock_preview_return==VIEW_WALLPAPERS);
+    assert(FOLIO_LOCK_STYLE(&persisted_settings)==1 && FOLIO_OFF_STYLE(&persisted_settings)==2);
+    memcpy(locked,screen,sizeof(screen));save_pgm(directory,"overlay-preview");
+    assert(!memcmp(body+120*SCREEN_W,screen+120*SCREEN_W,860*SCREEN_W));
+    assert(!screen[20*SCREEN_W+610] && screen[61*SCREEN_W+610]==255);
+    assert(memcmp(body+1100*SCREEN_W,screen+1100*SCREEN_W,100*SCREEN_W));
+    assert(draw_lock(true) && !memcmp(screen,off,sizeof(screen)));
+    assert(draw_lock(false) && !memcmp(screen,locked,sizeof(screen)));
+    handle_tap(342,900); assert(s_view==VIEW_WALLPAPERS && !strcmp(s_wallpaper_path,path));
+    save_pgm(directory,"overlay-selected");
+    tap_wallpaper_path(opaque);
+    assert(s_view==VIEW_ERROR && strstr(s_error,"透明") && !strchr(s_error,'['));
+    save_pgm(directory,"overlay-opaque-error");
+    tap_rect(done_rect());assert(s_view==VIEW_WALLPAPERS && !strcmp(s_wallpaper_path,path));
+    assert(draw_lock(false) && !memcmp(screen,locked,sizeof(screen)));
+    // Reload from storage after losing the in-memory path.
+    *s_wallpaper_path=0; load_wallpapers();assert(!strcmp(s_wallpaper_path,path));
+    handle_tap(342,1030);assert(!*s_wallpaper_path && !access(path,R_OK));
+    assert(!draw_lock(false) && !memcmp(screen,body,sizeof(screen)));
+    load_wallpapers();tap_wallpaper_path(path);
+    assert(s_view==VIEW_LOCK_PREVIEW && !memcmp(screen,locked,sizeof(screen)));
+    assert(!unlink(path) && !draw_lock(false) && !memcmp(screen,body,sizeof(screen)));
+    assert(draw_lock(true) && !memcmp(screen,off,sizeof(screen)));
+    assert(!unlink(opaque) && !unlink(jpg));
+    free(body); free(off); free(locked);
+    s_overlay_picker=false;s_settings=saved;
+    assert(folio_settings_save(&s_settings));show_view(VIEW_HOME_SETTINGS,true);
+    puts("Lock overlay: PNG filter, compositing, independent wallpaper, reload, rejection, clear and missing source passed");
+}
+
 static void test_activity_lock_failure(const char* directory) {
     assert(s_view == VIEW_READING && s_reader && s_activity && s_font);
     folio_activity_t* retained_activity = s_activity;
@@ -1571,11 +1692,12 @@ static void test_home_status(const char* directory) {
     bool valid=mock_clock_valid;
     show_view(VIEW_HOME,true);
     int64_t idle=s_last_activity;
-    unsigned before=frames;
+    unsigned before=frames, regions = region_frames;
     mock_battery="81%+";
     refresh_home_clock();assert(frames==before);
     mock_us+=30000000;refresh_home_clock();
     assert(frames==before+1 && !strcmp(s_home_battery,"81%+") && s_last_activity==idle);
+    assert(region_frames == regions + 1 && last_region.y == 0 && last_region.height <= home_continue_rect().y);
     save_pgm(directory,"119-home-charging");
     before=frames;mock_us+=30000000;refresh_home_clock();assert(frames==before);
     mock_clock_valid=false;mock_battery="--%";mock_us+=30000000;refresh_home_clock();
@@ -1766,11 +1888,32 @@ static void test_home(const char* directory, const char* font_path) {
     show_view(VIEW_HOME, true); save_pgm(directory, "39-home-without-cover");
     hide_embedded_cover = false; folio_cover_clear_cache();
     show_view(VIEW_HOME, true); save_pgm(directory, "28-home-heatmap");
+    unsigned regions = region_frames;
+    uint32_t home_content = screen_hash((EpdRect){0,152,684,1064});
     before = frames; int64_t idle_before = s_last_activity;
     refresh_home_clock(); assert(frames == before);
     advance_clock(61); refresh_home_clock();
     assert(frames == before + 1 && s_last_activity == idle_before);
+    assert(region_frames == regions + 1 && last_region.height <= 152 && last_region.width == SCREEN_W);
+    assert(screen_hash((EpdRect){0,152,684,1064}) == home_content);
+    assert(folio_font_pixel_height(s_font) == s_settings.font_size);
+    draw_home();
+    assert(!memcmp(displayed,screen,sizeof(screen)));
+    (void)folio_font_set_size(s_font,s_settings.font_size);
     refresh_home_clock(); assert(frames == before + 1);
+    uint32_t original_time = mock_utc;
+    uint32_t chart = screen_hash((EpdRect){48,460,588,252});
+    mock_utc += 86400;
+    refresh_home_clock();
+    assert(s_home_day == home_epoch_day(mock_utc) && screen_hash((EpdRect){48,460,588,252}) != chart);
+    mock_utc = original_time;
+    refresh_home_clock();
+    assert(screen_hash((EpdRect){48,460,588,252}) == chart && s_last_activity == idle_before);
+    s_partial_updates = s_settings.refresh_every - 1;
+    unsigned full_before = full_frames;
+    mock_utc += 60; refresh_home_clock();
+    assert(full_frames == full_before + 1 && !s_partial_updates && s_last_activity == idle_before);
+    mock_utc = original_time; refresh_home_clock();
 
     tap_nav(2); handle_tap(200, 232 + 3 * 112 + 48);
     assert(s_view == VIEW_HOME_SETTINGS);
@@ -1792,6 +1935,7 @@ static void test_home(const char* directory, const char* font_path) {
     handle_tap(342,900);handle_tap(142,620);
     test_lock_personalization(directory);
     test_large_wallpaper_integration(directory);
+    test_lock_overlay(directory);
     tap_rect(back_rect());tap_nav(0);
 
     uint64_t total = folio_activity_total_seconds(s_activity);
@@ -1834,8 +1978,11 @@ static void test_home(const char* directory, const char* font_path) {
     assert(folio_activity_touch_book(s_activity, first_path, first_title, 37, 17, 0));
     char missing_path[300]; snprintf(missing_path, sizeof(missing_path), "%s.missing", first_path);
     assert(rename(first_path, missing_path) == 0);
+    unsigned scans = library_scans;
     show_root(VIEW_HOME); save_pgm(directory, "35-home-missing-book");
+    assert(!home_book_available(folio_activity_recent(s_activity,0)));
     handle_tap(342, 306); assert(s_view == VIEW_ERROR && s_error_return == VIEW_HOME);
+    assert(library_scans == scans + 1);
     assert(folio_activity_recent_count(s_activity) == 3 && !strcmp(folio_activity_recent(s_activity, 0)->path, first_path));
     tap_rect(done_rect()); assert(s_view == VIEW_HOME);
     assert(rename(missing_path, first_path) == 0);
@@ -1880,8 +2027,14 @@ static void test_transfer_records(const char* directory) {
     mock_transfer.recent_count=255;show_view(VIEW_TRANSFER,false); // Clamp untrusted count to fixed array capacity.
     fail_transfer_stop=true;tap_rect(transfer_done_rect());
     assert(s_view==VIEW_TRANSFER && s_transfer_tab==1 && mock_transfer.running);
-    fail_transfer_stop=false;tap_rect(transfer_done_rect());
-    assert(s_view==VIEW_SYSTEM && !mock_transfer.running);
+    assert(s_transfer_exit_retry);
+    save_pgm(directory, "transfer-closing");
+    old_frames = frames;
+    tap_rect(transfer_address_rect());
+    advance_clock(1); refresh_transfer_status();
+    assert(frames == old_frames && s_transfer_tab == 1 && s_transfer_exit_retry && mock_transfer.running);
+    fail_transfer_stop=false;advance_clock(1);refresh_transfer_status();
+    assert(s_view==VIEW_SYSTEM && !mock_transfer.running && !s_transfer_exit_retry);
     enter_transfer();assert(s_view==VIEW_TRANSFER && mock_transfer.running);
     mock_transfer=before;s_transfer_tab=0;show_view(VIEW_TRANSFER,false);
 }
@@ -1903,10 +2056,31 @@ static void test_management(const char* directory,const char* font_path) {
     test_transfer_records(directory);
     mock_transfer.busy=true;mock_transfer.total=100;mock_transfer.received=50;advance_clock(3);
     refresh_transfer_status();assert(s_transfer_status.received==50);
+    unsigned unchanged = frames;
+    int64_t previous_activity = s_last_activity;
+    advance_clock(3); ++mock_transfer.received; refresh_transfer_status();
+    assert(s_last_activity > previous_activity && frames == unchanged);
+    previous_activity = s_last_activity;
+    advance_clock(3); refresh_transfer_status();
+    assert(s_last_activity == previous_activity && frames == unchanged);
     fail_transfer_stop=true;unsigned sync_before=card_sync_calls;
     handle_key(1,false);assert(s_view==VIEW_TRANSFER && mock_transfer.running);
     assert(!prepare_card_change() && s_font && card_sync_calls==sync_before);
     fail_transfer_stop=false;handle_key(1,false);assert(s_view==VIEW_SYSTEM && !mock_transfer.running);
+    enter_transfer(); fail_weread_stop = true;
+    handle_power_event(FOLIO_POWER_OFF_REQUEST);
+    assert(s_view == VIEW_TRANSFER && s_transfer_exit_retry && mock_transfer.running);
+    assert(!s_transfer_status.ap_password[0] && !s_transfer_status.url[0]);
+    fail_weread_stop = false; advance_clock(1); refresh_transfer_status();
+    assert(s_view == VIEW_OFF_CONFIRM && !mock_transfer.running && !s_transfer_exit_retry);
+    go_back(); assert(s_view == VIEW_SYSTEM);
+    fail_transfer_start = fail_transfer_stop = true;
+    enter_transfer();
+    assert(s_view == VIEW_TRANSFER && s_transfer_exit_retry);
+    fail_transfer_start = fail_transfer_stop = false;
+    advance_clock(1); refresh_transfer_status();
+    assert(s_view == VIEW_ERROR && !strcmp(s_error,"start failed") && !s_transfer_exit_retry);
+    go_back(); assert(s_view == VIEW_SYSTEM);
     enter_storage();if(s_view!=VIEW_STORAGE)fprintf(stderr,"storage UI: %s\n",s_error);
     assert(s_view==VIEW_STORAGE);save_pgm(directory,"46-storage");
     tap_rect(done_rect());assert(s_view==VIEW_FORMAT_CONFIRM && !s_format_armed && format_calls==0);
@@ -2150,6 +2324,12 @@ static void test_weread(const char* directory,const char* font_path) {
     commands=wr_commands;tap_rect(wr_left(1096));wr_command_is(FOLIO_WR_RETURN_TOC,commands,0);
     commands=wr_commands;tap_rect(back_rect());wr_command_is(FOLIO_WR_RETURN_TOC,commands,0);
     wr_state(FOLIO_WR_BOOK,"已缓存 2 / 8 章。点选章节可下载或更新。");assert(!wr_can_relogin());save_pgm(directory,"61-weread-chapters");
+    commands=wr_commands;tap_rect(wr_repair_button());assert(wr_commands==commands);
+    mock_wr.downloaded=2;mock_wr.partial=true;
+    wr_state(FOLIO_WR_BOOK,"已下载 2 / 8 章。\n可单独补取已下载章节的插图。");
+    save_pgm(directory,"weread-repair-images");
+    tap_rect(wr_repair_button());wr_command_is(FOLIO_WR_REPAIR_IMAGES,commands,0);
+    mock_wr.downloaded=0;mock_wr.partial=false;
     commands=wr_commands;tap_rect(wr_row(3));wr_command_is(FOLIO_WR_DOWNLOAD_CHAPTER,commands,3);
     commands=wr_commands;handle_tap(540,1032);wr_command_is(FOLIO_WR_DOWNLOAD_ALL,commands,0);
     commands=wr_commands;handle_tap(342,1032);wr_command_is(FOLIO_WR_CHECK_SYNC,commands,0);
@@ -2199,6 +2379,11 @@ static void test_weread(const char* directory,const char* font_path) {
     size_t indexed_books=s_book_count;s_book_count=0;
     folio_book_t downloaded={0};
     assert(resolve_book(s_current_book,&downloaded)==&downloaded && downloaded.size);
+    folio_recent_book_t outside_shelf = {0};
+    snprintf(outside_shelf.path,sizeof(outside_shelf.path),"%s",s_current_book);
+    assert(home_book_available(&outside_shelf));
+    assert(!strcmp(book_format("wr-61.wrb"),"微信读书"));
+    assert(!strcmp(book_format("export.EPUB"),"EPUB"));
     open_book(&downloaded,false);assert(s_reader && s_view==VIEW_READING && !strcmp(s_current_book,mock_wr_path));
     s_book_count=indexed_books;
     save_pgm(directory,"69-weread-offline-reader");
@@ -2273,7 +2458,9 @@ static void test_setup(const char* directory) {
     s_wifi_items[0]=(folio_network_ap_t){.ssid="Folio Home",.secured=true,.signal=-43};
     s_wifi_items[1]=(folio_network_ap_t){.ssid="访客网络",.secured=false,.signal=-79};
     snprintf(s_setup_message,sizeof(s_setup_message),"选择网络后输入密码");
+    unsigned queries = wifi_list_queries;
     show_view(VIEW_WIFI,false);save_pgm(directory,"72-wifi-networks");
+    assert(wifi_list_queries == queries + 1);
     tap_rect(wifi_row(0));assert(s_view==VIEW_WIFI_EDIT && !s_wifi_manual);
     unsigned configured=mock_configure_calls;
     tap_rect(done_rect());
@@ -2321,6 +2508,13 @@ static void test_setup(const char* directory) {
     tap_rect(wifi_row(0));go_back();
     assert(s_view==VIEW_WIFI && strstr(s_setup_message,"已连接"));
     handle_tap(480,1032);assert(s_view==VIEW_WIFI_EDIT && s_wifi_manual);
+    unsigned input_frames = frames;
+    tap_rect(catalog_key(27));tap_rect(catalog_key(28));
+    assert(frames == input_frames);
+    snprintf(s_wifi_name,sizeof(s_wifi_name),"a书");
+    tap_rect(catalog_key(27));
+    assert(!strcmp(s_wifi_name,"a") && !s_wifi_name[2] && !s_wifi_name[3]);
+    tap_rect(catalog_key(28));
     tap_rect(catalog_key(0));tap_rect(done_rect());
     assert(!s_wifi_manual && !s_wifi_password[0]);
     tap_rect(done_rect());refresh_setup();
@@ -2337,13 +2531,16 @@ static void test_setup(const char* directory) {
     s_wifi_return=VIEW_SYSTEM;go_back();
     enter_time();save_pgm(directory,"74-time");
     handle_tap(480,830);assert(FOLIO_CLOCK_12H(&s_settings));
+    unsigned clock_writes = settings_writes, clock_frames = frames;
+    handle_tap(480,830);handle_tap(334,830);
+    assert(settings_writes == clock_writes && frames == clock_frames && FOLIO_CLOCK_12H(&s_settings));
     char text[24];ui_clock(text,sizeof(text));assert(!strstr(text,"AM") && !strstr(text,"PM") && strchr(text,':'));
     save_pgm(directory,"75-time-12h");
     unsigned time_frames=frames,time_full=full_frames;int64_t time_idle=s_last_activity;
     uint32_t fixed_controls=screen_hash((EpdRect){48,472,588,720});
     refresh_setup();assert(frames==time_frames);
     advance_clock(60);refresh_setup();
-    assert(frames==time_frames+2 && full_frames==time_full && s_last_activity==time_idle);
+    assert(frames==time_frames+1 && full_frames==time_full && s_last_activity==time_idle);
     assert(screen_hash((EpdRect){48,472,588,720})==fixed_controls);
     save_pgm(directory,"127-time-minute-refresh");
     time_frames=frames;refresh_setup();assert(frames==time_frames);
@@ -2355,6 +2552,9 @@ static void test_setup(const char* directory) {
     save_pgm(directory,"136-time-midnight-refresh");mock_utc=before_midnight;show_view(VIEW_TIME,true);
     uint8_t upper=s_settings.reserved[0]&0xf0;apply_catalog();assert((s_settings.reserved[0]&0xf0)==upper);
     enter_time();handle_tap(342,520);assert(s_view==VIEW_TIME_EDIT);
+    clock_frames = frames;
+    tap_rect(clock_field(s_clock_field));handle_tap(342,800);
+    assert(frames == clock_frames);
     s_clock_edit=(struct tm){.tm_year=124,.tm_mon=0,.tm_mday=31,.tm_hour=23,.tm_min=59};
     s_clock_field=1;change_clock(1);assert(s_clock_edit.tm_mon==1 && s_clock_edit.tm_mday==29);
     s_clock_field=0;change_clock(1);assert(s_clock_edit.tm_year==125 && s_clock_edit.tm_mday==28);
@@ -2380,11 +2580,19 @@ static void test_setup(const char* directory) {
     mock_network.running=mock_network.connected=true;show_view(VIEW_SYSTEM,true);
     show_root(VIEW_HOME);assert(!mock_network.running);
     mock_wifi_saved=true;s_wifi_scanning=s_wifi_connecting=false;show_view(VIEW_WIFI,true);
+    handle_tap(480,1032);assert(s_wifi_manual);
+    snprintf(s_wifi_name,sizeof(s_wifi_name),"Folio Home");
+    tap_rect(done_rect());
+    assert(!s_wifi_manual && s_wifi_secured && s_wifi_saved && !strcmp(s_wifi_password,"saved-password"));
+    tap_rect(catalog_key(28));handle_tap(495,1144);
+    assert(s_view==VIEW_WIFI_EDIT && strstr(s_setup_message,"请输入密码") && mock_configure_calls==configured+3);
+    go_back();
     tap_rect(wifi_row(0));assert(s_wifi_saved && !strcmp(s_wifi_password,"saved-password"));
     save_pgm(directory,"83-wifi-saved-password");
     tap_rect(catalog_key(28));handle_tap(495,1144);
     assert(s_view==VIEW_WIFI_EDIT && mock_wifi_saved && mock_configure_calls==configured+3);
     handle_tap(189,1144);assert(!mock_wifi_saved && !s_wifi_saved && !s_wifi_password[0]);
+    assert(s_wifi_secured);
     save_pgm(directory,"84-wifi-forgotten");go_back();go_back();
     s_settings=saved;mock_utc=saved_utc;show_view(VIEW_SYSTEM,true);
     save_pgm(directory,"77-settings-system");
@@ -2397,6 +2605,13 @@ static void test_keyboard(void) {
     for(unsigned i=0;i<31;++i){EpdRect a=catalog_key(i);assert(a.x>=0 && a.y>=0 && a.x+a.width<=SCREEN_W && a.y+a.height<=1096);
         for(unsigned j=i+1;j<31;++j){EpdRect b=catalog_key(j);assert(a.x+a.width<=b.x || b.x+b.width<=a.x || a.y+a.height<=b.y || b.y+b.height<=a.y);}}
     view_t previous=s_view;show_view(VIEW_CATALOG,true);s_search[0]=0;s_search_keys=0;
+    unsigned unchanged = frames;
+    tap_rect(catalog_key(27));tap_rect(catalog_key(28));
+    handle_tap(100+s_catalog_options.filter*200,270);
+    handle_tap(100+s_catalog_options.sort%2*300,370+s_catalog_options.sort/2*84);
+    assert(frames == unchanged);
+    char field[3] = "ab";
+    assert(!keyboard_edit(0,field,sizeof(field),&s_search_keys) && !strcmp(field,"ab"));
     tap_rect(catalog_key(0));tap_rect(catalog_key(1));assert(!strcmp(s_search,"qw"));
     tap_rect(catalog_key(29));tap_rect(catalog_key(8));assert(!strcmp(s_search,"qw9"));
     tap_rect(catalog_key(28));assert(!s_search[0]);s_search_keys=0;show_view(previous,true);
@@ -2906,6 +3121,7 @@ int main(int argc, char** argv) {
     assert(timed_book->reading_seconds>timed_before);
     save_pgm(argv[2], "04-reading-menu");
     tap_rect(tool_rect(2)); assert(s_view == VIEW_TOOLS && folio_reader_is_bookmarked(s_reader));
+    save_pgm(argv[2], "reading-menu-marked");
     tap_rect(tool_rect(1)); assert(s_view == VIEW_BOOKMARKS); save_pgm(argv[2], "05-bookmarks");
     handle_tap(532, LIST_TOP + 48); assert(s_view == VIEW_BOOKMARKS);
     handle_tap(588, LIST_TOP + 48); assert(s_view == VIEW_BOOKMARK_DELETE);
@@ -2931,6 +3147,20 @@ int main(int argc, char** argv) {
     tap_rect(tool_rect(4));assert(s_view==VIEW_SETTINGS && s_settings_tab==0);
     save_pgm(argv[2], "09-typography");
     unsigned before = s_settings.font_size;
+    s_settings.font_size = 56;
+    show_view(VIEW_SETTINGS,false);
+    uint32_t plus = screen_hash(setting_step(0,1));
+    s_settings.font_size = FOLIO_READING_FONT_MAX - 2;
+    show_view(VIEW_SETTINGS,false);
+    assert(screen_hash(setting_step(0,1)) == plus);
+    tap_rect(setting_step(0,1));
+    assert(s_settings.font_size == FOLIO_READING_FONT_MAX && screen_hash(setting_step(0,1)) != plus);
+    assert(text_width(s_settings.font_size,"慢慢读，慢慢想。") <= 540);
+    save_pgm(argv[2], "typography-max");
+    unsigned writes = settings_writes;
+    tap_rect(setting_step(0,1)); assert(settings_writes == writes);
+    s_settings.font_size = before;
+    show_view(VIEW_SETTINGS,false);
     tap_rect(setting_step(0, 1)); assert(s_settings.font_size == before + 2 && settings_writes > 0);
     assert(folio_font_pixel_height(s_font) == s_settings.font_size);
     tap_rect(setting_step(0, -1)); assert(s_settings.font_size == before);
@@ -2987,10 +3217,47 @@ int main(int argc, char** argv) {
     suspend_device(false);assert(s_view==VIEW_READING && s_reader==locked_reader && s_font==locked_font);
     assert(folio_reader_position(s_reader)==locked_position && folio_activity_total_seconds(s_activity)==locked_seconds);
     assert(card_sync_calls==lock_syncs && last_lock_minutes==0);
+    // Suspend on a live reader, then compare both the sleep frame and the restored page.
+    activity_track(false, false);
+    const char* overlay_path = FOLIO_PICTURE_ROOT "/Active.png";
+    fixture_overlay_png(overlay_path);
+    folio_wallpaper_image_t overlay = {0};
+    char overlay_error[160] = {0};
+    assert(folio_wallpaper_decode_overlay(overlay_path, SCREEN_W, SCREEN_H,
+                                          &overlay, overlay_error, sizeof(overlay_error)));
+    assert(folio_storage_overlay_save_prepared(overlay_path, overlay.pixels, overlay.width,
+                                               overlay.height, overlay_error, sizeof(overlay_error)));
+    folio_wallpaper_image_free(&overlay);
+    uint8_t* awake = malloc(sizeof(screen));
+    uint8_t* asleep = malloc(sizeof(screen));
+    assert(awake && asleep);
+    memcpy(awake, screen, sizeof(screen));
+    assert(draw_lock(false) && !screen[20*SCREEN_W+610]);
+    memcpy(asleep, screen, sizeof(screen));
+    assert(memcmp(awake, asleep, sizeof(screen)));
+    show_view(VIEW_READING, true);
+    expected_lock_frame = asleep;
+    suspend_device(false);
+    expected_lock_frame = NULL;
+    assert(s_view==VIEW_READING && s_reader==locked_reader && s_font==locked_font);
+    assert(folio_reader_position(s_reader)==locked_position && card_sync_calls==lock_syncs);
+    assert(folio_activity_total_seconds(s_activity)==mock_sleep_reading_seconds);
+    // Only the clock in the footer is allowed to change across the sleep.
+    EpdRect clock_area = reader_clock_rect();
+    assert(s_reader_clock_minute == folio_power_unix_time()/60);
+    for (int y = 0; y < SCREEN_H; ++y) {
+        int x = y < clock_area.y ? 0 : clock_area.width;
+        size_t start = (size_t)y * SCREEN_W + x;
+        assert(!memcmp(awake + start, screen + start, SCREEN_W - x));
+    }
+    free(asleep);
+    free(awake);
+    assert(folio_storage_overlay_clear(overlay_error,sizeof(overlay_error)) && !unlink(overlay_path));
+    puts("Lock overlay: live reader, suspend frame, wake pixels, progress and time passed");
     s_settings.auto_shutdown_enabled=1;s_settings.auto_shutdown_minutes=360;
     s_settings.keep_page_on_lock=2;unsigned refreshes=lock_refresh_calls;
     suspend_device(false);assert(s_view==VIEW_READING && s_reader==locked_reader && s_font==locked_font);
-    assert(folio_reader_position(s_reader)==locked_position && folio_activity_total_seconds(s_activity)==locked_seconds);
+    assert(folio_reader_position(s_reader)==locked_position && folio_activity_total_seconds(s_activity)==mock_sleep_reading_seconds);
     assert(lock_refresh_calls==refreshes+1 && card_sync_calls==lock_syncs && last_lock_minutes==360);
     unsigned off_before_timeout=voluntary_off_calls;
     mock_lock_timed_out=true;s_settings.auto_resume=1;

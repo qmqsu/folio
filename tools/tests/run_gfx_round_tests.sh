@@ -13,9 +13,11 @@ compile_gfx() {
         -Wall -Wextra -Werror "$@" -Itools/tests/ui_stubs -Imain \
         tools/tests/test_gfx_round_rects.c main/folio_gfx.c -o "$folio_tmp/gfx_tests"
 }
-if [ -x "$folio_toolchain/clang" ] && [ -d "$folio_sdk" ]; then
-    compile_gfx -isysroot "$folio_sdk" -B"$folio_toolchain"
-else
-    compile_gfx
-fi
-"$folio_tmp/gfx_tests" "$@"
+for mode in -UESP_PLATFORM -DESP_PLATFORM; do
+    if [ -x "$folio_toolchain/clang" ] && [ -d "$folio_sdk" ]; then
+        compile_gfx "$mode" -isysroot "$folio_sdk" -B"$folio_toolchain"
+    else
+        compile_gfx "$mode"
+    fi
+    "$folio_tmp/gfx_tests" "$@"
+done

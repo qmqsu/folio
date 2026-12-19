@@ -143,6 +143,45 @@ static void test_packed_png(void) {
                              "packed-bad-key.png", "packed-rgb.png", "packed-interlaced.png"};
     for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) test_decode(invalid[i], false, 0, 0);
 }
+static void test_large_illustrations(void) {
+    const EpdRect area = {42, 58, 576, 400};
+    const char* names[] = {"diagram.png", "panorama.jpg"};
+    largest_block = 192 * 1024; // The reduced canvas fits, a source plane does not.
+    rejected_blocks = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        char path[1024];
+        path_for(names[i], path);
+        size_t size;
+        uint8_t* source = read_fixture(names[i], &size);
+        assert(source);
+        unsigned w, h;
+        assert(!cover_decode(source, size, &w, &h));
+        assert(!folio_cover_draw_bytes(source, size, framebuffer, area));
+        memset(framebuffer, 33, sizeof(framebuffer));
+        assert(folio_cover_draw_bytes_fit(source, size, framebuffer, area));
+        assert(framebuffer[58*684+42] == 255 && framebuffer[258*684+41] == 33);
+        if (i == 0) {
+            assert(framebuffer[258*684+50] == 17 && framebuffer[258*684+600] == 238);
+        } else {
+            uint8_t gray = framebuffer[258*684+50];
+            assert(gray == 119 || gray == 136);
+        }
+        assert(folio_cover_draw_image_fit(path, framebuffer, area));
+        assert(!folio_cover_draw_bytes_fit(source, size-1, framebuffer, area));
+        assert(!s_work_live && !clipped && !rejected_blocks);
+        printf("illustration: %s passed file and byte rendering\n", names[i]);
+        free(source);
+    }
+    largest_block = SIZE_MAX;
+    const char* invalid[] = {"too-wide.png", "too-wide.jpg", "too-large.png"};
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
+        char path[1024];
+        path_for(invalid[i], path);
+        unsigned w, h;
+        assert(!folio_cover_image_info(path, &w, &h, NULL));
+        assert(!folio_cover_draw_image_fit(path, framebuffer, area));
+    }
+}
 static void test_fragmented_illustration(void) {
     size_t size;
     uint8_t* source = read_fixture("large.jpg", &size); assert(source);
@@ -168,6 +207,7 @@ static void test_fragmented_illustration(void) {
 static void test_image_info(void) {
     const struct { const char* name; unsigned w, h; bool clear; } cases[] = {
         {"large.jpg", 800, 1200, false}, {"wide.png", 400, 100, false},
+        {"diagram.png", 1920, 1080, false}, {"panorama.jpg", 4608, 512, false},
         {"rgba.png", 600, 900, false}, {"transparent.png", 100, 50, true},
         {"clear.png", 720, 436, true}, {"last-dot.png", 720, 436, false},
         {"clear-indexed.png", 11, 3, true}, {"indexed-1.png", 11, 3, false},
@@ -227,6 +267,7 @@ int main(int argc,char**argv) {
     test_scale_coordinates();
     test_wallpaper();
     test_packed_png();
+    test_large_illustrations();
     test_fragmented_illustration();
     test_image_info();
     // Deterministic corruption of the original PNG and JPEG under ASan/UBSan.

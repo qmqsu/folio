@@ -7,6 +7,123 @@
 
 #define WIDTH 684
 #define HEIGHT 1216
+#ifdef ESP_PLATFORM
+// Exercise the packed device path too. Use the driver's point transform as
+// the reference, independent of the renderer's rectangle transform.
+static uint8_t screen[WIDTH * HEIGHT / 2], expected[sizeof(screen)];
+static int rotation;
+int epd_get_rotation(void) { return rotation; }
+int epd_rotated_display_width(void) { return rotation % 2 ? WIDTH : HEIGHT; }
+int epd_rotated_display_height(void) { return rotation % 2 ? HEIGHT : WIDTH; }
+void epd_draw_pixel(int x, int y, uint8_t color, uint8_t* fb) {
+    assert(fb == expected); // Packed rectangles must not use per-pixel callbacks.
+    assert(x >= 0 && x < epd_rotated_display_width());
+    assert(y >= 0 && y < epd_rotated_display_height());
+    int px = x, py = y;
+    switch (rotation) {
+        case EPD_ROT_PORTRAIT: px = epd_width() - 1 - y; py = x; break;
+        case EPD_ROT_INVERTED_LANDSCAPE: px = epd_width() - 1 - x; py = epd_height() - 1 - y; break;
+        case EPD_ROT_INVERTED_PORTRAIT: px = y; py = epd_height() - 1 - x; break;
+    }
+    uint8_t* byte = fb + ((size_t)py * epd_width() + px) / 2;
+    int shift = (px & 1) * 4;
+    *byte = (*byte & ~(15 << shift)) | ((color >> 4) << shift);
+}
+
+// Direct pixel-center distance check, including the inset for an outline.
+static bool inside(EpdRect r, int radius, int inset, int x, int y) {
+    int side = r.width < r.height ? r.width : r.height;
+    if (inset > (side - 1) / 2) return false;
+    if (radius > side / 2) radius = side / 2;
+    int64_t u = (int64_t)x - r.x, v = (int64_t)y - r.y;
+    if (u < inset || u >= r.width - inset || v < inset || v >= r.height - inset) return false;
+    if (radius <= inset) return true;
+    int64_t dx = radius - (u < r.width / 2 ? u : r.width - 1 - u);
+    int64_t dy = radius - (v < r.height / 2 ? v : r.height - 1 - v);
+    dx = dx > 0 ? 2 * dx - 1 : 0;
+    dy = dy > 0 ? 2 * dy - 1 : 0;
+    int64_t diameter = 2 * (radius - inset);
+    return dx * dx + dy * dy <= diameter * diameter;
+}
+
+static void check_packed(EpdRect r, int radius, int stroke, uint8_t color) {
+    memset(screen, 0xa5, sizeof(screen));
+    memcpy(expected, screen, sizeof(screen));
+    for (int y = r.y < 0 ? 0 : r.y; y < epd_rotated_display_height() && y < (int64_t)r.y + r.height; ++y)
+        for (int x = r.x < 0 ? 0 : r.x; x < epd_rotated_display_width() && x < (int64_t)r.x + r.width; ++x)
+            if (inside(r, radius, 0, x, y) && (!stroke || !inside(r, radius, stroke, x, y)))
+                epd_draw_pixel(x, y, color, expected);
+    if (stroke) folio_gfx_round_rect(screen, r, radius, color, stroke);
+    else if (radius) folio_gfx_fill_round_rect(screen, r, radius, color);
+    else folio_gfx_fill_rect(screen, r, color);
+    assert(memcmp(expected, screen, sizeof(screen)) == 0);
+}
+
+static void check_overlay(int w, int h) {
+    static uint8_t overlay[WIDTH * HEIGHT];
+    memset(screen, 0xa5, sizeof(screen));
+    memcpy(expected, screen, sizeof(screen));
+    assert(!folio_gfx_blend_overlay(screen, overlay, w-1, h, rotation));
+    assert(!memcmp(screen, expected, sizeof(screen)));
+    for (int y=0; y<h; ++y) for (int x=0; x<w; ++x) {
+        unsigned gray = (x + y * 7) & 15, alpha = (x * 5 + y * 2) & 15;
+        overlay[y*w+x] = (gray << 4) | alpha;
+        int px = (rotation & 1) ? y : x;
+        if (rotation == EPD_ROT_PORTRAIT || rotation == EPD_ROT_INVERTED_LANDSCAPE)
+            px = epd_width() - 1 - px;
+        unsigned paper = (px & 1) ? 10 : 5;
+        unsigned result = (paper*(15-alpha) + gray*alpha + 7)/15;
+        epd_draw_pixel(x,y,result<<4,expected);
+    }
+    assert(folio_gfx_blend_overlay(screen,overlay,w,h,rotation));
+    assert(!memcmp(screen, expected, sizeof(screen)));
+    // Change between portrait and landscape without selecting the file again.
+    memset(overlay, 0x0f, sizeof(overlay));
+    memset(screen, 0xff, sizeof(screen));
+    memcpy(expected, screen, sizeof(screen));
+    int dw = w > h ? h*h/w : w, dh = w > h ? h : w*w/h;
+    for (int y=0; y<dh; ++y) for (int x=0; x<dw; ++x)
+        epd_draw_pixel(x+(w-dw)/2,y+(h-dh)/2,0,expected);
+    assert(folio_gfx_blend_overlay(screen,overlay,h,w,rotation));
+    assert(!memcmp(screen, expected, sizeof(screen)));
+}
+
+int main(void) {
+    unsigned count = 0;
+    for (rotation = EPD_ROT_LANDSCAPE; rotation <= EPD_ROT_INVERTED_PORTRAIT; ++rotation) {
+        int w = epd_rotated_display_width(), h = epd_rotated_display_height();
+        check_overlay(w,h);
+        // Neighboring 3x3 cells exercise paired writes and shared edge bytes.
+        memset(screen, 0xa5, sizeof(screen));
+        memcpy(expected, screen, sizeof(screen));
+        for (int gray = 0; gray < 16; ++gray) {
+            EpdRect cell = {3 * (gray % 4), 3 * (gray / 4), 3, 3};
+            uint8_t color = (uint8_t)(gray * 16 + 15 - gray);
+            folio_gfx_fill_rect(screen, cell, color);
+            for (int y = cell.y; y < cell.y + 3; ++y)
+                for (int x = cell.x; x < cell.x + 3; ++x)
+                    epd_draw_pixel(x, y, color, expected);
+        }
+        assert(memcmp(expected, screen, sizeof(screen)) == 0);
+        EpdRect cases[] = {
+            {0,0,w,h}, {1,1,1,1}, {2,2,1,1}, {1,0,2,3}, {0,1,3,2},
+            {24,640,636,404}, {11,23,17,14}, {-9,1,42,27}, {3,-8,17,34},
+            {w-21,h-19,31,30}, {w-1,h-1,2,2}, {w,h,4,4},
+            {INT_MIN,INT_MIN,INT_MAX,INT_MAX}, {INT_MAX,INT_MAX,INT_MAX,INT_MAX},
+            {8-INT_MAX,7-INT_MAX,INT_MAX,INT_MAX}, {w-9,h-10,INT_MAX,INT_MAX},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            check_packed(cases[i], 0, 0, (uint8_t)(i * 16 + 3));
+            check_packed(cases[i], 12, 0, 0xff);
+            check_packed(cases[i], 6, 2, 0x74);
+            check_packed(cases[i], INT_MAX, 3, 0x00);
+            count += 4;
+        }
+    }
+    printf("GFX packed: %u rectangle comparisons plus 16 gray levels in all four orientations passed\n", count);
+    return 0;
+}
+#else
 #define WHITE 255
 #define INK 0x70
 static uint8_t screen[WIDTH * HEIGHT], outer[WIDTH * HEIGHT], border[WIDTH * HEIGHT];
@@ -92,3 +209,4 @@ int main(void) {
     printf("GFX rounded rectangles: %u fill/stroke combinations; symmetry, exact masks, inward borders, radius clamp, clipping and empty inputs passed\n",cases);
     return 0;
 }
+#endif

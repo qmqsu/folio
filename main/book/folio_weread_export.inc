@@ -656,6 +656,12 @@ static uint64_t wr_media_fingerprint(const char* id) {
             break;
         }
         uint64_t file = hash_bytes(hash(name, strlen(name)), &st.st_size, sizeof(st.st_size));
+        // FAT timestamps can be identical before and after a same-size repair.
+        if (!strncmp(name, "img-", 4)) {
+            image_type_t type = image_type(path, &st);
+            if (type == IMAGE_IO_ERROR) { fingerprint = 0; break; }
+            file = hash_bytes(file, &type, sizeof(type));
+        }
         fingerprint ^= hash_bytes(file, &st.st_mtime, sizeof(st.st_mtime));
     }
     closedir(dir);

@@ -73,37 +73,20 @@ static unsigned read_utf8(FILE* file, uint32_t* out, bool* valid) {
 
 static unsigned read_gbk(FILE* file, uint32_t* out) {
     int lead = read_byte(file);
-    if (lead == EOF) return 0;
-    if (lead < 0x80) {
-        *out = (uint32_t)lead;
+    if ((unsigned)lead - 0x81u >= 126u) {
+        if (lead == EOF) return 0;
+        *out = lead < 0x80 ? (uint32_t)lead : lead == 0x80 ? 0x20AC : 0xFFFD;
         return 1;
     }
-    if (lead == 0x80) {
-        *out = 0x20AC;
-        return 1;
-    }
-    if (lead < 0x81 || lead > 0xFE) {
-        *out = 0xFFFD;
-        return 1;
-    }
-
     int trail = read_byte(file);
-    if (trail == EOF) {
-        if (ferror(file)) return 0;
+    if (trail < 0x40 || trail > 0xFE || trail == 0x7F) {
+        if (trail == EOF) {
+            if (ferror(file)) return 0;
+        } else if (ungetc(trail, file) == EOF) return 0;
         *out = 0xFFFD;
         return 1;
     }
-    int trail_index;
-    if (trail >= 0x40 && trail <= 0x7E) {
-        trail_index = trail - 0x40;
-    } else if (trail >= 0x80 && trail <= 0xFE) {
-        trail_index = 63 + trail - 0x80;
-    } else {
-        if (ungetc(trail, file) == EOF) return 0;
-        *out = 0xFFFD;
-        return 1;
-    }
-    uint16_t mapped = folio_gbk_table[(lead - 0x81) * 190 + trail_index];
+    uint16_t mapped = folio_gbk_lookup((unsigned)lead, (unsigned)trail);
     *out = mapped ? mapped : 0xFFFD;
     return 2;
 }

@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #include "folio_weread_cache.h"
 
 static bool cancel_now, fat_rename;
@@ -434,6 +435,20 @@ static void test_image_flag(void) {
     folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
     assert(p.chapter_count == 1); free(p.chapters);
     folio_weread_cache_close(w);
+    const char* ids[] = {"10", "20", "30"};
+    const char* wrong[] = {"20", "10", "30"};
+    uint64_t revision = folio_weread_cache_revision(path);
+    assert(!folio_weread_cache_open_images("image_flag", wrong, 3, error, sizeof(error)));
+    w = folio_weread_cache_open_images("image_flag", ids, 3, error, sizeof(error));
+    assert(w && !folio_weread_cache_has_chapter(w, 1));
+    unsigned writes = write_calls;
+    visits = 0;
+    expect(folio_weread_cache_images(w, 0, count_image, &visits)); assert(visits == 1);
+    assert(!folio_weread_cache_write_chapter(w, 1, (const uint8_t*)"x", 1, FOLIO_WEREAD_TEXT, error, sizeof(error)));
+    char output[256];
+    assert(!folio_weread_cache_publish(w, output, sizeof(output), error, sizeof(error)));
+    folio_weread_cache_close(w);
+    assert(writes == write_calls && revision == folio_weread_cache_revision(path));
 }
 static bool check_lazy_image(void* ctx, const char* url, const char* key) {
     assert(!strcmp(url, "../Images/real.png?a=1&b=2"));
@@ -595,6 +610,79 @@ static char* export_member(const char* epub,const char* name) {
     }
     assert(!fclose(f));assert(result);return result;
 }
+static void copy_image_fixture(const char* destination, const char* name) {
+    char fixture[1024];
+    const char* test_file = __FILE__;
+    const char* base = strrchr(test_file, '/');
+    assert(base);
+    snprintf(fixture, sizeof(fixture), "%.*s/fixtures/%s", (int)(base - test_file), test_file, name);
+    FILE* source = fopen(fixture, "rb");
+    FILE* target = fopen(destination, "wb");
+    assert(source && target);
+    unsigned char bytes[1024];
+    size_t n;
+    while ((n = fread(bytes, 1, sizeof(bytes), source))) assert(fwrite(bytes, 1, n, target) == n);
+    assert(!ferror(source) && !fclose(source) && !fclose(target));
+}
+static void test_image_repair(void) {
+    const char* key = "0123456789abcdef";
+    const char* id = "image_repair";
+    folio_weread_cache_writer_t* w = begin(id);
+    assert(folio_storage_lock(WAIT_MS));
+    char tmp[256], png[256], jpg[256], found[256];
+    assert(book_path(path, id));
+    assert(folio_wr_aux(path, FOLIO_WEREAD_IMAGE_PART, tmp, sizeof(tmp)));
+    assert(folio_wr_aux(path, "img-0123456789abcdef.png", png, sizeof(png)));
+    assert(folio_wr_aux(path, "img-0123456789abcdef.jpg", jpg, sizeof(jpg)));
+    fat_rename = true;
+    copy_image_fixture(tmp, "ui-cover-light.png");
+    assert(!folio_weread_install_image(w, "../bad"));
+    assert(folio_weread_install_image(w, key));
+    assert(folio_weread_image_file(path, key, found, sizeof(found)) && !strcmp(found, png));
+    // A second download cannot overwrite a good file, even on a stale cache miss.
+    copy_image_fixture(tmp, "ui-cover-mountain.png");
+    assert(!folio_weread_install_image(w, key));
+    assert(!unlink(tmp));
+
+    // Same length and timestamp, damaged IHDR. Export reuse must distinguish it.
+    struct utimbuf times = {1700000000, 1700000000};
+    assert(!utime(png, &times));
+    uint64_t original = wr_media_fingerprint(id);
+    FILE* f = fopen(png, "r+b");
+    assert(f && !fseek(f, 16, SEEK_SET) && fputc(1, f) != EOF && !fclose(f));
+    assert(!utime(png, &times));
+    assert(!folio_weread_image_file(path, key, found, sizeof(found)));
+    assert(original && wr_media_fingerprint(id) != original);
+    copy_image_fixture(tmp, "ui-cover-light.png");
+    w->media_counted = true;
+    assert(folio_weread_install_image(w, key) && !w->media_counted);
+    assert(!utime(png, &times) && wr_media_fingerprint(id) == original);
+
+    // An incomplete download must not replace even a damaged destination.
+    assert(!truncate(png, 3));
+    copy_image_fixture(tmp, "ui-cover-letter.jpg");
+    struct stat st;
+    assert(!stat(tmp, &st) && !truncate(tmp, st.st_size - 1));
+    assert(!folio_weread_install_image(w, key));
+    assert(!stat(png, &st) && st.st_size == 3 && access(jpg, F_OK));
+    // A stale PNG must not mask the replacement JPEG under the same key.
+    copy_image_fixture(tmp, "ui-cover-letter.jpg");
+    assert(folio_weread_install_image(w, key));
+    assert(folio_weread_image_file(path, key, found, sizeof(found)) && !strcmp(found, jpg));
+    assert(!truncate(jpg, 0));
+    copy_image_fixture(tmp, "ui-cover-letter.jpg");
+    assert(folio_weread_install_image(w, key));
+    assert(folio_weread_image_file(path, key, found, sizeof(found)) && !strcmp(found, jpg));
+    assert(!unlink(png) && !symlink(jpg, png));
+    copy_image_fixture(tmp, "ui-cover-light.png");
+    assert(!folio_weread_install_image(w, key));
+    assert(!lstat(png, &st) && S_ISLNK(st.st_mode));
+    assert(folio_weread_image_file(path, key, found, sizeof(found)) && !strcmp(found, jpg));
+    assert(!unlink(png) && !unlink(tmp));
+    fat_rename = false;
+    folio_storage_unlock();
+    folio_weread_cache_close(w);
+}
 static void test_export_markup_complete(void) {
     // Long identifiers and cover markup used to exceed a 192-byte formatter:
     // ZIP CRCs were valid but the embedded XML was silently truncated.
@@ -602,12 +690,7 @@ static void test_export_markup_complete(void) {
     folio_weread_cache_writer_t* w=begin(id);
     write_chapter(w,0,"<p>正文</p>",FOLIO_WEREAD_XHTML);publish(w);folio_weread_cache_close(w);
     char cover[256],epub[256];assert(folio_wr_aux(path,"cover.png",cover,sizeof(cover)));
-    char fixture[1024];snprintf(fixture,sizeof(fixture),"%s",__FILE__);
-    char* base=strrchr(fixture,'/');assert(base);snprintf(base+1,(size_t)(fixture+sizeof(fixture)-base-1),"fixtures/ui-cover-light.png");
-    FILE* source=fopen(fixture,"rb");assert(source);FILE* f=fopen(cover,"wb");assert(f);
-    unsigned char image[1024];size_t n;
-    while((n=fread(image,1,sizeof(image),source)))assert(fwrite(image,1,n,f)==n);
-    assert(!ferror(source));assert(!fclose(source));assert(!fclose(f));
+    copy_image_fixture(cover, "ui-cover-light.png");
     expect(folio_weread_cache_export(path,epub,sizeof(epub),error,sizeof(error)));
     char* xml=export_member(epub,"OEBPS/cover.xhtml");
     assert(strstr(xml,"src=\"cover.png\""));
@@ -648,7 +731,7 @@ int main(void) {
     test_exact_mapping(); test_illustration_offsets(); test_partial_resume_change(); test_crash_and_corruption(); test_bounds_and_failures(); test_checkpoint_torn();
     test_revision_and_maximum_toc(); test_publish_reuse_integrity();
     test_public_names();
-    test_image_flag();
+    test_image_flag(); test_image_repair();
     test_legacy_image_upgrade();
     test_legacy_manifest_upgrade();
     test_paths_and_invalid_pointer(); test_converter_adversarial(); test_epub_export_recovery();test_export_markup_complete();

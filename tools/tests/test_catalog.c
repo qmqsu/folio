@@ -354,23 +354,35 @@ static void test_v1_reading_migration(void) {
     assert(m&&m->reading_seconds==UINT64_MAX&&m->lastread_utc==456&&m->read);
     folio_catalog_free(catalog);puts("catalog v1 migration: recency preserved, per-book seconds persist, overflow saturates");
 }
+static size_t pinyin_bytes(void) {
+    return sizeof(catalog_pinyin_syllables) + sizeof(catalog_pinyin_pages) + sizeof(catalog_pinyin_masks)
+        + sizeof(catalog_pinyin_starts) + sizeof(catalog_pinyin_ids);
+}
 static void test_pinyin_table(void) {
-    size_t count = sizeof(catalog_pinyin_map) / sizeof(catalog_pinyin_map[0]);
-    assert(count == 44348);
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t value = catalog_pinyin_map[i];
-        assert((value & 511) < sizeof(catalog_pinyin_syllables) / sizeof(catalog_pinyin_syllables[0]));
-        assert(!i || catalog_pinyin_map[i - 1] >> 9 < value >> 9);
-        assert(pinyin(value >> 9) == catalog_pinyin_syllables[value & 511]);
+    uint32_t hash = HASH_START;
+    size_t count = 0;
+    // Hash the 1.1.7 mapping sequence (LE32 code point, ASCII reading, NUL).
+    for (uint32_t cp = 0; cp <= 0x10ffff; ++cp) {
+        const char* syllable = pinyin(cp);
+        if (!syllable) continue;
+        size_t length = strnlen(syllable, sizeof(catalog_pinyin_syllables[0]));
+        assert(length && length < sizeof(catalog_pinyin_syllables[0]));
+        uint8_t code[4];
+        write32(code, cp);
+        hash = hash_bytes(hash, code, sizeof(code));
+        hash = hash_bytes(hash, syllable, length + 1);
+        ++count;
     }
-    assert(!pinyin('A') && !pinyin(0x10ffff));
+    assert(count == 44348 && count == PINYIN_ENTRY_COUNT && hash == UINT32_C(0xdf9f04d1));
+    assert(pinyin_bytes() <= 70 * 1024);
+    assert(!pinyin('A') && !pinyin(0x10ffff) && !pinyin(UINT32_MAX));
     assert(!strcmp(pinyin(0x4e2d), "zhong") && !strcmp(pinyin(0x5415), "lv"));
-    puts("pinyin table: all 44,348 mappings sorted, bounded and binary-searchable passed");
+    puts("pinyin table: full Unicode sweep and all 44,348 original mappings passed");
 }
 int main(void) {
     assert(mkdir(FOLIO_SD_ROOT, 0700) == 0 && mkdir(FOLIO_SD_ROOT "/books", 0700) == 0);
     test_v1_reading_migration(); test_pinyin_table(); test_features(); test_weread_metadata(); test_boundaries(); test_recovery(); test_capacity(); test_corrupt_records();
     printf("Catalog tests passed; catalog RAM %zu bytes, flash pinyin table %zu bytes\n", sizeof(folio_catalog_t),
-           sizeof(catalog_pinyin_map) + sizeof(catalog_pinyin_syllables));
+           pinyin_bytes());
     return 0;
 }

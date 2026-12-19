@@ -26,27 +26,35 @@
 #include <time.h>
 
 #include "folio_transfer_page.inc"
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include "folio_pdf_miniz.h"
 #ifdef ESP_PLATFORM
 #include "esp_sntp.h"
 #include "esp_log.h"
 _Static_assert(CONFIG_LWIP_SNTP_MAX_SERVERS>=3,"Folio requires three SNTP server slots");
 #endif
 static atomic_bool s_scan_done;
+static bool s_scan_ready;
 static bool s_time_sync;
 static int64_t s_next_auto_sync;
 static void start_time_sync(void);
 static void stop_time_sync(bool discard_pending);
 
 static httpd_handle_t s_server;
+// While set, only the shutdown worker may touch s_server.
+static atomic_bool s_http_stop_busy;
 static esp_netif_t *s_ap, *s_sta;
 static esp_event_handler_instance_t s_wifi_handler, s_ip_handler;
 static bool s_wifi_initialized, s_wifi_started, s_own_loop;
 static atomic_bool s_sta_requested;
+static atomic_bool s_connect_on_start;
 static atomic_uint s_retries;
 static atomic_bool s_stopping;
 static atomic_bool s_station_only;
 static _Atomic(TaskHandle_t) s_http_task;
 static int64_t s_request_deadline;
+#define REQUEST_IDLE_US INT64_C(300000000)
+#define UPLOAD_LIMIT_US INT64_C(1800000000)
 static portMUX_TYPE s_mux=portMUX_INITIALIZER_UNLOCKED;
 static folio_transfer_status_t s_status;
 static char s_token[33], s_ap_ip[16], s_sta_ip[16];
@@ -153,45 +161,8 @@ static bool credentials_valid(const credentials_t* c) {
 #define WIFI_PROFILE_LIMIT 8
 #define WIFI_PROFILE_MAGIC UINT32_C(0x46575031)
 typedef struct {uint32_t magic;uint8_t count,active,reserved[2];credentials_t items[WIFI_PROFILE_LIMIT];} wifi_profiles_t;
-static bool profiles_load(wifi_profiles_t* profiles) {
-    memset(profiles,0,sizeof(*profiles));profiles->magic=WIFI_PROFILE_MAGIC;
-    if(nvs_flash_init()!=ESP_OK)return false;
-    nvs_handle_t h;esp_err_t result=nvs_open("folio_wifi",NVS_READONLY,&h);
-    if(result==ESP_ERR_NVS_NOT_FOUND)return true;
-    if(result!=ESP_OK)return false;
-    size_t size=sizeof(*profiles);result=nvs_get_blob(h,"profiles",profiles,&size);
-    if(result==ESP_ERR_NVS_NOT_FOUND){
-        memset(profiles,0,sizeof(*profiles));profiles->magic=WIFI_PROFILE_MAGIC;
-        size=sizeof(credentials_t);result=nvs_get_blob(h,"sta",&profiles->items[0],&size);
-        if(result==ESP_OK && size==sizeof(credentials_t) && credentials_valid(&profiles->items[0]))profiles->count=1;
-        else if(result!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return false;}
-        nvs_close(h);return true;
-    }
-    nvs_close(h);
-    if(result!=ESP_OK || size!=sizeof(*profiles) || profiles->magic!=WIFI_PROFILE_MAGIC || profiles->count>WIFI_PROFILE_LIMIT ||
-       (profiles->count && profiles->active>=profiles->count))return false;
-    for(unsigned i=0;i<profiles->count;++i){
-        if(!credentials_valid(&profiles->items[i]))return false;
-        for(unsigned j=0;j<i;++j)if(!strcmp(profiles->items[i].ssid,profiles->items[j].ssid))return false;
-    }
-    // Older firmware kept insertion order and stored the last selection separately.
-    if (profiles->count && profiles->active != profiles->count - 1) {
-        credentials_t selected = profiles->items[profiles->active];
-        unsigned after = profiles->count - profiles->active - 1;
-        memmove(&profiles->items[profiles->active], &profiles->items[profiles->active + 1],
-                after * sizeof(credentials_t));
-        profiles->active = profiles->count - 1;
-        profiles->items[profiles->active] = selected;
-        wipe(&selected, sizeof(selected));
-    }
-    return true;
-}
-static bool profiles_save(const wifi_profiles_t* profiles) {
-    nvs_handle_t h;if(nvs_open("folio_wifi",NVS_READWRITE,&h)!=ESP_OK)return false;
-    esp_err_t result=nvs_set_blob(h,"profiles",profiles,sizeof(*profiles));
-    if(result==ESP_OK)result=nvs_commit(h);
-    nvs_close(h);return result==ESP_OK;
-}
+typedef enum { PROFILE_ERROR, PROFILE_SINGLE, PROFILE_LIST } profile_store_t;
+
 static void remove_profile(wifi_profiles_t* profiles, unsigned index) {
     --profiles->count;
     memmove(&profiles->items[index], &profiles->items[index + 1],
@@ -199,20 +170,127 @@ static void remove_profile(wifi_profiles_t* profiles, unsigned index) {
     wipe(&profiles->items[profiles->count], sizeof(credentials_t));
     profiles->active = profiles->count ? profiles->count - 1 : 0;
 }
-static bool credentials_save(const credentials_t* credentials) {
+
+static unsigned profile_index(const wifi_profiles_t* profiles, const char* ssid) {
+    unsigned i = 0;
+    while (i < profiles->count && strcmp(profiles->items[i].ssid, ssid)) ++i;
+    return i;
+}
+
+static void normalize_profiles(wifi_profiles_t* profiles) {
+    unsigned count = profiles->count;
+    // Older firmware stored the last selection separately from insertion order.
+    if (profiles->active + 1u < count) {
+        credentials_t selected = profiles->items[profiles->active];
+        memmove(&profiles->items[profiles->active], &profiles->items[profiles->active + 1],
+                (count - profiles->active - 1) * sizeof(credentials_t));
+        profiles->items[count - 1] = selected;
+        wipe(&selected, sizeof(selected));
+    }
+    // Compact only declared slots. Prefer the last valid nonempty password.
+    profiles->count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const credentials_t* item = &profiles->items[i];
+        if (!credentials_valid(item)) continue;
+        unsigned previous = profile_index(profiles, item->ssid);
+        if (previous < profiles->count) {
+            if (!item->password[0] && profiles->items[previous].password[0]) continue;
+            remove_profile(profiles, previous);
+        }
+        profiles->items[profiles->count++] = *item;
+    }
+    profiles->active = profiles->count ? profiles->count - 1 : 0;
+    wipe(profiles->items + profiles->count, (WIFI_PROFILE_LIMIT - profiles->count) * sizeof(credentials_t));
+}
+
+static profile_store_t profiles_load(wifi_profiles_t* profiles) {
+    memset(profiles, 0, sizeof(*profiles));
+    profiles->magic = WIFI_PROFILE_MAGIC;
+    if (nvs_flash_init() != ESP_OK) return PROFILE_ERROR;
+    nvs_handle_t h;
+    esp_err_t result = nvs_open("folio_wifi", NVS_READONLY, &h);
+    if (result == ESP_ERR_NVS_NOT_FOUND) return PROFILE_SINGLE;
+    if (result != ESP_OK) return PROFILE_ERROR;
+    size_t size = sizeof(*profiles);
+    result = nvs_get_blob(h, "profiles", profiles, &size);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        memset(profiles, 0, sizeof(*profiles));
+        profiles->magic = WIFI_PROFILE_MAGIC;
+        size = sizeof(credentials_t);
+        result = nvs_get_blob(h, "sta", &profiles->items[0], &size);
+        nvs_close(h);
+        if (result == ESP_OK && size == sizeof(credentials_t) && credentials_valid(&profiles->items[0])) {
+            profiles->count = 1;
+        } else {
+            // A malformed legacy entry cannot invalidate future saves.
+            if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND &&
+                !(result == ESP_ERR_NVS_INVALID_LENGTH && size > sizeof(credentials_t))) return PROFILE_ERROR;
+            wipe(&profiles->items[0], sizeof(credentials_t));
+        }
+        return PROFILE_SINGLE;
+    }
+    nvs_close(h);
+    if (result != ESP_OK || size != sizeof(*profiles) || profiles->magic != WIFI_PROFILE_MAGIC ||
+        profiles->count > WIFI_PROFILE_LIMIT) return PROFILE_ERROR;
+    normalize_profiles(profiles);
+    return PROFILE_LIST;
+}
+
+static esp_err_t profiles_save(const wifi_profiles_t* profiles, profile_store_t source) {
+    nvs_handle_t h;
+    esp_err_t result = nvs_open("folio_wifi", NVS_READWRITE, &h);
+    if (result != ESP_OK) return result;
+    profile_store_t target = PROFILE_LIST;
+    if (source == PROFILE_SINGLE && !profiles->count) {
+        target = PROFILE_SINGLE;
+        result = nvs_erase_key(h, "sta");
+    } else {
+        result = nvs_set_blob(h, "profiles", profiles, sizeof(*profiles));
+        // A list always shadows sta, even when it is empty.
+        if (result == ESP_ERR_NVS_NOT_ENOUGH_SPACE && source == PROFILE_SINGLE && profiles->count == 1) {
+            target = PROFILE_SINGLE;
+            result = nvs_set_blob(h, "sta", profiles->items, sizeof(credentials_t));
+        }
+    }
+    if (result == ESP_OK) result = nvs_commit(h);
+    if (result == ESP_OK) {
+        wifi_profiles_t check;
+        if (profiles_load(&check) != target || memcmp(&check, profiles, sizeof(check))) result = ESP_FAIL;
+        wipe(&check, sizeof(check));
+    }
+    // Retire the old credential only after the full list survives a readback.
+    if (result == ESP_OK && target == PROFILE_LIST) {
+        result = nvs_erase_key(h, "sta");
+        if (result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
+        else if (result == ESP_OK) result = nvs_commit(h);
+    }
+    nvs_close(h);
+    return result;
+}
+
+static bool credentials_save(const credentials_t* credentials, char* error, size_t cap) {
     wifi_profiles_t profiles;
-    bool okay = profiles_load(&profiles);
-    if (okay) {
-        unsigned i = 0;
-        while (i < profiles.count && strcmp(profiles.items[i].ssid, credentials->ssid)) ++i;
-        bool unchanged = i < profiles.count && i == profiles.active &&
-                         !strcmp(profiles.items[i].password, credentials->password);
-        if (!unchanged) {
+    profile_store_t source = profiles_load(&profiles);
+    bool okay = false;
+    if (source == PROFILE_ERROR) {
+        snprintf(error, cap, "无法读取已保存的 Wi-Fi，请重试。");
+    } else {
+        unsigned i = profile_index(&profiles, credentials->ssid);
+        if (i < profiles.count && profiles.items[i].password[0] && !credentials->password[0]) {
+            snprintf(error, cap, "此网络已保存密码，请先忘记网络再留空。");
+        } else if (i < profiles.count && i == profiles.active &&
+                   !strcmp(profiles.items[i].password, credentials->password)) {
+            okay = true;
+        } else {
             if (i < profiles.count) remove_profile(&profiles, i);
             else if (profiles.count == WIFI_PROFILE_LIMIT) remove_profile(&profiles, 0);
             profiles.active = profiles.count++;
             profiles.items[profiles.active] = *credentials;
-            okay = profiles_save(&profiles);
+            esp_err_t result = profiles_save(&profiles, source);
+            okay = result == ESP_OK;
+            if (result == ESP_ERR_NVS_NOT_ENOUGH_SPACE || result == ESP_ERR_NVS_NO_FREE_PAGES)
+                snprintf(error, cap, "设备存储空间不足，Wi-Fi 密码未能保存。");
+            else if (!okay) snprintf(error, cap, "Wi-Fi 密码未能保存，请重试。");
         }
     }
     wipe(&profiles, sizeof(profiles));
@@ -231,16 +309,31 @@ bool folio_network_saved_password(const char* ssid,char* password,size_t cap) {
     wifi_profiles_t profiles;bool found=false;
     if(profiles_load(&profiles))for(unsigned i=0;i<profiles.count;++i)if(!strcmp(ssid,profiles.items[i].ssid)){
         if(password && cap)snprintf(password,cap,"%s",profiles.items[i].password);
-        found=true;break;
+        found=password!=NULL || profiles.items[i].password[0]!=0;break;
     }
     wipe(&profiles,sizeof(profiles));return found;
 }
+uint32_t folio_network_saved_mask(const folio_network_ap_t* items, size_t count) {
+    if (!items || !count) return 0;
+    if (count > 32) count = 32;
+    wifi_profiles_t profiles;
+    uint32_t mask = 0;
+    if (profiles_load(&profiles) != PROFILE_ERROR) {
+        for (size_t i = 0; i < count; ++i) {
+            unsigned index = profile_index(&profiles, items[i].ssid);
+            if (index < profiles.count && profiles.items[index].password[0])
+                mask |= UINT32_C(1) << i;
+        }
+    }
+    wipe(&profiles, sizeof(profiles));
+    return mask;
+}
 bool folio_network_forget(const char* ssid,char* error,size_t cap) {
     if(!ssid || !folio_network_stop()){snprintf(error,cap,"网络正在关闭，请稍后再试。");return false;}
-    wifi_profiles_t profiles;bool okay=profiles_load(&profiles);
+    wifi_profiles_t profiles;profile_store_t source=profiles_load(&profiles);bool okay=source!=PROFILE_ERROR;
     if(okay)for(unsigned i=0;i<profiles.count;++i)if(!strcmp(ssid,profiles.items[i].ssid)){
         remove_profile(&profiles, i);
-        okay=profiles_save(&profiles);break;
+        okay=profiles_save(&profiles,source)==ESP_OK;break;
     }
     wipe(&profiles,sizeof(profiles));
     if(!okay){snprintf(error,cap,"未能忘记网络，请重试。");return false;}
@@ -248,12 +341,16 @@ bool folio_network_forget(const char* ssid,char* error,size_t cap) {
     if(!strcmp(s_ram_credentials.ssid,ssid)){wipe(&s_ram_credentials,sizeof(s_ram_credentials));s_have_credentials=false;}
     portEXIT_CRITICAL(&s_mux);return true;
 }
+static bool network_in_use(void) {
+    return atomic_load(&s_http_stop_busy) || s_server || s_ap || s_sta ||
+        s_wifi_initialized || s_wifi_started || s_own_loop;
+}
 bool folio_transfer_forget_wifi(void) {
-    if(s_server || s_ap || s_sta || s_wifi_initialized || s_wifi_started || s_own_loop)return false;
+    if(network_in_use())return false;
     if(nvs_flash_init()!=ESP_OK)return false;
     nvs_handle_t h;esp_err_t result=nvs_open("folio_wifi",NVS_READWRITE,&h);
     if(result!=ESP_OK)return false;
-    const char* keys[]={"profiles","sta"};
+    const char* keys[]={"sta","profiles"};
     for(unsigned i=0;i<2 && result==ESP_OK;++i){result=nvs_erase_key(h,keys[i]);if(result==ESP_ERR_NVS_NOT_FOUND)result=ESP_OK;}
     if(result==ESP_OK)result=nvs_commit(h);
     nvs_close(h);
@@ -270,17 +367,26 @@ static bool station_configure(const credentials_t* credentials,bool remember,cha
     wifi.sta.pmf_cfg.capable=true;
     wifi.sta.scan_method=WIFI_ALL_CHANNEL_SCAN;
     wifi.sta.sort_method=WIFI_CONNECT_AP_BY_SIGNAL;
-    s_sta_requested=false;
-    if(s_wifi_started) esp_wifi_disconnect();
-    esp_err_t result=esp_wifi_set_config(WIFI_IF_STA,&wifi); wipe(&wifi,sizeof(wifi));
-    if(result!=ESP_OK || (remember && !credentials_save(credentials))) { snprintf(error,cap,"无法配置 Wi-Fi 或保存密码。"); return false; }
-    int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
+    // Replacing a station can fail after disconnecting. Retire its lease first.
     portENTER_CRITICAL(&s_mux);
-    s_ram_credentials=*credentials;s_have_credentials=true;s_connecting=true;s_connect_deadline=deadline;
+    s_sta_requested=false;s_connect_on_start=false;s_connecting=false;
     s_awaiting_ip=false;s_last_disconnect=0;s_last_rssi=0;s_retry_at=0;
     s_status.sta_connected=false;s_status.sta_url[0]=0;s_sta_ip[0]=0;
     portEXIT_CRITICAL(&s_mux);
-    s_retries=0; s_sta_requested=true;
+    if(s_wifi_started && !s_station_only) esp_wifi_disconnect();
+    esp_err_t result=esp_wifi_set_config(WIFI_IF_STA,&wifi); wipe(&wifi,sizeof(wifi));
+    if(result!=ESP_OK) { snprintf(error,cap,"无法配置 Wi-Fi，请重试。"); return false; }
+    if(remember && !credentials_save(credentials,error,cap))return false;
+    int64_t deadline=esp_timer_get_time()+INT64_C(30000000);
+    portENTER_CRITICAL(&s_mux);
+    if (atomic_load(&s_stopping)) {
+        portEXIT_CRITICAL(&s_mux);
+        snprintf(error,cap,"正在关闭网络，请稍后重试。");
+        return false;
+    }
+    s_ram_credentials=*credentials;s_have_credentials=true;s_connecting=true;s_connect_deadline=deadline;
+    s_retries=0; s_sta_requested=true;s_connect_on_start=!s_wifi_started;
+    portEXIT_CRITICAL(&s_mux);
     if(s_wifi_started && esp_wifi_connect()!=ESP_OK) { s_sta_requested=false;portENTER_CRITICAL(&s_mux);s_connecting=false;portEXIT_CRITICAL(&s_mux);snprintf(error,cap,"无法开始连接 Wi-Fi，请重试。"); return false; }
     set_message(s_station_only?"正在连接 Wi-Fi。":"正在连接 Wi-Fi，小纸热点仍可使用。"); return true;
 }
@@ -315,9 +421,15 @@ static void network_event(void* arg,esp_event_base_t base,int32_t id,void* data)
     (void)arg;
     if(atomic_load(&s_stopping)) return;
     if(base==WIFI_EVENT && id==WIFI_EVENT_SCAN_DONE)atomic_store(&s_scan_done,true);
-    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_START && s_sta_requested)connect_station();
-    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_CONNECTED && s_sta_requested) {
-        portENTER_CRITICAL(&s_mux);s_awaiting_ip=true;s_retry_at=0;portEXIT_CRITICAL(&s_mux);
+    // A bandwidth retry can trigger another START while the saved profile
+    // is already connecting. Only the first startup needs a connect here.
+    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_START &&
+       atomic_exchange(&s_connect_on_start,false) && s_sta_requested)connect_station();
+    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_CONNECTED) {
+        portENTER_CRITICAL(&s_mux);
+        if(!s_sta_requested){portEXIT_CRITICAL(&s_mux);return;}
+        s_awaiting_ip=true;s_retry_at=0;
+        portEXIT_CRITICAL(&s_mux);
 #if defined(ESP_PLATFORM) && defined(CONFIG_FOLIO_USB_DEBUG) && CONFIG_FOLIO_USB_DEBUG
         const wifi_event_sta_connected_t* link=data;
         if(link)ESP_LOGI("folio_wifi","Associated channel=%u auth=%d, awaiting IP",link->channel,link->authmode);
@@ -354,12 +466,16 @@ static void network_event(void* arg,esp_event_base_t base,int32_t id,void* data)
         }
     }
     if(base==IP_EVENT && id==IP_EVENT_STA_GOT_IP) {
-        if(!s_sta_requested)return;
-        ip_event_got_ip_t* event=data; char ip[16],url[128];
+        const ip_event_got_ip_t* event=data;
+        if(!s_sta_requested || !event || event->esp_netif!=s_sta || !event->ip_info.ip.addr)return;
+        char ip[16],url[128];
         snprintf(ip,sizeof(ip),IPSTR,IP2STR(&event->ip_info.ip));
         if(s_station_only)url[0]=0;else snprintf(url,sizeof(url),"http://%s/",ip);
+        int64_t now=esp_timer_get_time();
         portENTER_CRITICAL(&s_mux);
-        if(!s_sta_requested){portEXIT_CRITICAL(&s_mux);return;}
+        expire_station_locked(now);
+        // DHCP can renew a live lease, but a queued event must not revive a lost link.
+        if(!s_sta_requested || (!s_awaiting_ip && !s_status.sta_connected)){portEXIT_CRITICAL(&s_mux);return;}
         snprintf(s_sta_ip,sizeof(s_sta_ip),"%s",ip);snprintf(s_status.sta_url,sizeof(s_status.sta_url),"%s",url);
         s_status.sta_connected=true;s_connecting=false;s_connect_deadline=0;
         s_awaiting_ip=false;s_last_disconnect=0;s_last_rssi=0;s_retry_at=0;
@@ -400,7 +516,7 @@ static bool host_allowed(httpd_req_t* req) {
 }
 static bool authorized(httpd_req_t* req,bool token_required) {
     s_http_task=xTaskGetCurrentTaskHandle();
-    s_request_deadline=esp_timer_get_time()+INT64_C(300000000);
+    s_request_deadline=esp_timer_get_time()+REQUEST_IDLE_US;
     if(atomic_load(&s_stopping) || !host_allowed(req)) { json_error(req,"403 Forbidden","访问来源无效，请使用小纸显示的网址。"); return false; }
     if(token_required) {
         char token[33];
@@ -426,11 +542,59 @@ static bool body(httpd_req_t* req,char* buffer,size_t cap) {
     }
     buffer[read]=0; return read==req->content_len && !memchr(buffer,0,read);
 }
+// Only use gzip when explicitly advertised. Fall back for weighted or unknown lists.
+static bool accepts_gzip(httpd_req_t* req) {
+    char encodings[128];
+    if (httpd_req_get_hdr_value_str(req,"Accept-Encoding",encodings,sizeof(encodings)) != ESP_OK ||
+        strchr(encodings,';')) return false;
+    const char* p = encodings;
+    while (*p) {
+        p += strspn(p," \t,");
+        size_t size = strcspn(p,",");
+        size_t end = size;
+        while (end && (p[end-1] == ' ' || p[end-1] == '\t')) --end;
+        if (end == 4 && !strncasecmp(p,"gzip",4)) return true;
+        p += size;
+    }
+    return false;
+}
+
+static char* plain_transfer_page(void) {
+    // The generated gzip has a fixed header and trailer. Keep the dictionary
+    // in the output buffer and the decoder off the HTTP task's stack.
+    tinfl_decompressor* stream = malloc(sizeof(*stream));
+    if (!stream) return NULL;
+    uint8_t* html = malloc(TRANSFER_PAGE_BYTES + 1);
+    if (html) {
+        tinfl_init(stream);
+        size_t input = sizeof(transfer_page_gzip) - 18, output = TRANSFER_PAGE_BYTES + 1;
+        tinfl_status status = tinfl_decompress(stream,transfer_page_gzip+10,&input,
+            html,html,&output,TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        if (status != TINFL_STATUS_DONE || output != TRANSFER_PAGE_BYTES ||
+            input != sizeof(transfer_page_gzip) - 18) {
+            free(html);
+            html = NULL;
+        }
+    }
+    free(stream);
+    return (char*)html;
+}
+
 static esp_err_t page_handler(httpd_req_t* req) {
     if(!authorized(req,false))return ESP_FAIL;
+    bool gzip = accepts_gzip(req);
+    char* plain = gzip ? NULL : plain_transfer_page();
+    if (!gzip && !plain) return json_error(req,"503 Service Unavailable","请稍后重试。");
     response_headers(req); httpd_resp_set_type(req,"text/html; charset=utf-8");
     httpd_resp_set_hdr(req,"Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-    return httpd_resp_send(req,transfer_page,HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_hdr(req,"Vary","Accept-Encoding");
+    if (gzip) {
+        if (httpd_resp_set_hdr(req,"Content-Encoding","gzip") != ESP_OK) return ESP_FAIL;
+        return httpd_resp_send(req,(const char*)transfer_page_gzip,sizeof(transfer_page_gzip));
+    }
+    esp_err_t result = httpd_resp_send(req,plain,TRANSFER_PAGE_BYTES);
+    free(plain);
+    return result;
 }
 static esp_err_t success(httpd_req_t* req) {
     response_headers(req); httpd_resp_set_type(req,"application/json"); return httpd_resp_send(req,"{\"ok\":true}",HTTPD_RESP_USE_STRLEN);
@@ -481,17 +645,20 @@ static esp_err_t upload_handler(httpd_req_t* req) {
     if(result==FOLIO_UPLOAD_OK && !chunk){capacity=4096;chunk=malloc(capacity);}
     if(result==FOLIO_UPLOAD_OK && !chunk)result=FOLIO_UPLOAD_IO;
     portENTER_CRITICAL(&s_mux);s_status.busy=result==FOLIO_UPLOAD_OK;s_status.received=0;s_status.total=(uint32_t)req->content_len;portEXIT_CRITICAL(&s_mux);
-    int64_t started=esp_timer_get_time(), last_data=started;
+    const int64_t upload_deadline=s_request_deadline-REQUEST_IDLE_US+UPLOAD_LIMIT_US;
     size_t remaining=req->content_len;
     while(!result && remaining) {
-        int64_t now=esp_timer_get_time();
-        if(atomic_load(&s_stopping) || now-last_data>INT64_C(300000000) || now-started>INT64_C(1800000000)){result=FOLIO_UPLOAD_TRUNCATED;break;}
+        if(atomic_load(&s_stopping)){result=FOLIO_UPLOAD_TRUNCATED;break;}
         size_t available=capacity-buffered;
         int n=httpd_req_recv(req,chunk+buffered,remaining<available?remaining:available);
+        int64_t now=esp_timer_get_time();
+        if(now>s_request_deadline || atomic_load(&s_stopping)){result=FOLIO_UPLOAD_TRUNCATED;break;}
         if(n==HTTPD_SOCK_ERR_TIMEOUT)continue;
         if(n<=0 || (size_t)n>remaining || (size_t)n>available){result=FOLIO_UPLOAD_TRUNCATED;break;}
+        // Validation and publish check the same deadline as the receive loop.
+        s_request_deadline=now+REQUEST_IDLE_US;
+        if(s_request_deadline>upload_deadline)s_request_deadline=upload_deadline;
         remaining-=(size_t)n;buffered+=(size_t)n;
-        last_data=esp_timer_get_time();
         if(buffered==capacity || !remaining){
             result=folio_upload_write(upload,chunk,buffered);
             buffered=0;
@@ -499,7 +666,7 @@ static esp_err_t upload_handler(httpd_req_t* req) {
         portENTER_CRITICAL(&s_mux);s_status.received=(uint32_t)(req->content_len-remaining);portEXIT_CRITICAL(&s_mux);
     }
     free(chunk);
-    if(!result && atomic_load(&s_stopping))result=FOLIO_UPLOAD_TRUNCATED;
+    if(!result && folio_io_cancelled())result=FOLIO_UPLOAD_TRUNCATED;
     if(!result){set_message("正在校验上传文件。");result=folio_upload_finish(&upload,error,sizeof(error));}
     else folio_upload_abort(&upload);
     bool saved_only=!result && folio_transfer_saved_only(target,kind);
@@ -639,8 +806,8 @@ static bool prepare_directories(char* error,size_t cap) {
 
 bool folio_transfer_start(const folio_transfer_config_t* config,char* error,size_t cap) {
     char fallback[160];if(!error||!cap){error=fallback;cap=sizeof(fallback);}error[0]=0;
-    if(s_server || s_ap || s_sta || s_wifi_initialized || s_wifi_started || s_own_loop) {
-        if(s_server && !atomic_load(&s_stopping))return true;
+    if(network_in_use()) {
+        if(!atomic_load(&s_stopping) && s_server)return true;
         snprintf(error,cap,"上次传书尚未停止，请重试关闭。");return false;
     }
     if(!prepare_directories(error,cap))return false;
@@ -700,7 +867,7 @@ static bool network_start(bool require_clock,bool scan,char* error,size_t cap) {
     if(require_clock && (now<FOLIO_UTC_MIN || now>FOLIO_UTC_MAX) && !set_utc(folio_power_unix_time(),false)) {
         snprintf(error,cap,"请先在日期与时间页面校准时间。");return false;
     }
-    if(s_server || s_ap || s_sta || s_wifi_initialized || s_wifi_started || s_own_loop) {
+    if(network_in_use()) {
         if(s_station_only && s_wifi_started && !atomic_load(&s_stopping)) {
             folio_network_status_t state;folio_network_get_status(&state);
             if(state.connected || state.connecting)return true;
@@ -739,9 +906,11 @@ bool folio_network_configure(const char* ssid,const char* password,char* error,s
     }
     snprintf(c.ssid,sizeof(c.ssid),"%s",ssid);snprintf(c.password,sizeof(c.password),"%s",password);
     if(!credentials_valid(&c)){wipe(&c,sizeof(c));snprintf(error,cap,"密码为空或 8–63 个英文字符。");return false;}
-    if(!credentials_save(&c)){wipe(&c,sizeof(c));snprintf(error,cap,"Wi-Fi 密码未能保存，请重试。");return false;}
+    if(!credentials_save(&c,error,cap)){wipe(&c,sizeof(c));return false;}
     folio_network_status_t state;folio_network_get_status(&state);
-    if(s_station_only && s_wifi_started && !atomic_load(&s_stopping) && !state.connected && !state.connecting && !s_sta_requested){
+    // Reuse only a completed scan. A timed-out join may still have queued events.
+    if(s_scan_ready && s_station_only && s_wifi_started && !atomic_load(&s_stopping) && !state.connected && !state.connecting && !s_sta_requested){
+        s_scan_ready=false;
         bool okay=station_configure(&c,false,error,cap);wipe(&c,sizeof(c));return okay;
     }
     if(!folio_network_stop()){wipe(&c,sizeof(c));snprintf(error,cap,"正在关闭网络，请稍后重试。");return false;}
@@ -752,21 +921,33 @@ bool folio_network_scan_start(char* error,size_t cap) {
     if(!folio_network_stop()){snprintf(error,cap,"正在关闭网络，请稍后重试。");return false;}
     if(!network_start(false,true,error,cap))return false;
     atomic_store(&s_scan_done,false);
-    if(esp_wifi_scan_start(NULL,false)!=ESP_OK){snprintf(error,cap,"无法扫描网络，请重试。");return false;}
+    if(esp_wifi_scan_start(NULL,false)!=ESP_OK){
+        (void)folio_network_stop();
+        snprintf(error,cap,"无法扫描网络，请重试。");
+        return false;
+    }
     return true;
 }
 bool folio_network_scan_result(folio_network_ap_t* items,size_t cap,size_t* count) {
     if(!atomic_exchange(&s_scan_done,false))return false;
-    uint16_t n=16;wifi_ap_record_t* records=calloc(n,sizeof(*records));*count=0;
-    if(!records)return true;
-    if(esp_wifi_scan_get_ap_records(&n,records)==ESP_OK)for(unsigned i=0;i<n && *count<cap;++i) {
-        if(!records[i].ssid[0])continue;
-        bool duplicate=false;for(size_t j=0;j<*count;++j)if(!strcmp(items[j].ssid,(char*)records[i].ssid))duplicate=true;
-        if(duplicate)continue;
-        folio_network_ap_t* a=&items[(*count)++];memset(a,0,sizeof(*a));
-        memcpy(a->ssid,records[i].ssid,32);a->signal=records[i].rssi;a->secured=records[i].authmode!=WIFI_AUTH_OPEN;
+    // Consume the driver's list one record at a time. Duplicates need no UI slots.
+    *count = 0;
+    wifi_ap_record_t record;
+    while (*count < cap && esp_wifi_scan_get_ap_record(&record) == ESP_OK) {
+        if (!record.ssid[0]) continue;
+        record.ssid[32] = 0;
+        size_t i = 0;
+        while (i < *count && strcmp(items[i].ssid, (const char*)record.ssid)) ++i;
+        if (i < *count) continue;
+        folio_network_ap_t* ap = &items[(*count)++];
+        memcpy(ap->ssid, record.ssid, sizeof(ap->ssid));
+        ap->signal = record.rssi;
+        ap->secured = record.authmode != WIFI_AUTH_OPEN;
     }
-    free(records);return true;
+    // The driver retains unread records on early exit and errors.
+    (void)esp_wifi_clear_ap_list();
+    s_scan_ready = true;
+    return true;
 }
 #ifdef ESP_PLATFORM
 static void ntp_received(struct timeval* tv) {
@@ -816,20 +997,53 @@ static void stop_time_sync(bool discard_pending) {
 }
 void folio_network_cancel_time(void) {stop_time_sync(true);}
 bool folio_network_stop(void) {return folio_transfer_stop();}
+
+// ESP-IDF's httpd_stop can wait indefinitely for a request to finish.
+// Keep ownership of all network and card resources until it returns success.
+static void http_stop_task(void* unused) {
+    (void)unused;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (httpd_stop(s_server) == ESP_OK) {
+            s_server = NULL;
+            s_http_task = NULL;
+            break;
+        }
+        if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    atomic_store(&s_http_stop_busy, false);
+    vTaskDelete(NULL);
+}
+
+static bool http_stop(bool first_attempt) {
+    if (atomic_load(&s_http_stop_busy)) return false;
+    if (!s_server) return true;
+    atomic_store(&s_http_stop_busy, true);
+    if (xTaskCreate(http_stop_task, "folio_http_stop", 4096, NULL, 3, NULL) != pdPASS) {
+        atomic_store(&s_http_stop_busy, false);
+        return false;
+    }
+    // Usually one SDK polling interval (100 ms) is enough. Later calls never wait.
+    if (first_attempt) {
+        for (unsigned i = 0; i < 20 && atomic_load(&s_http_stop_busy); ++i)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return !atomic_load(&s_http_stop_busy) && !s_server;
+}
+
 bool folio_transfer_stop(void) {
-    atomic_store(&s_stopping,true);s_sta_requested=false;
+    bool first_attempt = !atomic_exchange(&s_stopping, true);
+    s_scan_ready=false;
     // The UI may consume a valid reply after the network owner has left.
     stop_time_sync(false);
-    portENTER_CRITICAL(&s_mux);s_connecting=false;s_retry_at=0;portEXIT_CRITICAL(&s_mux);
-    if(s_server){
-        bool stopped=false;
-        for(unsigned attempt=0;attempt<3;++attempt){if(httpd_stop(s_server)==ESP_OK){stopped=true;break;}vTaskDelay(pdMS_TO_TICKS(25));}
-        if(!stopped){set_message("传书尚未停止，请勿拔卡，再次尝试关闭。");return false;}
-        s_server=NULL;
-    }
-    s_http_task=NULL;s_request_deadline=0;
+    portENTER_CRITICAL(&s_mux);
+    s_sta_requested=false;s_connect_on_start=false;s_connecting=false;s_retry_at=0;
+    s_status.sta_connected=false;s_status.sta_url[0]=0;s_sta_ip[0]=0;
+    portEXIT_CRITICAL(&s_mux);
+    if(!http_stop(first_attempt)){set_message("传书尚未停止，请勿拔卡，再次尝试关闭。");return false;}
+    s_request_deadline=0;
     if(s_wifi_handler){if(esp_event_handler_instance_unregister(WIFI_EVENT,ESP_EVENT_ANY_ID,s_wifi_handler)!=ESP_OK){set_message("Wi-Fi 回调尚未关闭，请重试。");return false;}s_wifi_handler=NULL;}
     if(s_ip_handler){if(esp_event_handler_instance_unregister(IP_EVENT,IP_EVENT_STA_GOT_IP,s_ip_handler)!=ESP_OK){set_message("Wi-Fi 回调尚未关闭，请重试。");return false;}s_ip_handler=NULL;}
+    atomic_store(&s_scan_done, false);
     if(s_wifi_started){if(esp_wifi_stop()!=ESP_OK){set_message("Wi-Fi 尚未停止，请再次尝试关闭。");return false;}s_wifi_started=false;}
     if(s_wifi_initialized){if(esp_wifi_deinit()!=ESP_OK){set_message("Wi-Fi 尚未关闭，请再次尝试关闭。");return false;}s_wifi_initialized=false;}
     if(s_ap){esp_netif_destroy_default_wifi(s_ap);s_ap=NULL;}

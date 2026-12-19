@@ -27,7 +27,10 @@ typedef enum { FOLIO_UTC_NONE, FOLIO_UTC_BROWSER, FOLIO_UTC_NTP } folio_utc_sour
 folio_utc_source_t folio_network_take_utc(uint32_t* utc);
 typedef struct {char ssid[33];int8_t signal;bool secured;} folio_network_ap_t;
 // Native settings persist up to eight profiles in internal NVS, never on TF.
+// With a NULL buffer, check for a nonempty password without exposing it.
 bool folio_network_saved_password(const char* ssid,char* password,size_t capacity);
+// Bit i marks a nonempty saved password for items[i], up to 32 entries.
+uint32_t folio_network_saved_mask(const folio_network_ap_t* items, size_t count);
 bool folio_network_forget(const char* ssid,char* error,size_t capacity);
 bool folio_network_configure(const char* ssid,const char* password,char* error,size_t cap);
 bool folio_network_connect(char* error,size_t cap);

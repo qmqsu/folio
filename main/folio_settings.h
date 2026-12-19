@@ -41,7 +41,7 @@ typedef struct {
     int16_t timezone_minutes;
     uint8_t justify;
     uint8_t auto_resume;
-    uint8_t keep_page_on_lock; // Bits 0-1 lock / 2-3 shutdown: 0 cover, 1 body, 2 time / wallpaper.
+    uint8_t keep_page_on_lock; // Lock: cover, body + optional overlay, time. Off: cover, body, wallpaper.
     uint8_t library_list; // Reuses the first v2 reserved byte; 0=cover, 1=list.
     uint8_t home_chart; // Reuses the second v2 reserved byte; 0=heatmap, 1=bars.
     uint8_t reserved[1];

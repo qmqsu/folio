@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "folio_gbk_table.h"
+#include "gbk_reference.h"
 
 static bool fail_psram;
 #define folio_test_psram_exhausted() (fail_psram)
@@ -376,7 +378,42 @@ static FILE* bytes_file(const uint8_t* bytes, size_t count) {
     return file;
 }
 
+static void gbk_regressions(void) {
+    FILE* file = tmpfile();
+    assert(file);
+    size_t unassigned = 0;
+    for (unsigned lead = 0x81; lead <= 0xfe; ++lead) {
+        for (unsigned column = 0; column < 190; ++column) {
+            uint16_t expected = folio_gbk_reference[(lead - 0x81) * 190 + column];
+            unsigned trail = 0x40 + column + (column >= 63);
+            assert(folio_gbk_lookup(lead, trail) == expected);
+            if (!expected) ++unassigned;
+            assert(fputc(lead, file) != EOF);
+            assert(fputc(trail, file) != EOF);
+        }
+    }
+    assert(unassigned == 2149 && fseek(file, 0, SEEK_SET) == 0);
+    uint32_t cp;
+    for (unsigned i = 0; i < 126 * 190; ++i) {
+        assert(folio_text_next_bytes(file, FOLIO_ENCODING_GBK, &cp) == 2);
+        assert(cp == (folio_gbk_reference[i] ? folio_gbk_reference[i] : 0xfffd));
+    }
+    assert(!folio_text_next_bytes(file, FOLIO_ENCODING_GBK, &cp) && !ferror(file));
+    assert(fclose(file) == 0);
+    const uint8_t invalid[] = {0x80, 0x81, 0x7f, 0x81, 0xff, 0xfe};
+    const uint32_t expected[] = {0x20ac, 0xfffd, 0x7f, 0xfffd, 0xfffd, 0xfffd};
+    file = bytes_file(invalid, sizeof(invalid));
+    for (size_t i = 0; i < sizeof(invalid); ++i) {
+        assert(folio_text_next_bytes(file, FOLIO_ENCODING_GBK, &cp) == 1);
+        assert(cp == expected[i]);
+    }
+    assert(!folio_text_next_bytes(file, FOLIO_ENCODING_GBK, &cp) && !ferror(file));
+    assert(fclose(file) == 0);
+    puts("GBK: 23940 lookups and byte pairs match the original, including 2149 unassigned pairs");
+}
+
 static void text_regressions(void) {
+    gbk_regressions();
     folio_encoding_t encoding;
     long length;
     uint32_t cp;

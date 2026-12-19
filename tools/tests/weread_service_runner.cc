@@ -308,9 +308,49 @@ static void test_standalone_epub(){
  t=ledger();assert(t.position==3);
  std::puts("Standalone EPUB isolation, position persistence and corrupt legacy slot checks passed");
 }
+static void test_partial_image_repair() {
+    using namespace fixture;
+    login("accountA");
+    select_book();
+    download(3, false);
+    assert(status.can_read && status.downloaded == 1 && status.partial);
+    char error[192], image[256];
+    folio_epub_t epub{};
+    assert(folio_epub_prepare(book_path, &epub, error, sizeof(error)));
+    const std::string text = load(epub.text_path);
+    folio_epub_free(&epub);
+    size_t pos = text.find('\x1e');
+    assert(pos != std::string::npos);
+    const std::string key = text.substr(pos + 1, 16);
+    assert(folio_weread_image_file(book_path, key.c_str(), image, sizeof(image)));
+    const std::string png = load(image);
+    assert(unlink(image) == 0);
+    int before = media_requests;
+    shard_failures = 2;
+    download(0, true);
+    assert(status.state == FOLIO_WR_DOWNLOAD_ERROR && media_requests == before);
+    assert(load(book_path).find("插图暂不可用") != std::string::npos);
+    execute({FOLIO_WR_RETURN_TOC, 0, {}});
+    const uint64_t revision = folio_weread_cache_revision(book_path);
+    const int reads = network_calls;
+    commands = xQueueCreate(1, sizeof(Command));
+    station = false; worker_alive = true; status.running = true; reject_station = true;
+    assert(!folio_weread_command(FOLIO_WR_REPAIR_IMAGES, 0, nullptr));
+    assert(status.state == FOLIO_WR_DOWNLOAD_ERROR && !status.busy);
+    reject_station = false;
+    Command retry{};
+    assert(folio_weread_command(FOLIO_WR_RETRY_DOWNLOAD, 0, nullptr) && xQueueReceive(commands, &retry, 0));
+    execute(retry);
+    assert(station && status.state == FOLIO_WR_BOOK && status.partial && status.downloaded == 1);
+    assert(status.completed == status.total && network_calls == reads && media_requests == before + 2);
+    assert(load(image) == png && load(book_path).find("插图暂不可用") == std::string::npos);
+    assert(revision == folio_weread_cache_revision(book_path) && read_posts == 0);
+    std::puts("Partial download: reconnected and repaired images without requesting missing chapters or changing progress");
+}
 int main(int argc,char** argv){
  using namespace fixture;assert(argc==2||argc==3);directory=argv[1];for(int i=0;i<4;++i)raw.push_back(load(directory+"/raw"+std::to_string(i)));
  assert(mkdir(FOLIO_SD_ROOT,0700)==0);client.SetCancelCheck({cancelled,nullptr});
+ if(argc==3 && !strcmp(argv[2],"--repair")){test_partial_image_repair();return 0;}
  if(argc==3){assert(!strcmp(argv[2],"--standalone"));test_standalone_epub();return 0;}
  // Real NVS store, with only the flash driver simulated. No real credentials.
  Session remembered;copy(remembered.vid,"accountA");copy(remembered.skey,"saved_fixture");copy(remembered.rt,"renew_fixture");
@@ -517,6 +557,23 @@ int main(int argc,char** argv){
      download(0,true);
      assert(media_requests==before+2 && shard_calls[0]==prior_shards && status.can_read);
      assert(load(exported).find("插图暂不可用")==std::string::npos);
+     // Keep a valid PNG header but lose the end of the file. A retry must
+     // repair the cached file and the published EPUB without fetching text.
+     const std::string png=load(cached_image);
+     assert(png.size()>100 && !truncate(cached_image,(off_t)png.size()-1));
+     char resolved[256];
+     assert(!folio_weread_image_file(path.c_str(),key.c_str(),resolved,sizeof(resolved)));
+     assert(folio_weread_cache_export(path.c_str(),exported,sizeof(exported),error,sizeof(error)));
+     assert(load(exported).find("插图暂不可用")!=std::string::npos);
+     before=media_requests;
+     const int previous_calls=network_calls;
+     execute({FOLIO_WR_REPAIR_IMAGES,0,{}});
+     assert(network_calls==previous_calls && status.state==FOLIO_WR_BOOK);
+     assert(media_requests==before+2 && shard_calls[0]==prior_shards && status.can_read);
+     assert(load(cached_image)==png && load(exported).find("插图暂不可用")==std::string::npos);
+     art=folio_epub_illustration(exported,key.c_str(),&size);
+     assert(art && std::string((char*)art,size)==png);
+     free(art);
      before=media_requests;
      download(0,true);
      assert(media_requests==before && shard_calls[0]==prior_shards && status.can_read);

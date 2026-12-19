@@ -27,6 +27,9 @@ bool folio_clock_save_fit(const folio_rtc_fit_t* fit) {
 static pmu_event_t queue[PMU_EVENT_FIFO_DEPTH];
 static unsigned queue_count, ack_count, ready_count, host_ready_count, request_count, clock_reads, poll_count;
 static unsigned touch_count, ioe_count, sensor_count, wake_count, off_count;
+static int touch_mode;
+static unsigned touch_wakes, touch_failures;
+static bool shutdown_on_touch_failure;
 static unsigned clock_writes;
 static uint32_t last_clock_write;
 static int clock_readback_delta;
@@ -95,11 +98,27 @@ void epd_set_vcom(int millivolts) { assert(millivolts == 1290); }
 void epd_poweroff(void) { ++off_count; }
 void read_pico_epd_settle(void) {}
 esp_err_t sc7a20h_power_down(void* sensor) { (void)sensor; ++sensor_count; return fail_peripherals || fault==FAULT_SENSOR_DOWN ? ESP_FAIL : ESP_OK; }
+int cst836u_get_mode(void* touch) { (void)touch; return touch_mode; }
 esp_err_t cst836u_set_mode(void* touch, int mode) {
     (void)touch; assert(mode == CST836U_MODE_DEEPSLEEP); ++touch_count;
-    return fail_peripherals || fault==FAULT_TOUCH_SLEEP ? ESP_FAIL : ESP_OK;
+    if (touch_mode == mode || fail_peripherals || fault == FAULT_TOUCH_SLEEP) return ESP_FAIL;
+    touch_mode = mode;
+    return ESP_OK;
 }
-esp_err_t cst836u_wake(void* touch) { (void)touch; ++wake_count; return fault==FAULT_TOUCH_WAKE ? ESP_FAIL : ESP_OK; }
+esp_err_t cst836u_wake(void* touch) {
+    (void)touch;
+    ++wake_count;
+    ++touch_wakes;
+    if (touch_wakes <= touch_failures || fault == FAULT_TOUCH_WAKE) {
+        if (shutdown_on_touch_failure) {
+            push(PMU_EVT_SHUTDOWN_REQUESTED, 916);
+            state.power_state = PMU_PWR_SHUTDOWN_PENDING;
+        }
+        return ESP_FAIL;
+    }
+    touch_mode = 0;
+    return ESP_OK;
+}
 esp_err_t read_pico_ioe_sleep(bool rails_off) { (void)rails_off; ++ioe_count;ioe_sleeping=true;return fail_peripherals || fail_ioe_sleep ? ESP_FAIL : ESP_OK; }
 esp_err_t read_pico_ioe_wake(void) {
     ++wake_count;
@@ -237,6 +256,9 @@ static void reset(void) {
     shutdown_during_clock_read=false;clock_response_status=PMU_STATUS_OK;
     queue_count = ack_count = ready_count = host_ready_count = request_count = clock_reads = poll_count = 0;
     touch_count = ioe_count = sensor_count = wake_count = off_count = 0; ready_id = 0;
+    touch_mode = 0;
+    touch_wakes = touch_failures = 0;
+    shutdown_on_touch_failure = false;
     fail_poll = fail_refresh = fail_clock = fail_command = fail_peripherals = shutdown_during_sleep = shutdown_ack_before_ready = false;
     clock_writes=0;last_clock_write=0;clock_readback_delta=0;
     fail_clock_write=ignore_clock_write=shutdown_during_sync=false;
@@ -890,6 +912,15 @@ int main(void) {
     assert(folio_power_lock(&hardware)==ESP_OK && light_calls==2 && !request_count && !ready_count);
     assert(host_ready_count==r && wake_count==3);
     push(PMU_EVT_KEY_SHORT,890);assert(folio_power_poll()==FOLIO_POWER_NONE); // Wake release cannot relock.
+    init_running(); touch_failures = 1;
+    assert(folio_power_lock(&hardware) == ESP_OK && touch_wakes == 2 && touch_mode == 0);
+    init_running(); fault = FAULT_TOUCH_WAKE;
+    assert(folio_power_lock(&hardware) == ESP_FAIL && touch_wakes == 2);
+    init_running(); touch_failures = 1; shutdown_on_touch_failure = true;
+    assert(folio_power_lock(&hardware) == ESP_ERR_INVALID_STATE && touch_wakes == 1);
+    assert(folio_power_shutdown_pending() && wake_count == 2 && !ready_count);
+    assert(queue_count == 1 && queue[0].event_id == 916 && !shutdown_ack_before_ready);
+    assert(folio_power_finish_shutdown(&hardware) == ESP_ERR_TIMEOUT && ready_id == 916 && touch_count == 1);
     init_running();light_scenario=1;assert(folio_power_lock(&hardware)==ESP_ERR_INVALID_STATE);
     assert(folio_power_shutdown_pending() && !ready_count && !ack_count && !wake_count); // Files still open.
     assert(folio_power_finish_shutdown(&hardware)==ESP_ERR_TIMEOUT && ready_id==888);
@@ -932,6 +963,7 @@ int main(void) {
     // Voluntary power-off uses the same ID and READY-before-ACK path.
     init_running(); assert(folio_power_suspend(&hardware, true) == ESP_ERR_TIMEOUT);
     assert(request_count == 1 && ready_count == 1 && ready_id == 0x1234 && !shutdown_ack_before_ready && wake_count == 0);
+    assert(touch_count == 1);
     // A lost REQUEST_OFF response must still discover the PMU's active deadline.
     init_running(); fail_command = true; assert(folio_power_suspend(&hardware, true) == ESP_FAIL);
     assert(folio_power_shutdown_pending() && request_count == 1 && ack_count == 0 && wake_count == 0);
@@ -942,6 +974,9 @@ int main(void) {
     assert(ready_id == 777 && host_ready_count == initial_ready && wake_count == 0 && !shutdown_ack_before_ready);
     init_running(); assert(folio_power_suspend(&hardware, false) == ESP_FAIL);
     assert(wake_count == 2 && !folio_power_shutdown_pending());
+    init_running(); shutdown_on_ioe_wake = true; initial_ready = host_ready_count;
+    assert(folio_power_suspend(&hardware, false) == ESP_ERR_TIMEOUT && ready_id == 907);
+    assert(touch_count == 1 && !touch_wakes && host_ready_count == initial_ready);
     reset(); available = false; folio_power_init();
     assert(folio_power_poll() == FOLIO_POWER_NONE && folio_power_suspend(&hardware, false) == ESP_ERR_INVALID_STATE);
     puts("PMU priority, simulated timed lock 30/180/360 and disabled beyond 6h, wake cancellation/re-entry, key/deadline/refresh races, FIFO PEEK/zero-ID/ACK failures, cleanup, RTC/TIME_SYNC, READY/ACK and sleep recovery passed (mock time, not a real 6h wait)");

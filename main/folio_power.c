@@ -322,7 +322,9 @@ esp_err_t folio_power_finish_shutdown(read_pico_handle_t* hardware) {
         epd_poweroff();
         read_pico_epd_settle();
         if (hardware->sensor_ready) (void)sc7a20h_power_down(hardware->sensor);
-        if (hardware->touch_ready) (void)cst836u_set_mode(hardware->touch, CST836U_MODE_DEEPSLEEP);
+        // A successful sleep command leaves the controller unable to ACK again.
+        if (hardware->touch_ready && cst836u_get_mode(hardware->touch) != CST836U_MODE_DEEPSLEEP)
+            (void)cst836u_set_mode(hardware->touch, CST836U_MODE_DEEPSLEEP);
         // Peripheral errors must not consume the PMU's ten-second deadline.
         (void)read_pico_ioe_sleep(true);
     }
@@ -459,7 +461,16 @@ esp_err_t folio_power_lock_timed(read_pico_handle_t* hardware, void (*refresh)(v
     if(!s_status_valid && error==ESP_OK)error=ESP_FAIL;
     if(final_event==FOLIO_POWER_LOCK || final_event==FOLIO_POWER_OFF_REQUEST ||
        (s_status_valid && (read_pico_pmu_get()->key_state & 1)))expired=false;
-    if(hardware->touch_ready && cst836u_wake(hardware->touch)!=ESP_OK)restored=ESP_FAIL;
+    if (hardware->touch_ready && cst836u_wake(hardware->touch) != ESP_OK) {
+        // Retry one transient reset failure. A key or shutdown still wins at expiry.
+        vTaskDelay(pdMS_TO_TICKS(20));
+        final_event = folio_power_poll();
+        if (s_shutdown_pending) { s_key_down_wakes = false; return ESP_ERR_INVALID_STATE; }
+        if (!s_status_valid && error == ESP_OK) error = ESP_FAIL;
+        if (final_event == FOLIO_POWER_LOCK || final_event == FOLIO_POWER_OFF_REQUEST ||
+            (s_status_valid && (read_pico_pmu_get()->key_state & 1))) expired = false;
+        if (cst836u_wake(hardware->touch) != ESP_OK) restored = ESP_FAIL;
+    }
     if(sensor_on && sc7a20h_power_up(hardware->sensor)!=ESP_OK)restored=ESP_FAIL;
     if(error==ESP_OK)error=restored;
     // esp_timer already includes light sleep; do not re-anchor from the PMU RTC.
@@ -506,7 +517,9 @@ esp_err_t folio_power_suspend(read_pico_handle_t* hardware, bool power_off) {
     }
     if (folio_power_poll() == FOLIO_POWER_SHUTDOWN_NOW) return folio_power_finish_shutdown(hardware);
     (void)read_pico_ioe_wake();
+    if (folio_power_poll() == FOLIO_POWER_SHUTDOWN_NOW) return folio_power_finish_shutdown(hardware);
     if (hardware->touch_ready) (void)cst836u_wake(hardware->touch);
+    if (folio_power_poll() == FOLIO_POWER_SHUTDOWN_NOW) return folio_power_finish_shutdown(hardware);
     (void)read_pico_pmu_report_ready();
     // Preserve any shutdown that arrived while recovering from failed sleep.
     (void)folio_power_poll();

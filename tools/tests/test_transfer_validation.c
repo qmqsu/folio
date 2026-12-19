@@ -98,8 +98,12 @@ int main(int argc,char** argv){
     assert(folio_transfer_validate(path,FOLIO_UPLOAD_EPUB,error,sizeof(error)));
     struct stat cache_stat;assert(stat(existing.text_path,&cache_stat)==0 && cache_stat.st_size>0);
     assert(remove(existing.text_path)==0);folio_epub_free(&existing);
-    // A valid oversized chapter is safely saved but not promised readable.
-    snprintf(path,sizeof(path),"%s/books/long-chapter.epub",root);folio_epub_t oversized={0};
-    assert(!folio_epub_prepare(path,&oversized,error,sizeof(error)));folio_epub_free(&oversized);
+    // Read the uploaded chapter through the streaming parser, past 512 KiB.
+    snprintf(path, sizeof(path), "%s/books/long-chapter.epub", root);
+    folio_epub_t streamed = {0};
+    assert(folio_epub_prepare(path, &streamed, error, sizeof(error)));
+    assert(streamed.chapter_count == 1);
+    assert(stat(streamed.text_path, &cache_stat) == 0 && cache_stat.st_size == 140000 * 5);
+    folio_epub_free(&streamed);
     folio_cover_clear_cache();puts("transfer validation: UTF8/GBK/U+FFFD/UTF16/32, CRC-safe EPUB/large chapter, TTF, large PNG/JPEG, PDF/MOBI/AZW3/BMP/GIF/WebP/HEIF containers, byte preservation, damage/truncation/cancellation and unchanged OTA staging passed");return 0;
 }

@@ -30,7 +30,6 @@ bool					// O - `true` on success, `false` on failure
 pdfioStreamClose(pdfio_stream_t *st)	// I - Stream
 {
   bool	ret = true;			// Return value
-  uint8_t temp[PDFIO_BUF_SIZE + 32];	// Temporary buffer
 
 
   // Range check input...
@@ -47,6 +46,14 @@ pdfioStreamClose(pdfio_stream_t *st)	// I - Stream
   }
   else
   {
+#if defined(ESP_PLATFORM) || defined(FOLIO_PDF_USE_MINIZ)
+    // Folio only opens PDFs for reading. Match pdfioFileClose and leave
+    // the writer and its compressor out of the reader image.
+    if (st->filter == PDFIO_FILTER_FLATE)
+      deflateEnd(&st->flate);
+    ret = false;
+#else
+    uint8_t temp[PDFIO_BUF_SIZE + 32];
     // Close stream for writing...
     if (st->filter == PDFIO_FILTER_FLATE)
     {
@@ -175,9 +182,10 @@ pdfioStreamClose(pdfio_stream_t *st)	// I - Stream
         goto done;
       }
     }
-  }
-
   done:
+    ;
+#endif
+  }
 
   st->pdf->current_obj = NULL;
 

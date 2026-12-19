@@ -9,18 +9,26 @@
 static unsigned cancel_after, cancel_calls, allocation_calls, fail_at;
 static size_t allocated, peak_allocated;
 static uint64_t fake_time, fake_step;
-static bool timeout_in_legacy, change_source;
+static bool timeout_in_legacy, change_source, cancel_overlay_rows;
 static char change_path[1400];
 static uint64_t test_now(void);
 static int test_fstat(int fd, struct stat* value);
 static int test_stat(const char* path, struct stat* value);
+static void* overlay_output_block;
+static size_t overlay_peak;
+static void test_free(void* ptr) {
+    if (ptr == overlay_output_block) overlay_output_block = NULL;
+    free(ptr);
+}
 static unsigned named_stat_calls, fd_stat_calls, alter_named_at, alter_fd_at;
 enum { ALTER_NONE, ALTER_SIZE, ALTER_MTIME, ALTER_INODE, ALTER_DEVICE, ALTER_MODE, ALTER_MTIME_NS };
 static unsigned alteration;
 #define fstat(fd, value) test_fstat(fd, value)
 #define stat(path, value) test_stat(path, value)
 #define FOLIO_WALLPAPER_NOW_MS test_now
+#define free(ptr) test_free(ptr)
 #include "../../main/book/folio_wallpaper.c"
+#undef free
 #undef fstat
 #undef stat
 
@@ -74,6 +82,11 @@ static uint64_t test_now(void) {
 }
 typedef union { size_t size; max_align_t align; } test_header_t;
 bool folio_io_cancelled(void) {
+    if (cancel_overlay_rows && s_wall_context && s_wall_context->overlay && s_wall_context->dh > 16) {
+        const wall_context_t* c = s_wall_context;
+        const uint8_t* canvas = c->image.pixels + c->image.stride * c->top + c->left + c->dw / 2;
+        if (canvas[c->image.stride * 15] && !canvas[c->image.stride * (c->dh - 1)]) return true;
+    }
     if (change_source && s_wall_context && s_wall_context->image.pixels) {
         FILE* f=fopen(change_path,"ab");assert(f);assert(fputc('x',f)!=EOF);assert(!fclose(f));change_source=false;
     }
@@ -85,7 +98,20 @@ void* heap_caps_malloc(size_t bytes, unsigned caps) {
     if (fail_at && allocation_calls == fail_at) return NULL;
     /* Use malloc directly: ASan/LSan account for all code, including legacy. */
     (void)allocated; (void)peak_allocated;
-    return malloc(bytes);
+    void* ptr = malloc(bytes);
+    wall_context_t* c = s_wall_context;
+    if (c && c->overlay) {
+        assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (c->image.width && !c->image.pixels) {
+            assert(!overlay_output_block && !c->overlay_bytes);
+            assert(bytes == c->image.width * c->image.height + sizeof(wall_allocation_t));
+            overlay_output_block = ptr;
+        }
+        size_t total = c->live + c->overlay_bytes + bytes;
+        assert(total <= FOLIO_WALLPAPER_WORK_MAX + 684u * 1216u + sizeof(wall_allocation_t));
+        if (overlay_peak < total) overlay_peak = total;
+    }
+    return ptr;
 }
 int epd_rotated_display_width(void) { return 684; }
 int epd_rotated_display_height(void) { return 1216; }
@@ -172,6 +198,8 @@ static void quality_and_commit(void) {
     folio_wallpaper_image_free(&image);
 }
 static void errors(void) {
+    char cover[1400];
+    path_for("small.png", cover, sizeof(cover));
     const char* files[]={"small.png","small.jpg","progressive.jpg"};
     for(unsigned file=0;file<3;++file) {
         for(unsigned i=1;i<=12;++i) {
@@ -179,17 +207,25 @@ static void errors(void) {
             fail_at=i; allocation_calls=0;
             (void)decode(files[file],620,1040,&image,error);
             folio_wallpaper_image_free(&image);
+            // Even a failure in pngle_new or a later allocation must release
+            // the wallpaper hooks before a cover uses the same decoder.
+            fail_at=0;
+            if (file == 0) assert(folio_cover_validate_file(cover));
         }
-        fail_at=0;
         for(unsigned i=1;i<=40;++i) {
             folio_wallpaper_image_t image={0}; char error[256];
             cancel_after=i; cancel_calls=0;
             bool okay=decode(files[file],620,1040,&image,error);
             if(!okay)assert(strstr(error,"cancelled"));
             folio_wallpaper_image_free(&image);
+            cancel_after=0;
+            if (file == 0) assert(folio_cover_validate_file(cover));
         }
-        cancel_after=0;
     }
+    path_for("excess.png", cover, sizeof(cover));
+    assert(!folio_cover_validate_file(cover));
+    check("small.png",true,NULL);
+    puts("wallpaper: shared decoder switches between PNG budgets after allocation, cancellation and data errors");
     fake_step=5000; check("small.png",false,"timeout");fake_step=0;
     timeout_in_legacy=true;check("progressive.jpg",false,"timeout");timeout_in_legacy=false;
     check("small.jpg",true,NULL); /* bridge timeout callback was reset */
@@ -235,6 +271,102 @@ static void stat_contract_tests(void) {
     puts("wallpaper POSIX API contract: descriptor/path inode, device, mtime, nanoseconds, size and mode protections retained");
 #endif
 }
+static bool overlay(const char* name, unsigned w, unsigned h, folio_wallpaper_image_t* image, const char* failure) {
+    char path[1400], error[256];
+    path_for(name, path, sizeof(path));
+    assert(!overlay_output_block);
+    bool okay = folio_wallpaper_decode_overlay(path, w, h, image, error, sizeof(error));
+    assert(!s_wall_context && !s_wall_last_live && s_wall_last_peak <= FOLIO_WALLPAPER_WORK_MAX);
+    if (okay) {
+        assert(!failure && !error[0] && overlay_output_block && image->pixels);
+        assert(image->width == w && image->height == h && image->stride == w);
+    } else {
+        if (!failure || !strstr(error, failure)) fprintf(stderr, "overlay %s: %s\n", name, error);
+        assert(failure && strstr(error, failure));
+        assert(!overlay_output_block && !image->pixels && !image->width && !image->height && !image->stride);
+    }
+    return okay;
+}
+
+static void overlay_tests(void) {
+    folio_wallpaper_image_t image = {0};
+    // Clear white and solid black at 50% coverage should have zero gray, not a white fringe.
+    assert(overlay("overlay-edge.png", 1, 1, &image, NULL) && image.pixels[0] == 0x08);
+    folio_wallpaper_image_free(&image);
+    const char* samples[] = {"overlay-gray.png", "overlay-palette.png"};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(overlay(samples[i], 3, 3, &image, NULL));
+        const uint8_t expected[] = {0,0,0, 0,0xa8,0xff, 0,0,0};
+        assert(!memcmp(image.pixels, expected, sizeof(expected)));
+        folio_wallpaper_image_free(&image);
+    }
+    assert(overlay("overlay-rgb-key.png", 2, 1, &image, NULL));
+    assert(image.pixels[0] == 0 && image.pixels[1] == 0x9f);
+    folio_wallpaper_image_free(&image);
+    assert(overlay("overlay-gray-key.png", 3, 1, &image, NULL));
+    assert(!image.pixels[0] && image.pixels[1] == 255 && !image.pixels[2]);
+    folio_wallpaper_image_free(&image);
+    // Alpha accumulation exceeds 32 bits. The source itself is never buffered.
+    assert(overlay("overlay-max-pixels.png", 1, 1, &image, NULL) && image.pixels[0] == 0xac);
+    folio_wallpaper_image_free(&image);
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned w = i ? 1216 : 684, h = i ? 684 : 1216;
+        assert(overlay("overlay-wide.png", w, h, &image, NULL));
+        unsigned rows = w / 64, top = (h - rows) / 2;
+        for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x)
+            assert(image.pixels[y * w + x] == (y >= top && y < top + rows ? 0x58 : 0));
+        printf("overlay %ux%u work=%zu canvas=%zu\n", w, h, s_wall_last_peak, image.stride * h);
+        folio_wallpaper_image_free(&image);
+        assert(!overlay_output_block);
+    }
+    const struct { const char* file; const char* reason; } invalid[] = {
+        {"small.jpg","[format]"}, {"picture.bmp","[format]"}, {"small.png","[opaque]"},
+        {"split-idat.png","[opaque]"}, {"overlay-unused.png","[opaque]"}, {"rgba.png","[transparent]"},
+        {"overlay-crc.png","[corrupt]"}, {"overlay-truncated.png","[corrupt]"},
+        {"overlay-bad-key.png","[corrupt]"}, {"overlay-bad-palette.png","[corrupt]"},
+        {"overlay-excess.png","[corrupt]"}, {"interlaced.png","[format]"}, {"animation.png","[format]"},
+        {"too-large.png","[size]"}, {"too-wide.png","[dimensions]"}, {"too-many-pixels.png","[pixels]"}
+    };
+    for (size_t i=0; i<sizeof(invalid)/sizeof(invalid[0]); ++i)
+        assert(!overlay(invalid[i].file, 684, 1216, &image, invalid[i].reason));
+    assert(!overlay("overlay-edge.png", 685, 1216, &image, "[arguments]"));
+    assert(!overlay("overlay-edge.png", 1216, 685, &image, "[arguments]"));
+    assert(!overlay("overlay-edge.png", 0, 0, &image, "[arguments]"));
+    allocation_calls = 0;
+    assert(overlay("overlay-palette.png", 3, 1, &image, NULL));
+    unsigned count = allocation_calls;
+    folio_wallpaper_image_free(&image);
+    for (unsigned i = 1; i <= count; ++i) {
+        allocation_calls = 0; fail_at = i;
+        assert(!overlay("overlay-palette.png", 3, 1, &image, "[memory]"));
+    }
+    fail_at = 0;
+    cancel_calls = 0; cancel_after = UINT_MAX;
+    assert(overlay("overlay-edge.png", 3, 3, &image, NULL));
+    count = cancel_calls;
+    folio_wallpaper_image_free(&image);
+    for (unsigned i = 1; i <= count; ++i) {
+        cancel_calls = 0; cancel_after = i;
+        assert(!overlay("overlay-edge.png", 3, 3, &image, "[cancelled]"));
+    }
+    cancel_after = 0;
+    cancel_overlay_rows = true;
+    assert(!overlay("overlay-gray.png", 1216, 684, &image, "[cancelled]"));
+    cancel_overlay_rows = false;
+    fake_step = 5000;
+    assert(!overlay("overlay-edge.png", 3, 3, &image, "[timeout]"));
+    fake_step = 0;
+    named_stat_calls = 0; alter_named_at = 2; alteration = ALTER_SIZE;
+    assert(!overlay("overlay-edge.png", 3, 3, &image, "[io]"));
+    alter_named_at = alteration = 0;
+    char error[256];
+    assert(decode("overlay-edge.png", 2, 2, &image, error));
+    assert(image.stride == 1 && image.pixels[0] == 0xf0 && image.pixels[1] == 0x0f);
+    folio_wallpaper_image_free(&image);
+    assert(!overlay_output_block);
+    printf("overlay: bounded GA44 fit, transparent edges, palette, keys and error cleanup passed; peak=%zu\n", overlay_peak);
+}
+
 static void mutation_tests(void) {
     uint32_t random=0x831C0DEu;
     const char* names[]={"small.jpg","small.png","progressive.jpg"};
@@ -257,6 +389,7 @@ static void mutation_tests(void) {
 }
 int main(int argc,char**argv) {
     assert(argc==2); snprintf(root,sizeof(root),"%s",argv[1]);
+    overlay_tests();
     const char* good[]={"small.png","small.jpg","large.png","large.jpg","large-gray.jpg","max-bytes.png","max-bytes.jpg","odd.jpg","tiny.jpg","gray.jpg","progressive.jpg","cmyk.jpg","rgba.png","palette.png","restart.jpg","split-idat.png","exif-little.jpg"};
     for(unsigned i=0;i<sizeof(good)/sizeof(*good);++i)check(good[i],true,NULL);
     const char* bad[]={"truncated.png","bad-crc.png","excess.png","short.png","truncated.jpg","missing-eoi.jpg","extra-entropy.jpg","no-scan.jpg","two-sof.jpg","bad-exif.jpg","bad-dht.jpg","bad-restart.jpg","tail.png"};

@@ -66,6 +66,7 @@ unsigned folio_reader_percent(const folio_reader_t* reader);
 unsigned folio_reader_chapter_percent(const folio_reader_t* reader);
 // Incremental exact pagination. A zero total means it is still being counted.
 // Does not move the visible page or change saved progress.
+bool folio_reader_pagination_pending(const folio_reader_t* reader);
 bool folio_reader_paginate_step(folio_reader_t* reader, unsigned budget);
 uint32_t folio_reader_page_total(const folio_reader_t* reader, bool chapter);
 

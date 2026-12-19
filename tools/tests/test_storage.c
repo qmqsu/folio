@@ -93,6 +93,102 @@ static void test_wallpapers(const char* outside) {
     assert(unlink(FOLIO_SD_ROOT "/picture")==0);
 }
 
+static void expect_overlay(const char* source,const uint8_t* expected,unsigned width,unsigned height) {
+    char path[256]="stale";
+    uint8_t* pixels=(uint8_t*)1;unsigned w=1,h=1;
+    assert(folio_storage_overlay_load(path,sizeof(path))==(source!=NULL));
+    if(source)assert(!strcmp(path,source));
+    else assert(!path[0]);
+    assert(folio_storage_overlay_cache_load(&pixels,&w,&h)==(expected!=NULL));
+    assert(w==width && h==height);
+    if(expected)assert(pixels && !memcmp(expected,pixels,(size_t)w*h));
+    else assert(!pixels);
+    free(pixels);
+}
+static void test_overlays(void) {
+    const char* first=FOLIO_PICTURE_ROOT "/frame.PNG";
+    const char* second=FOLIO_LEGACY_WALLPAPER_ROOT "/frame.PNG";
+    const char* jpeg=FOLIO_PICTURE_ROOT "/paper.jpeg";
+    const char* pending=FOLIO_SD_ROOT "/.folio/overlay.pending";
+    const char* cache_b=FOLIO_SD_ROOT "/.folio/overlay-cache.b";
+    char path[256];size_t count,total;folio_storage_entry_t entry;
+    uint8_t sample[]={0x00,0x0f,0x88,0xf0,0xff,0x71};
+    uint8_t wallpaper[]={0x01,0x2f,0x34,0x5f};
+    assert(folio_storage_prepare_wallpapers(error,sizeof(error)));
+    assert(mkdir(FOLIO_LEGACY_WALLPAPER_ROOT,0700)==0);
+    // Only prepared pixel bytes reach storage, document decoding is separate.
+    write_file(first,"source A");write_file(second,"source B");write_file(jpeg,"source C");
+    write_file(FOLIO_PICTURE_ROOT "/.hidden.png","hidden");
+    write_file(FOLIO_PICTURE_ROOT "/empty.png","");
+    assert(folio_storage_overlays(0,&entry,1,&count,&total,error,sizeof(error)));
+    assert(count==1 && total==2 && !strcmp(entry.path,first));
+    assert(folio_storage_overlays(1,&entry,1,&count,&total,error,sizeof(error)));
+    assert(count==1 && total==2 && !strcmp(entry.path,second));
+    assert(folio_storage_overlays(2,&entry,1,&count,&total,error,sizeof(error)) && !count && total==2);
+    assert(folio_storage_wallpaper_save_prepared(jpeg,wallpaper,3,2,error,sizeof(error)));
+    expect_overlay(NULL,NULL,0,0);
+    assert(!folio_storage_overlay_save_prepared(jpeg,sample,3,2,error,sizeof(error)));
+    assert(!folio_storage_overlay_save_prepared(FOLIO_PICTURE_ROOT "/../frame.PNG",sample,3,2,error,sizeof(error)));
+    assert(!folio_storage_overlay_save_prepared(first,NULL,3,2,error,sizeof(error)));
+    assert(!folio_storage_overlay_save_prepared(first,sample,0,1,error,sizeof(error)));
+    assert(!folio_storage_overlay_save_prepared(first,sample,1216,685,error,sizeof(error)));
+    assert(!folio_storage_overlay_save_prepared(first,sample,685,1216,error,sizeof(error)));
+    assert(folio_storage_overlay_save_prepared(first,sample,3,2,error,sizeof(error)));
+    expect_overlay(first,sample,3,2);
+    assert(!folio_storage_overlay_load(path,2) && !path[0]);
+    // Neither a failed cache write nor a failed selection commit can switch slots.
+    assert(symlink(first,cache_b)==0);
+    assert(!folio_storage_overlay_save_prepared(second,sample,2,3,error,sizeof(error)));
+    assert(unlink(cache_b)==0);
+    assert(link(first,pending)==0);
+    assert(!folio_storage_overlay_save_prepared(second,sample,2,3,error,sizeof(error)));
+    assert(!folio_storage_overlay_clear(error,sizeof(error)));
+    assert(unlink(pending)==0);
+    expect_overlay(first,sample,3,2);
+    cancel_checks=0;cancel_after=2;
+    assert(!folio_storage_overlay_clear(error,sizeof(error)) && strstr(error,"取消"));
+    cancel_after=-1;
+    expect_overlay(first,sample,3,2);
+    assert(folio_storage_overlay_save_prepared(second,sample,2,3,error,sizeof(error)));
+    expect_overlay(second,sample,2,3);
+    FILE* file=fopen(cache_b,"r+b");
+    assert(file && fseek(file,-1,SEEK_END)==0 && fputc(0,file)!=EOF && fclose(file)==0);
+    expect_overlay(second,NULL,0,0);
+    write_file(FOLIO_SD_ROOT "/.folio/overlay.b","torn");
+    expect_overlay(first,sample,3,2);
+    assert(folio_storage_overlay_save_prepared(second,sample,2,3,error,sizeof(error)));
+    assert(unlink(second)==0);
+    expect_overlay(NULL,NULL,0,0); // Never substitute the same basename from picture.
+    assert(folio_storage_overlay_save_prepared(first,sample,3,2,error,sizeof(error)));
+    write_file(first,"changed source");
+    expect_overlay(NULL,NULL,0,0);
+    size_t bytes=684u*1216u;
+    uint8_t* full=malloc(bytes);assert(full);
+    for(size_t i=0;i<bytes;++i)full[i]=(uint8_t)(i*37u);
+    assert(folio_storage_overlay_save_prepared(first,full,684,1216,error,sizeof(error)));
+    cancel_checks=0;cancel_after=220;
+    assert(!folio_storage_overlay_save_prepared(first,full,1216,684,error,sizeof(error)));
+    cancel_after=-1;
+    expect_overlay(first,full,684,1216);
+    assert(folio_storage_overlay_save_prepared(first,full,1216,684,error,sizeof(error)));
+    expect_overlay(first,full,1216,684);
+    free(full);
+    struct stat info;assert(stat(first,&info)==0);
+    struct timespec times[2]={{info.st_atime,0},{info.st_mtime+2,0}};
+    assert(utimensat(AT_FDCWD,first,times,0)==0);
+    expect_overlay(NULL,NULL,0,0);
+    assert(folio_storage_overlay_save_prepared(first,sample,3,2,error,sizeof(error)));
+    assert(folio_storage_overlay_clear(error,sizeof(error)));
+    expect_overlay(NULL,NULL,0,0);
+    assert(exists(first) && exists(jpeg) && !exists(pending));
+    assert(folio_storage_wallpaper_load(path,sizeof(path)) && !strcmp(path,jpeg));
+    uint8_t* saved;unsigned w,h;
+    assert(folio_storage_wallpaper_cache_load(&saved,&w,&h));
+    assert(w==3 && h==2 && !memcmp(saved,wallpaper,sizeof(wallpaper)));
+    free(saved);
+    puts("overlays: PNG-only listing, separate slots, alpha, both orientations, cancellation, CRC, source invalidation and clear passed");
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
     assert(strcmp(FOLIO_SD_ROOT, "/sdcard") && strstr(FOLIO_SD_ROOT, "folio-storage-"));
@@ -114,6 +210,7 @@ int main(int argc, char** argv) {
     assert(summary.file_count == 6 && summary.directory_count == 5);
     test_weread_categories();
     test_wallpapers(argv[1]);
+    test_overlays();
     assert(!folio_storage_scan(100, 101, &summary, error, sizeof(error)) && !summary.capacity_bytes);
     folio_storage_entry_t entries[2]; size_t count, total;
     assert(folio_storage_list(FOLIO_SD_ROOT "/books", 0, entries, 2, &count, &total, error, sizeof(error)));

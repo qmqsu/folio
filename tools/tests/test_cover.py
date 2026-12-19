@@ -16,6 +16,21 @@ def chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', binascii.crc32(kind + data) & 0xffffffff)
 
 
+def gray_jpeg(width, height):
+    # A single grayscale component. Each 8x8 block uses two one-bit codes
+    # (DC difference zero, end-of-block) so all pixels decode to middle gray.
+    def segment(marker, data):
+        return bytes([0xff, marker]) + struct.pack('>H', len(data) + 2) + data
+
+    table = b'\x01' + bytes(16)
+    assert width % 32 == 0 and height % 8 == 0
+    return (b'\xff\xd8' + segment(0xdb, b'\x00' + b'\x01' * 64)
+            + segment(0xc0, struct.pack('>BHHBBBB', 8, height, width, 1, 1, 0x11, 0))
+            + segment(0xc4, b'\x00' + table + b'\x10' + table)
+            + segment(0xda, b'\x01\x01\x00\x00\x3f\x00')
+            + bytes(width * height // 256) + b'\xff\xd9')
+
+
 def png(width, height, color=6, depth=8, interlace=0, raw=None, extra=b'', palette=b'\x10\x50\x80'):
     if raw is None:
         pixel = {0: b'\x00', 2: b'\x30\x70\x90', 3: b'\x00', 4: b'\x00\x00', 6: b'\x30\x70\x90\xff'}[color]
@@ -75,6 +90,11 @@ def main():
         fixtures['missing-adler.png'] = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 127, 256, 8, 0, 0, 0, 0))
                                          + chunk(b'IDAT', zlib.compress(raw)[:-4]) + chunk(b'IEND', b''))
         fixtures['truncated.png'] = fixtures['rgba.png'][:-15]
+        fixtures['diagram.png'] = png(1920, 1080, 0, raw=(b'\0' + b'\x11' * 960 + b'\xee' * 960) * 1080)
+        fixtures['panorama.jpg'] = gray_jpeg(4608, 512)
+        fixtures['too-wide.jpg'] = gray_jpeg(8224, 64)
+        fixtures['too-wide.png'] = png(8193, 64, 0)
+        fixtures['too-large.png'] = png(8000, 4001, 0, raw=b'\0')
         jpg = (ROOT / 'tools/tests/fixtures/cover/gradient-800x1200.jpg').read_bytes()
         fixtures['large.jpg'] = jpg
         fixtures['no-scan.jpg'] = jpg[:jpg.index(b'\xff\xda')] + b'\xff\xd9'

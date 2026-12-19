@@ -42,4 +42,8 @@ idf_component_register(
 
 # formatting specifiers maybe incompatible between idf versions because of different int definitions
 component_compile_options(-Wno-error=format= -Wno-format)
+if(CONFIG_COMPILER_OPTIMIZATION_SIZE)
+    # Keep the LCD line producer and display timing on the performance profile.
+    target_compile_options(${COMPONENT_LIB} PRIVATE -O2)
+endif()
 set_source_files_properties("src/output_common/lut.c" PROPERTIES COMPILE_OPTIONS -mno-fix-esp32-psram-cache-issue)

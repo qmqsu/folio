@@ -20,6 +20,9 @@
 #define COVER_WORK_MAX (4u * 1024u * 1024u)
 #define COVER_PIXEL_MAX 2000000u
 #define COVER_DIM_MAX 4096u
+// Larger illustrations use row/block decoding into a display-sized canvas.
+#define ILLUSTRATION_PIXEL_MAX 32000000u
+#define ILLUSTRATION_DIM_MAX 8192u
 #define COVER_W 192u
 #define COVER_H 288u
 #define COVER_BOOKS 24
@@ -97,7 +100,7 @@ static __attribute__((unused)) void* cover_work_realloc(void* old, size_t size) 
 static size_t s_png_remaining;
 static bool s_png_finished;
 static bool cover_png_output_check(size_t bytes) {
-    if (bytes > s_png_remaining) return false;
+    if (bytes > s_png_remaining || cover_cancelled()) return false;
     s_png_remaining -= bytes; return true;
 }
 
@@ -115,34 +118,77 @@ static bool cover_png_output_check(size_t bytes) {
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
 #define STBI_NO_SIMD
-#define STBI_MAX_DIMENSIONS COVER_DIM_MAX
+// Probe larger JPEGs, but only load full planes within cover_dimensions().
+#define STBI_MAX_DIMENSIONS ILLUSTRATION_DIM_MAX
 #define STBI_MALLOC cover_work_alloc
 #define STBI_REALLOC cover_work_realloc
 #define STBI_FREE cover_work_free
 #define STBI_JPEG_CANCELLED() cover_jpeg_cancelled()
 #include "vendor/stb_image.h"
 
-// Keep this private inflater separate from the ESP ROM miniz ZIP decoder.
-#define mz_crc32 folio_cover_mz_crc32
-#define mz_adler32 folio_cover_mz_adler32
-#define mz_free folio_cover_mz_free
-#define tinfl_decompress folio_cover_tinfl_decompress
-#define tinfl_decompress_mem_to_heap folio_cover_tinfl_decompress_mem_to_heap
-#define tinfl_decompress_mem_to_mem folio_cover_tinfl_decompress_mem_to_mem
-#define tinfl_decompress_mem_to_callback folio_cover_tinfl_decompress_mem_to_callback
-#define MINIZ_NO_MALLOC
-#include "vendor/pngle/miniz.c"
-#define calloc cover_work_calloc
-#define free cover_work_free
+// PDFio already builds this exact miniz source under private names. Its
+// low-level tinfl consumes caller-owned buffers and never allocates.
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#ifdef ESP_PLATFORM
+#include "folio_pdf_miniz.h"
+#else
+// Standalone image tests do not link the IDF component.
+#define FOLIO_PDF_ZLIB_IMPLEMENTATION
+#include "../../components/pdfio/folio_pdf_miniz.h"
+#endif
+
+// PNGLE's allocation macros have no decoder parameter. Bind hooks from
+// construction through destruction, including the allocation failure paths.
+static _Thread_local const folio_png_hooks_t* s_png_hooks;
+#define calloc(count, size) s_png_hooks->allocate((count), (size))
+#define free(pointer) s_png_hooks->release(pointer)
 #define PNGLE_NO_GAMMA_CORRECTION
-#define PNGLE_OUTPUT_CHECK cover_png_output_check
-#define PNGLE_INFLATE_STATUS(status) do { if ((status) == TINFL_STATUS_DONE) s_png_finished = true; } while (0)
+#define PNGLE_OUTPUT_CHECK(bytes) s_png_hooks->check_output(bytes)
+#define PNGLE_INFLATE_STATUS(status) do { if ((status) == TINFL_STATUS_DONE) *s_png_hooks->inflate_done = true; } while (0)
 #include "vendor/pngle/pngle.c"
 #undef calloc
 #undef free
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+pngle_t* folio_png_open(const folio_png_hooks_t* hooks) {
+    if (s_png_hooks || !hooks || !hooks->allocate || !hooks->release ||
+        !hooks->check_output || !hooks->inflate_done) return NULL;
+    s_png_hooks = hooks;
+    *hooks->inflate_done = false;
+    pngle_t* png = pngle_new();
+    if (!png) s_png_hooks = NULL;
+    return png;
+}
+
+void folio_png_close(pngle_t* png) {
+    if (!png) return;
+    pngle_destroy(png);
+    s_png_hooks = NULL;
+}
+
+// An IDAT can end with a pending long match. Drain one dictionary block
+// with zero input, preserving cancellation checks between blocks.
+folio_png_drain_t folio_png_drain_step(pngle_t* png) {
+    if (!png || !s_png_hooks || !png->next_out || *s_png_hooks->inflate_done) return FOLIO_PNG_STOP;
+    uint8_t empty = 0;
+    size_t in = 0, out = png->avail_out;
+    tinfl_status status = tinfl_decompress(&png->inflator, &empty, &in, png->lz_buf,
+                                          png->next_out, &out,
+                                          TINFL_FLAG_HAS_MORE_INPUT | TINFL_FLAG_PARSE_ZLIB_HEADER);
+    if (status < TINFL_STATUS_DONE) return FOLIO_PNG_BAD_STREAM;
+    png->next_out += out;
+    png->avail_out -= out;
+    if (status == TINFL_STATUS_DONE) *s_png_hooks->inflate_done = true;
+    if (*s_png_hooks->inflate_done || !png->avail_out) {
+        if (pngle_on_data(png, png->lz_buf, (int)(TINFL_LZ_DICT_SIZE - png->avail_out)) < 0)
+            return FOLIO_PNG_BAD_SIZE;
+        png->next_out = png->lz_buf;
+        png->avail_out = TINFL_LZ_DICT_SIZE;
+    }
+    return status == TINFL_STATUS_HAS_MORE_OUTPUT ? FOLIO_PNG_MORE : FOLIO_PNG_STOP;
+}
 
 typedef struct { uint32_t sum, count; } cover_sample_t;
 typedef struct {
@@ -178,7 +224,7 @@ static void cover_target(unsigned sw, unsigned sh, unsigned* w, unsigned* h, uns
 }
 static void cover_reduce_pixel(cover_reduce_t* r, unsigned x, unsigned y, unsigned gray) {
     if (x >= r->source_w || y >= r->source_h) { r->invalid = true; return; }
-    // Prevalidated source <=4096 and thumbnail <=288 keep products in uint32.
+    // Only cover-sized sources use area sums. Large images use nearest.
     unsigned dx = x * r->width / r->source_w;
     unsigned dy = y * r->height / r->source_h;
     if(r->nearest)r->nearest[(size_t)dy*r->width+dx]=(uint8_t)gray;
@@ -202,7 +248,8 @@ static bool cover_png_ihdr(const uint8_t* data, size_t size, unsigned* w, unsign
     if (size < 33 || memcmp(data, signature, 8) || cover_be32(data + 8) != 13 || memcmp(data + 12, "IHDR", 4)) return false;
     if (mz_crc32(MZ_CRC32_INIT, data + 12, 17) != cover_be32(data + 29)) return false;
     *w = cover_be32(data + 16); *h = cover_be32(data + 20);
-    if (!cover_dimensions(*w, *h) || data[26] || data[27] || data[28]) return false;
+    if (!*w || !*h || *w > ILLUSTRATION_DIM_MAX || *h > ILLUSTRATION_DIM_MAX ||
+        (uint64_t)*w * *h > ILLUSTRATION_PIXEL_MAX || data[26] || data[27] || data[28]) return false;
     unsigned depth = data[24], channels;
     if (depth != 8 && !((data[25] == 0 || data[25] == 3) &&
                         (depth == 1 || depth == 2 || depth == 4))) return false;
@@ -248,10 +295,12 @@ static bool cover_png_header(const uint8_t* data, size_t size, unsigned* w, unsi
 }
 static void cover_png_decode(const uint8_t* bytes, size_t size, size_t inflated,
                              cover_reduce_t* r, pngle_draw_callback_t draw) {
-    s_png_remaining = inflated;
-    s_png_finished = false;
-    pngle_t* decoder = pngle_new();
+    static const folio_png_hooks_t hooks = {
+        cover_work_calloc, cover_work_free, cover_png_output_check, &s_png_finished
+    };
+    pngle_t* decoder = folio_png_open(&hooks);
     if (!decoder) return;
+    s_png_remaining = inflated;
     pngle_set_user_data(decoder, r);
     pngle_set_draw_callback(decoder, draw);
     pngle_set_done_callback(decoder, cover_png_done);
@@ -265,7 +314,7 @@ static void cover_png_decode(const uint8_t* bytes, size_t size, size_t inflated,
         cover_yield();
     }
     r->done = r->done && pos == size && s_png_remaining == 0 && s_png_finished;
-    pngle_destroy(decoder);
+    folio_png_close(decoder);
 }
 // Check source alpha before grayscale compositing. Even alpha=1 is visible.
 static void cover_png_alpha(pngle_t* png, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t rgba[4]) {
@@ -291,7 +340,7 @@ bool folio_cover_image_info(const char* path, unsigned* width, unsigned* height,
     else okay = okay && header[0] == 255 && header[1] == 216;
     if (!png && length > 4096) length = 4096;
     uint8_t* data = NULL;
-    if (okay && (!png || (transparent && length <= 16u * 1024u))) {
+    if (okay && (!png || (transparent && length <= 16u * 1024u && cover_dimensions(w, h)))) {
         data = cover_alloc(length);
         if (data) {
             memcpy(data, header, sizeof(header));
@@ -303,7 +352,8 @@ bool folio_cover_image_info(const char* path, unsigned* width, unsigned* height,
     if (fclose(f) || cover_cancelled()) okay = false;
     if (okay && !png) {
         int sw, sh, n;
-        okay = stbi_info_from_memory(data, (int)length, &sw, &sh, &n) && sw > 0 && sh > 0;
+        okay = stbi_info_from_memory(data, (int)length, &sw, &sh, &n) &&
+               sw > 0 && sh > 0 && (uint64_t)sw * sh <= ILLUSTRATION_PIXEL_MAX;
         if (okay) { w = (unsigned)sw; h = (unsigned)sh; }
     } else if (okay && data) {
         bool alpha = false;
@@ -373,12 +423,21 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
     uint8_t* jpeg = NULL;
     if (png) {
         if (!cover_png_header(bytes, size, &sw, &sh, &inflated, NULL)) return NULL;
+        if (!cover_dimensions(sw, sh)) {
+            if (mode != COVER_ILLUSTRATION) return NULL;
+        } else if (mode == COVER_ILLUSTRATION && max_w <= 128 && max_h <= 128) {
+            // Area sampling preserves thin strokes in inline character images.
+            nearest = false;
+        }
     } else {
         if (!cover_jpeg_structure(bytes, size)) return NULL;
         int w = 0, h = 0, n = 0;
         if (!stbi_info_from_memory(bytes, (int)size, &w, &h, &n) || w <= 0 || h <= 0) return NULL;
-        if (!cover_dimensions((unsigned)w,(unsigned)h))
+        if (!cover_dimensions((unsigned)w,(unsigned)h)) {
+            if (mode != COVER_ILLUSTRATION && ((unsigned)w > COVER_DIM_MAX || (unsigned)h > COVER_DIM_MAX))
+                return NULL;
             return folio_jpeg_fit(bytes,size,max_w,max_h,width,height);
+        }
         sw = (unsigned)w; sh = (unsigned)h;
         jpeg = stbi_load_from_memory(bytes, (int)size, &w, &h, &n, 1);
         if (!jpeg) {
@@ -543,8 +602,6 @@ static bool cover_draw_bytes_mode(const uint8_t* source,size_t size,uint8_t* fra
     if(!source || !size || !cover_rect_valid("image",framebuffer,rect))return false;
     unsigned w=0,h=0;
     cover_decode_mode_t mode = fill ? COVER_DIRECT : COVER_ILLUSTRATION;
-    // Area sampling keeps thin strokes when a character image shrinks to one em.
-    if (!fill && rect.width <= 128 && rect.height <= 128 && source[0] == 137) mode = COVER_THUMBNAIL;
     uint8_t* pixels=cover_decode_target(source,size,&w,&h,(unsigned)rect.width,(unsigned)rect.height,mode);
     if(!pixels)return false;
     cover_image_t image={.pixels=pixels,.width=w,.height=h};

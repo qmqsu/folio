@@ -121,3 +121,19 @@ bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixel
  * proof of identical current contents: this is a selection-time snapshot.
  * Legacy migration records cannot use this cache or cross-directory aliases. */
 bool folio_storage_wallpaper_cache_load(uint8_t** pixels,unsigned* width,unsigned* height);
+
+/* Lock-screen overlays have separate slots. Only PNG candidates are listed.
+ * The caller must decode and validate the selected PNG before saving.
+ * Pixels are row-major, one byte each: gray in bits 7..4, alpha in 3..0.
+ * Both portrait and landscape canvases are supported. */
+bool folio_storage_overlays(size_t offset,folio_storage_entry_t* entries,size_t capacity,
+                            size_t* count,size_t* total,char* error,size_t error_cap);
+/* No automatic choice. Removed or changed sources invalidate the selection
+ * by size/mtime, with the same snapshot semantics as wallpaper caches. */
+bool folio_storage_overlay_load(char* path,size_t capacity);
+bool folio_storage_overlay_save_prepared(const char* path,const uint8_t* pixels,
+    unsigned width,unsigned height,char* error,size_t error_cap);
+/* Caller frees *pixels with free(). Outputs reset on failure. */
+bool folio_storage_overlay_cache_load(uint8_t** pixels,unsigned* width,unsigned* height);
+/* Publish an empty choice without deleting any image. */
+bool folio_storage_overlay_clear(char* error,size_t error_cap);

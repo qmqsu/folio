@@ -28,13 +28,13 @@ typedef struct {
     uint8_t* input;
     const char* failure;
     uint64_t started, yielded;
-    size_t live, peak, legacy_peak;
-    unsigned source_w, source_h, channels, orientation;
+    size_t live, peak, legacy_peak, overlay_bytes;
+    unsigned source_w, source_h, channels, depth, orientation;
     bool png, legacy, exif_seen, png_done, inflate_done;
     uint64_t inflate_remaining;
     folio_wallpaper_image_t image;
     unsigned sw, sh, dw, dh, crop_w, crop_h, left, top, next_x, next_y;
-    bool fill;
+    bool fill, overlay, has_ink, has_transparency;
     uint64_t* horizontal;
     uint64_t* accumulated;
     uint8_t* stripe;
@@ -71,11 +71,18 @@ static bool wall_poll(wall_context_t* c) {
 #endif
     return true;
 }
-static void* wall_alloc(size_t bytes) {
+static void* wall_allocate(size_t bytes, bool overlay_output) {
     wall_context_t* c = s_wall_context;
     if (!c || !bytes || bytes > SIZE_MAX - sizeof(wall_allocation_t)) return NULL;
     size_t total = bytes + sizeof(wall_allocation_t);
-    if (total > FOLIO_WALLPAPER_WORK_MAX - c->live) {
+    // A full GA44 canvas alone is 831744 bytes. Only that single, published
+    // output has a separate limit. Ordinary wallpapers still count in full.
+    if (overlay_output) {
+        if (!c->overlay || c->overlay_bytes ||
+            bytes > FOLIO_WALLPAPER_TARGET_MAX_W * FOLIO_WALLPAPER_TARGET_MAX_H) {
+            wall_fail(c, "[memory] 书封尺寸超出限制。"); return NULL;
+        }
+    } else if (total > FOLIO_WALLPAPER_WORK_MAX - c->live) {
         wall_fail(c, "[memory] 壁纸工作内存不足。"); return NULL;
     }
 #ifdef ESP_PLATFORM
@@ -86,10 +93,15 @@ static void* wall_alloc(size_t bytes) {
 #endif
     wall_allocation_t* block = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!block) { wall_fail(c, "[memory] 无法分配壁纸PSRAM。"); return NULL; }
-    block->size = total; c->live += total;
+    if (overlay_output) c->overlay_bytes = total;
+    block->size = overlay_output ? 0 : total;
+    c->live += block->size;
     if (c->live > c->peak) c->peak = c->live;
     memset(block + 1, 0, bytes);
     return block + 1;
+}
+static void* wall_alloc(size_t bytes) {
+    return wall_allocate(bytes, false);
 }
 static void wall_free(void* pointer) {
     if (!pointer) return;
@@ -109,53 +121,11 @@ static bool wall_png_output(size_t bytes) {
     return true;
 }
 
-/* Private, separately prefixed PNG inflater. Never interpose on EPUB ROM miniz. */
-#if defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
-#pragma GCC diagnostic ignored "-Wsign-compare"
-#endif
-#define mz_crc32 folio_wall_mz_crc32
-#define mz_adler32 folio_wall_mz_adler32
-#define mz_free folio_wall_mz_free
-#define tinfl_decompress folio_wall_tinfl_decompress
-#define tinfl_decompress_mem_to_heap folio_wall_tinfl_decompress_mem_to_heap
-#define tinfl_decompress_mem_to_mem folio_wall_tinfl_decompress_mem_to_mem
-#define tinfl_decompress_mem_to_callback folio_wall_tinfl_decompress_mem_to_callback
-#define MINIZ_NO_MALLOC
-#include "vendor/pngle/miniz.c"
-#define pngle_new folio_wall_pngle_new
-#define pngle_reset folio_wall_pngle_reset
-#define pngle_destroy folio_wall_pngle_destroy
-#define pngle_error folio_wall_pngle_error
-#define pngle_feed folio_wall_pngle_feed
-#define pngle_get_width folio_wall_pngle_get_width
-#define pngle_get_height folio_wall_pngle_get_height
-#define pngle_get_background_color folio_wall_pngle_get_background_color
-#define pngle_set_init_callback folio_wall_pngle_set_init_callback
-#define pngle_set_draw_callback folio_wall_pngle_set_draw_callback
-#define pngle_set_done_callback folio_wall_pngle_set_done_callback
-#define pngle_set_display_gamma folio_wall_pngle_set_display_gamma
-#define pngle_set_user_data folio_wall_pngle_set_user_data
-#define pngle_get_user_data folio_wall_pngle_get_user_data
-#define pngle_get_ihdr folio_wall_pngle_get_ihdr
-#define PNGLE_T_SIZE FOLIO_WALL_PNGLE_T_SIZE
-#define calloc wall_calloc
-#define free wall_free
-#define PNGLE_NO_GAMMA_CORRECTION
-#define PNGLE_OUTPUT_CHECK wall_png_output
-#define PNGLE_INFLATE_STATUS(status) do { if ((status) == TINFL_STATUS_DONE) s_wall_context->inflate_done = true; } while (0)
-#include "vendor/pngle/pngle.c"
-#undef calloc
-#undef free
-#define jd_prepare folio_wall_jd_prepare
-#define jd_decomp folio_wall_jd_decomp
-#include "vendor/tjpgd/tjpgd.c"
-#if defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
+// Reuse the cover PNG backend and the scan JPEG core with wallpaper callbacks.
+#include "vendor/pngle/pngle.h"
+#define jd_prepare folio_scan_jd_prepare
+#define jd_decomp folio_scan_jd_decomp
+#include "vendor/tjpgd/tjpgd.h"
 
 static uint16_t wall_be16(const uint8_t* p) { return (uint16_t)((unsigned)p[0] * 256u + p[1]); }
 static uint32_t wall_be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -200,7 +170,8 @@ static bool wall_png_header(wall_context_t* c) {
     uint8_t header[13];
     if (!wall_seek(c, 8)) return false;
     bool ihdr = false, idat = false, after_idat = false, palette = false;
-    unsigned color = 0;
+    unsigned color = 0, palette_count = 0;
+    bool transparency_key = false;
     while (c->pos < c->size) {
         if (!wall_poll(c) || !wall_read(c, header, 8)) return false;
         uint32_t length = wall_be32(header);
@@ -216,9 +187,12 @@ static bool wall_png_header(wall_context_t* c) {
             if (ihdr || c->pos != 16 || length != 13 || !wall_read(c, header, 13))
                 return wall_fail(c, "[corrupt] PNG文件头无效。");
             if (!wall_dimensions(c, wall_be32(header), wall_be32(header + 4))) return false;
-            if (header[8] != 8 || header[10] || header[11] || header[12])
-                return wall_fail(c, "[format] 请使用8位非交错PNG。");
+            c->depth = header[8];
             color = header[9];
+            bool packed = c->overlay && (color == 0 || color == 3) &&
+                          (c->depth == 1 || c->depth == 2 || c->depth == 4);
+            if ((!packed && c->depth != 8) || header[10] || header[11] || header[12])
+                return wall_fail(c, "[format] 请使用8位非交错PNG。");
             switch (color) {
                 case 0: case 3: c->channels = 1; break;
                 case 2: c->channels = 3; break;
@@ -241,8 +215,23 @@ static bool wall_png_header(wall_context_t* c) {
                     if (palette || idat || color == 0 || color == 4 || !length || length > 768 || length % 3)
                         return wall_fail(c, "[corrupt] PNG调色板无效。");
                     palette = true;
+                    palette_count = length / 3;
+                } else if (c->overlay && !memcmp(type, "tRNS", 4)) {
+                    if (idat || transparency_key || !length || (color & 4) ||
+                        (color == 3 && length > palette_count) ||
+                        (color == 0 && length != 2) || (color == 2 && length != 6))
+                        return wall_fail(c, "[corrupt] PNG透明信息无效。");
+                    if (color != 3) {
+                        if (!wall_read(c, header, length)) return false;
+                        for (unsigned i = 0; i < length; i += 2)
+                            if (wall_be16(header + i) >= (1u << c->depth))
+                                return wall_fail(c, "[corrupt] PNG透明信息无效。");
+                    }
+                    transparency_key = true;
                 } else if (!memcmp(type, "IEND", 4)) {
                     if (length || !idat || end != c->size) return wall_fail(c, "[corrupt] PNG结束标记无效。");
+                    if (c->overlay && !(color & 4) && !transparency_key)
+                        return wall_fail(c, "[opaque] 图片没有透明区域，请选择透明PNG。");
                     return true;
                 } else if (!(type[0] & 32)) return wall_fail(c, "[format] 不支持此PNG关键区块。");
                 else if (!memcmp(type, "gAMA", 4) && length != 4) return wall_fail(c, "[corrupt] PNG gAMA区块无效。");
@@ -485,11 +474,26 @@ static void wall_pixel(wall_context_t* c, unsigned x, unsigned y, unsigned gray)
 }
 static bool wall_reduce_begin(wall_context_t* c, unsigned sw, unsigned sh) {
     wall_fit(c, sw, sh);
-    c->horizontal = wall_calloc(c->dw, sizeof(uint64_t));
-    c->accumulated = wall_calloc(c->dw, sizeof(uint64_t));
+    size_t entries = c->dw * (c->overlay ? 2u : 1u);
+    c->horizontal = wall_calloc(entries, sizeof(uint64_t));
+    c->accumulated = wall_calloc(entries, sizeof(uint64_t));
     return c->horizontal && c->accumulated;
 }
-static bool wall_reduce_pixel(wall_context_t* c, unsigned x, unsigned y, unsigned gray) {
+
+// Average premultiplied luminance and opacity over the same footprint.
+// Unpremultiply once, after filtering, so transparent RGB cannot bleed in.
+static void wall_overlay_pixel(wall_context_t* c, unsigned x, unsigned y, uint64_t area) {
+    uint64_t opacity = c->accumulated[c->dw + x];
+    uint64_t color = c->accumulated[x];
+    unsigned alpha = (unsigned)((opacity + area * 17 / 2) / (area * 17));
+    unsigned gray = alpha ? (unsigned)((color + opacity * 17 / 2) / (opacity * 17)) : 0;
+    if (alpha) c->has_ink = true;
+    if (alpha < 15) c->has_transparency = true;
+    c->image.pixels[(size_t)(c->top + y) * c->image.stride + c->left + x] = (uint8_t)(gray << 4 | alpha);
+    c->accumulated[c->dw + x] = 0;
+}
+
+static bool wall_reduce_pixel(wall_context_t* c, unsigned x, unsigned y, unsigned gray, unsigned alpha) {
     if (c->failure) return false;
     if (x != c->next_x || y != c->next_y || x >= c->sw || y >= c->sh)
         return wall_fail(c, "[corrupt] 解码像素顺序或尺寸无效。");
@@ -505,7 +509,9 @@ static bool wall_reduce_pixel(wall_context_t* c, unsigned x, unsigned y, unsigne
         unsigned dx = start / c->crop_w;
         unsigned stop = (dx + 1) * c->crop_w;
         if (stop > end) stop = end;
-        c->horizontal[dx] += gray * (stop - start); start = stop;
+        c->horizontal[dx] += gray * (stop - start);
+        if (c->overlay) c->horizontal[c->dw + dx] += alpha * (stop - start);
+        start = stop;
     }
     if (x + 1 < c->crop_w) return true;
     start = y * c->dh; end = start + c->dh;
@@ -515,52 +521,51 @@ static bool wall_reduce_pixel(wall_context_t* c, unsigned x, unsigned y, unsigne
         uint64_t weight = stop - start, divisor = (uint64_t)c->crop_w * c->crop_h;
         for (unsigned dx = 0; dx < c->dw; ++dx) {
             c->accumulated[dx] += c->horizontal[dx] * weight;
+            if (c->overlay) c->accumulated[c->dw + dx] += c->horizontal[c->dw + dx] * weight;
             if (stop == bottom) {
-                unsigned value = (unsigned)((c->accumulated[dx] + divisor / 2) / divisor);
-                wall_pixel(c, dx, dy, value); c->accumulated[dx] = 0;
+                if (c->overlay) wall_overlay_pixel(c, dx, dy, divisor);
+                else wall_pixel(c, dx, dy, (unsigned)((c->accumulated[dx] + divisor / 2) / divisor));
+                c->accumulated[dx] = 0;
             }
         }
+        // A single source row can expand into a full screen before the next
+        // input or source-row check. Keep overlay upscaling interruptible.
+        if (c->overlay && c->dh > c->crop_h && stop == bottom && (dy & 15u) == 15u && !wall_poll(c))
+            return false;
         start = stop;
     }
-    memset(c->horizontal, 0, c->dw * sizeof(uint64_t));
+    memset(c->horizontal, 0, c->dw * (c->overlay ? 2u : 1u) * sizeof(uint64_t));
     return (y & 15) || wall_poll(c);
 }
 static void wall_png_draw(pngle_t* png, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t rgba[4]) {
     wall_context_t* c = pngle_get_user_data(png);
     if (w != 1 || h != 1) { wall_fail(c, "[format] 不支持交错PNG。"); return; }
     unsigned gray = (77u * rgba[0] + 150u * rgba[1] + 29u * rgba[2] + 128u) >> 8;
-    gray = (gray * rgba[3] + 255u * (255u - rgba[3]) + 127u) / 255u;
-    (void)wall_reduce_pixel(c, x, y, gray);
+    if (c->overlay) gray *= rgba[3];
+    else gray = (gray * rgba[3] + 255u * (255u - rgba[3]) + 127u) / 255u;
+    (void)wall_reduce_pixel(c, x, y, gray, rgba[3]);
 }
 static void wall_png_done(pngle_t* png) { ((wall_context_t*)pngle_get_user_data(png))->png_done = true; }
 /* miniz can retain a long match after consuming the last IDAT byte. pngle
  * otherwise advances to CRC/IEND before draining that pending output. Drain
  * without inventing input bytes; a truncated zlib trailer still cannot DONE. */
 static bool wall_png_drain(wall_context_t* c, pngle_t* png) {
-    uint8_t empty = 0;
-    while (!c->inflate_done && png->next_out && wall_poll(c)) {
-        size_t in = 0, out = png->avail_out;
-        tinfl_status status = tinfl_decompress(&png->inflator, &empty, &in, png->lz_buf,
-                                               png->next_out, &out,
-                                               TINFL_FLAG_HAS_MORE_INPUT | TINFL_FLAG_PARSE_ZLIB_HEADER);
-        if (status < TINFL_STATUS_DONE) return wall_fail(c, "[corrupt] PNG压缩流损坏。");
-        png->next_out += out; png->avail_out -= out;
-        if (status == TINFL_STATUS_DONE) c->inflate_done = true;
-        if (c->inflate_done || !png->avail_out) {
-            if (pngle_on_data(png, png->lz_buf, (int)(TINFL_LZ_DICT_SIZE - png->avail_out)) < 0)
-                return wall_fail(c, "[corrupt] PNG解压尺寸不符。");
-            png->next_out = png->lz_buf; png->avail_out = TINFL_LZ_DICT_SIZE;
-        }
-        if (status != TINFL_STATUS_HAS_MORE_OUTPUT) break;
+    while (!c->inflate_done && wall_poll(c)) {
+        folio_png_drain_t status = folio_png_drain_step(png);
+        if (status == FOLIO_PNG_BAD_STREAM) return wall_fail(c, "[corrupt] PNG压缩流损坏。");
+        if (status == FOLIO_PNG_BAD_SIZE) return wall_fail(c, "[corrupt] PNG解压尺寸不符。");
+        if (status != FOLIO_PNG_MORE) break;
     }
     return !c->failure;
 }
 static bool wall_decode_png(wall_context_t* c) {
     if (!wall_seek(c, 0) || !wall_reduce_begin(c, c->source_w, c->source_h)) return false;
-    c->inflate_remaining = ((uint64_t)c->source_w * c->channels + 1) * c->source_h;
-    pngle_t* png = pngle_new();
+    size_t row_bytes = ((size_t)c->source_w * c->channels * c->depth + 7u) / 8u;
+    c->inflate_remaining = (uint64_t)(row_bytes + 1) * c->source_h;
+    const folio_png_hooks_t hooks = {wall_calloc, wall_free, wall_png_output, &c->inflate_done};
+    pngle_t* png = folio_png_open(&hooks);
     uint8_t* feed = wall_alloc(WALL_IO_SIZE);
-    if (!png || !feed) { pngle_destroy(png); wall_free(feed); return false; }
+    if (!png || !feed) { folio_png_close(png); wall_free(feed); return false; }
     pngle_set_user_data(png, c); pngle_set_draw_callback(png, wall_png_draw); pngle_set_done_callback(png, wall_png_done);
     size_t held = 0;
     while (wall_poll(c) && (c->pos < c->size || held)) {
@@ -579,7 +584,7 @@ static bool wall_decode_png(wall_context_t* c) {
 #ifdef FOLIO_WALLPAPER_TEST_DIAGNOSTICS
     if (!okay) fprintf(stderr, "png status done=%u inflate=%u remain=%llu row=%u/%u x=%u pos=%zu held=%zu error=%s\n", c->png_done,c->inflate_done,(unsigned long long)c->inflate_remaining,c->next_y,c->sh,c->next_x,c->pos,held,pngle_error(png));
 #endif
-    pngle_destroy(png); wall_free(feed);
+    folio_png_close(png); wall_free(feed);
     return okay || wall_fail(c, "[corrupt] PNG解码未完成。");
 }
 static size_t wall_jpeg_input(JDEC* decoder, uint8_t* buffer, size_t count) {
@@ -601,7 +606,7 @@ static int wall_jpeg_output(JDEC* decoder, void* bitmap, JRECT* rect) {
     if (c->jpeg_x == c->sw) {
         for (unsigned y = 0; y < height; ++y)
             for (unsigned x = 0; x < c->sw; ++x)
-                if (!wall_reduce_pixel(c, x, top + y, c->stripe[(size_t)y * c->sw + x])) return 0;
+                if (!wall_reduce_pixel(c, x, top + y, c->stripe[(size_t)y * c->sw + x], 255)) return 0;
         c->jpeg_x = 0; c->jpeg_y = bottom + 1;
     }
     return 1;
@@ -646,7 +651,7 @@ static bool wall_decode_legacy(wall_context_t* c, const char* path) {
     if (!pixels) return wall_poll(c) && wall_fail(c, "[legacy] 旧JPEG解码失败（图片损坏或内存不足），请转普通JPEG/PNG。");
     bool okay = wall_poll(c) && wall_reduce_begin(c, width, height);
     for (unsigned y = 0; okay && y < height; ++y)
-        for (unsigned x = 0; okay && x < width; ++x) okay = wall_reduce_pixel(c, x, y, pixels[(size_t)y * width + x]);
+        for (unsigned x = 0; okay && x < width; ++x) okay = wall_reduce_pixel(c, x, y, pixels[(size_t)y * width + x], 255);
     free(pixels);
     return okay;
 }
@@ -685,15 +690,21 @@ static bool wall_open_identity(const struct stat* named, const struct stat* open
     return S_ISREG(named->st_mode) && S_ISREG(opened->st_mode) && named->st_size == opened->st_size &&
            (!WALL_FSTAT_FULL_IDENTITY || wall_same_path_metadata(named, opened));
 }
-static bool decode_wallpaper(bool fill, const char* path, unsigned target_w, unsigned target_h,
-                                 folio_wallpaper_image_t* image, char* error, size_t cap) {
+typedef enum { WALL_FIT, WALL_FILL, WALL_OVERLAY } wall_mode_t;
+
+static bool decode_wallpaper(wall_mode_t mode, const char* path, unsigned target_w, unsigned target_h,
+                             folio_wallpaper_image_t* image, char* error, size_t cap) {
     if (error && cap) error[0] = 0;
     if (!image) return false;
     memset(image, 0, sizeof(*image));
-    wall_context_t c = {.fill = fill, .orientation = 1, .started = wall_now()};
+    wall_context_t c = {.fill = mode == WALL_FILL, .overlay = mode == WALL_OVERLAY,
+                        .orientation = 1, .started = wall_now()};
     c.yielded = c.started;
     bool okay = false;
-    if (s_wall_context || !path || !*path || !target_w || !target_h || target_w > FOLIO_WALLPAPER_TARGET_MAX_W || target_h > FOLIO_WALLPAPER_TARGET_MAX_H) {
+    bool target_ok = target_w <= FOLIO_WALLPAPER_TARGET_MAX_W && target_h <= FOLIO_WALLPAPER_TARGET_MAX_H;
+    if (c.overlay && target_w <= FOLIO_WALLPAPER_TARGET_MAX_H && target_h <= FOLIO_WALLPAPER_TARGET_MAX_W)
+        target_ok = true;
+    if (s_wall_context || !path || !*path || !target_w || !target_h || !target_ok) {
         if (error && cap) snprintf(error, cap, "[arguments] 壁纸参数无效或解码器忙碌。");
         return false;
     }
@@ -711,20 +722,25 @@ static bool decode_wallpaper(bool fill, const char* path, unsigned target_w, uns
     c.input = wall_alloc(WALL_IO_SIZE);
     if (!c.input || !wall_poll(&c)) goto done;
     uint8_t signature[8];
+    if (c.overlay && c.size < sizeof(signature)) {
+        wall_fail(&c, "[format] 书封请选择透明PNG图片。"); goto done;
+    }
     if (!wall_read(&c, signature, sizeof(signature))) goto done;
     c.png = !memcmp(signature, "\x89PNG\r\n\x1a\n", 8);
     if (c.png) { if (!wall_png_header(&c)) goto done; }
+    else if (c.overlay) { wall_fail(&c, "[format] 书封请选择透明PNG图片。"); goto done; }
     else if (signature[0] == 255 && signature[1] == 216) { if (!wall_jpeg_header(&c)) goto done; }
     else { wall_fail(&c, "[format] 只能显示PNG或JPEG；原样上传不代表支持显示。"); goto done; }
-    if (fill && target_h > target_w &&
+    if (c.fill && target_h > target_w &&
         (c.orientation >= 5 ? c.source_h > c.source_w : c.source_w > c.source_h)) {
         static const unsigned clockwise[] = {6,6,7,8,5,2,3,4,1};
         c.orientation = clockwise[c.orientation];
     }
-    c.image.width = target_w; c.image.height = target_h; c.image.stride = (target_w + 1u) / 2u;
-    c.image.pixels = wall_alloc(c.image.stride * target_h);
+    c.image.width = target_w; c.image.height = target_h;
+    c.image.stride = c.overlay ? target_w : (target_w + 1u) / 2u;
+    c.image.pixels = wall_allocate(c.image.stride * target_h, c.overlay);
     if (!c.image.pixels) goto done;
-    memset(c.image.pixels, 255, c.image.stride * target_h);
+    if (!c.overlay) memset(c.image.pixels, 255, c.image.stride * target_h);
     okay = c.png ? wall_decode_png(&c) : c.legacy ? wall_decode_legacy(&c, path) : wall_decode_jpeg(&c);
     struct stat after, named;
     if (okay && (fstat(fileno(c.file), &after) || stat(path, &named) ||
@@ -732,6 +748,11 @@ static bool decode_wallpaper(bool fill, const char* path, unsigned target_w, uns
                  !wall_same_path_metadata(&c.path_original, &named) || !wall_open_identity(&named, &after)))
         okay = wall_fail(&c, "[io] 图片在解码过程中已变化。");
     okay = okay && wall_poll(&c);
+    if (okay && c.overlay) {
+        // Transparent padding is not evidence that the PNG has transparency.
+        if (!c.has_ink) okay = wall_fail(&c, "[transparent] 图片完全透明，请选择有内容的PNG。");
+        else if (!c.has_transparency) okay = wall_fail(&c, "[opaque] 图片没有透明区域，请选择透明PNG。");
+    }
 done:
     if (c.file && fclose(c.file)) okay = wall_fail(&c, "[io] 图片关闭失败。");
     wall_free(c.input); wall_free(c.horizontal); wall_free(c.accumulated); wall_free(c.stripe);
@@ -744,19 +765,23 @@ done:
     }
     s_wall_last_peak = c.peak; s_wall_last_legacy_peak = c.legacy_peak; s_wall_last_live = c.live;
 #ifdef ESP_PLATFORM
-    ESP_LOGI("wallpaper", "decode %s: %ux%u -> %ux%u peak=%u legacy_extra=%u time=%llu ms", okay ? "ok" : "failed", c.source_w, c.source_h,
-             target_w, target_h, (unsigned)c.peak, (unsigned)c.legacy_peak, (unsigned long long)(wall_now() - c.started));
+    ESP_LOGI("wallpaper", "decode %s: %ux%u -> %ux%u peak=%u overlay=%u legacy_extra=%u time=%llu ms", okay ? "ok" : "failed", c.source_w, c.source_h,
+             target_w, target_h, (unsigned)c.peak, (unsigned)c.overlay_bytes, (unsigned)c.legacy_peak, (unsigned long long)(wall_now() - c.started));
 #endif
     s_wall_context = NULL;
     return okay;
 }
 bool folio_wallpaper_decode_file(const char* path, unsigned target_w, unsigned target_h,
                                  folio_wallpaper_image_t* image, char* error, size_t cap) {
-    return decode_wallpaper(false, path, target_w, target_h, image, error, cap);
+    return decode_wallpaper(WALL_FIT, path, target_w, target_h, image, error, cap);
 }
 bool folio_wallpaper_decode_cropped(const char* path, unsigned target_w, unsigned target_h,
                                  folio_wallpaper_image_t* image, char* error, size_t cap) {
-    return decode_wallpaper(true, path, target_w, target_h, image, error, cap);
+    return decode_wallpaper(WALL_FILL, path, target_w, target_h, image, error, cap);
+}
+bool folio_wallpaper_decode_overlay(const char* path, unsigned target_w, unsigned target_h,
+                                    folio_wallpaper_image_t* image, char* error, size_t cap) {
+    return decode_wallpaper(WALL_OVERLAY, path, target_w, target_h, image, error, cap);
 }
 bool folio_wallpaper_draw_image(const folio_wallpaper_image_t* image, uint8_t* framebuffer, EpdRect rect) {
     if (!image || !image->pixels || !image->width || !image->height || image->width > FOLIO_WALLPAPER_TARGET_MAX_W || image->height > FOLIO_WALLPAPER_TARGET_MAX_H ||

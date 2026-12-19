@@ -1,6 +1,7 @@
 #include "folio_reader.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,12 +65,13 @@ typedef struct {
     uint16_t title_index; // One-based TOC index for an opening title absent from the text.
     bool paragraph_start, next_paragraph;
     uint16_t placement_count, line_count, rule_count;
-    int16_t rule_baselines[PAGE_LINES];
-    glyph_placement_t placements[PAGE_GLYPHS];
-    line_layout_t lines[PAGE_LINES];
     uint64_t wr_source;
     int16_t ascent, font_height;
     char hit_key[17];
+    // Counted arrays below are initialized on append, including on page reuse.
+    int16_t rule_baselines[PAGE_LINES];
+    glyph_placement_t placements[PAGE_GLYPHS];
+    line_layout_t lines[PAGE_LINES];
 } page_layout_t;
 typedef struct { uint32_t offset; bool paragraph_start, valid; } checkpoint_t;
 typedef struct { uint32_t number; checkpoint_t position; } recent_page_t;
@@ -91,7 +93,7 @@ struct folio_reader {
     bool is_pdf, is_epub, is_weread, ready, dirty;
     char title[FOLIO_BOOK_TITLE_CAP], path[FOLIO_BOOK_PATH_CAP];
     char progress_path[sizeof(PROGRESS_DIR) + 32], error[128];
-    uint64_t path_hash, source_hash, text_hash;
+    uint64_t path_hash, source_hash, text_hash, layout_hash;
     uint32_t source_size, file_size, content_start, generation, word_count;
     int active_slot;
     int layout_font_size;
@@ -405,19 +407,30 @@ static void cursor_consume(text_cursor_t* cursor) {
     --cursor->count;
     memmove(cursor->lookahead, cursor->lookahead + 1, cursor->count * sizeof(cursor->lookahead[0]));
 }
+// TOC offsets are sorted and can repeat. Opening titles use the first
+// matching entry while page ownership follows the last entry at that byte.
+static size_t chapter_lower_bound(const folio_epub_t* epub, uint32_t offset) {
+    size_t lo = 0, hi = epub->chapter_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (epub->chapters[mid].offset < offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+static size_t chapter_at(const folio_epub_t* epub, uint32_t offset) {
+    size_t end = chapter_lower_bound(epub, offset + 1); // Text sizes are capped at INT32_MAX.
+    return end ? end - 1 : SIZE_MAX;
+}
 // A short, complete title line. A sentence mentioning a chapter stays body text.
 static bool heading_line(text_cursor_t* cursor) {
     const text_token_t* first=cursor_peek(cursor,0);
     if(!first)return false;
+    const folio_epub_t* epub = &cursor->reader->epub;
+    size_t near = chapter_lower_bound(epub, cursor->offset > 128 ? cursor->offset - 128 : 0);
     // Most paragraphs cannot be chapter labels. Avoid reading a full line ahead.
     if(first->cp!=0x7b2c && first->cp!='C' && first->cp!='c' && first->cp!=' ' && first->cp!=0x3000){
-        bool near_section=false;
-        for(size_t i=0;i<cursor->reader->epub.chapter_count;++i){
-            uint32_t start=cursor->reader->epub.chapters[i].offset;
-            if(start>cursor->offset)break;
-            if(cursor->offset-start<=128){near_section=true;break;}
-        }
-        if(!near_section)return false;
+        if (near == epub->chapter_count || epub->chapters[near].offset > cursor->offset) return false;
     }
     uint32_t chars[48]; size_t n=0;
     for(unsigned i=0;i<48;++i){
@@ -448,10 +461,8 @@ static bool heading_line(text_cursor_t* cursor) {
         if(i==8 && chars[8]>='0' && chars[8]<='9')return true;
     }
     // The TOC also covers titles without an ordinal, such as a preface.
-    const folio_epub_t* epub=&cursor->reader->epub;
-    for(size_t i=0;i<epub->chapter_count;++i){
+    for (size_t i = near; i < epub->chapter_count; ++i) {
         if(epub->chapters[i].offset>cursor->offset)break;
-        if(cursor->offset-epub->chapters[i].offset>128)continue;
         const char* title=epub->chapters[i].title;
         for(size_t j=0;j<n;++j){
             if(!*title || folio_utf8_next(&title)!=chars[j])break;
@@ -535,8 +546,7 @@ static unsigned title_ornament(text_cursor_t* cursor, uint32_t limit, unsigned i
 }
 static void chapter_opening(folio_reader_t* reader, page_layout_t* page, uint32_t end,
                             size_t note_index, int width, int max_extra, int* baseline, text_cursor_t* cursor) {
-    size_t index = 0;
-    while (index < reader->epub.chapter_count && reader->epub.chapters[index].offset < cursor->offset) ++index;
+    size_t index = chapter_lower_bound(&reader->epub, cursor->offset);
     if (index == reader->epub.chapter_count || reader->epub.chapters[index].offset != cursor->offset) return;
     const char* title = reader->epub.chapters[index].title;
     uint32_t limit = end;
@@ -735,22 +745,17 @@ static int break_group_width(text_cursor_t* cursor, uint32_t cp, int width, unsi
     return width;
 }
 static uint32_t next_chapter_boundary(const folio_reader_t* reader, uint32_t offset) {
-    uint32_t end = reader->file_size;
-    for (size_t i = 0; i < reader->epub.chapter_count; ++i) {
-        uint32_t boundary = reader->epub.chapters[i].offset;
-        if (boundary > offset && boundary < end) end = boundary;
-    }
-    return end;
+    size_t index = chapter_lower_bound(&reader->epub, offset + 1);
+    return index < reader->epub.chapter_count ? reader->epub.chapters[index].offset : reader->file_size;
 }
 /* Keep only one native chapter's reference index. The visible page owns
  * its keys even when background pagination moves to another chapter. */
 static size_t page_notes(folio_reader_t* reader, page_layout_t* page, uint32_t offset) {
     folio_epub_t* epub = &reader->epub;
     if (reader->is_weread) {
-        const folio_epub_chapter_t* chapter = NULL;
-        for (size_t i = 0; i < epub->chapter_count && epub->chapters[i].offset <= offset; ++i)
-            chapter = &epub->chapters[i];
-        if (!chapter) return epub->note_count;
+        size_t index = chapter_at(epub, offset);
+        if (index == SIZE_MAX) return epub->note_count;
+        const folio_epub_chapter_t* chapter = &epub->chapters[index];
         page->wr_source = chapter->wr_source;
         if (chapter->wr_source != reader->wr_note_source) {
             free(epub->notes);
@@ -796,7 +801,7 @@ static bool inspect_picture(folio_reader_t* reader, text_cursor_t* cursor, uint3
 }
 static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_start,
                        uint32_t number, page_layout_t* page) {
-    memset(page, 0, sizeof(*page));
+    memset(page, 0, offsetof(page_layout_t, rule_baselines));
     page->start = offset;
     page->number = number;
     page->paragraph_start = paragraph_start;
@@ -1004,7 +1009,6 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
     return true;
 }
 static void clear_checkpoints(folio_reader_t* reader) {
-    reader->layout_font_size=folio_font_pixel_height(reader->font);
     reader->footer_base_valid = false;
     reader->pagination_offset = reader->content_start; reader->pagination_pages = 0;
     reader->pagination_paragraph = true; reader->pagination_done = reader->pagination_failed = false;
@@ -1100,7 +1104,10 @@ typedef struct {
     uint32_t footer_chapter;
 } layout_header_t;
 typedef struct { uint32_t index, offset, paragraph; } layout_checkpoint_t;
-static uint64_t layout_key(folio_reader_t* reader) {
+// Snapshot the body's metrics once per layout. A deferred save may run
+// while the shared font is sized for the footer or a menu.
+static void capture_layout_key(folio_reader_t* reader) {
+    reader->layout_font_size = folio_font_pixel_height(reader->font);
     // Include less common glyphs whose advances change with supplemental coverage.
     static const uint32_t samples[] = {0x4E00, 0x7684, 0x3002, 0xFF0C, 0x201C, 'a', 'm', 'W', '1', ' ',
                                         0x561a, 0x6996, 0x72cc};
@@ -1132,7 +1139,7 @@ static uint64_t layout_key(folio_reader_t* reader) {
     if (!reader->is_weread && reader->epub.note_count)
         key = hash_update(key, (const uint8_t*)reader->epub.notes,
                           reader->epub.note_count * sizeof(*reader->epub.notes));
-    return key;
+    reader->layout_hash = key;
 }
 static void layout_path(const folio_reader_t* reader, char* out, size_t cap) {
     snprintf(out, cap, "%s.l", reader->progress_path);
@@ -1145,7 +1152,7 @@ static void save_layout(folio_reader_t* reader) {
         .pagination_offset = reader->pagination_offset, .pagination_pages = reader->pagination_pages,
         .pagination_paragraph = reader->pagination_paragraph, .pagination_done = reader->pagination_done,
         .footer_valid = reader->footer_base_valid, .footer_base = reader->footer_base,
-        .footer_chapter = (uint32_t)reader->footer_chapter, .key = layout_key(reader)};
+        .footer_chapter = (uint32_t)reader->footer_chapter, .key = reader->layout_hash};
     for (size_t i = 1; i < CHECKPOINT_COUNT; ++i) header.count += reader->checkpoints[i].valid;
     char path[sizeof(reader->progress_path) + 4];
     layout_path(reader, path, sizeof(path));
@@ -1178,7 +1185,7 @@ static void load_layout(folio_reader_t* reader, uint32_t saved_offset) {
     uint32_t* chapters = NULL;
     uint64_t sum = 0, stored = 0;
     bool okay = fread(&header, sizeof(header), 1, file) == 1 && header.magic == LAYOUT_MAGIC &&
-        header.count < CHECKPOINT_COUNT && header.key == layout_key(reader) &&
+        header.count < CHECKPOINT_COUNT && header.key == reader->layout_hash &&
         (header.chapters == 0 || header.chapters == reader->epub.chapter_count) &&
         header.page_offset < reader->file_size && header.pagination_offset <= reader->file_size;
     if (okay) {
@@ -1230,25 +1237,35 @@ static bool record_valid(const folio_reader_t* reader, const progress_record_t* 
     }
     return true;
 }
-static uint32_t load_progress(folio_reader_t* reader) {
+static bool load_progress(folio_reader_t* reader, uint32_t* offset) {
     progress_record_t* record = reader_alloc(sizeof(*record));
-    if (record == NULL) return reader->content_start;
-    uint32_t offset = reader->content_start;
+    if (record == NULL) { set_error(reader, "内存不足，无法读取进度"); return false; }
+    *offset = reader->content_start;
     for (int slot = 0; slot < 2; ++slot) {
         char path[sizeof(reader->progress_path) + 4];
         snprintf(path, sizeof(path), "%s.%d", reader->progress_path, slot);
         FILE* file = fopen(path, "rb");
-        if (file == NULL) continue;
-        bool okay = fread(record, 1, sizeof(*record), file) == sizeof(*record) && fgetc(file) == EOF && !ferror(file);
-        fclose(file);
-        if (!okay || !record_valid(reader, record)) continue;
+        if (file == NULL) {
+            if (errno == ENOENT) continue;
+            goto fail;
+        }
+        // A short or invalid record can be a torn write. On I/O failure we
+        // cannot know which slot is newest, so never overwrite either one.
+        bool exact = fread(record, 1, sizeof(*record), file) == sizeof(*record) && fgetc(file) == EOF;
+        bool failed = ferror(file) != 0;
+        if (fclose(file) != 0 || failed) goto fail;
+        if (!exact || !record_valid(reader, record)) continue;
         if (reader->active_slot >= 0 && (int32_t)(record->generation - reader->generation) <= 0) continue;
-        reader->active_slot = slot; reader->generation = record->generation; offset = record->offset;
+        reader->active_slot = slot; reader->generation = record->generation; *offset = record->offset;
         reader->bookmark_count = record->bookmark_count;
         memcpy(reader->bookmarks, record->bookmarks, sizeof(reader->bookmarks));
     }
     free(record);
-    return offset;
+    return true;
+fail:
+    free(record);
+    set_error(reader, "无法读取进度，请检查 TF 卡后重试");
+    return false;
 }
 bool folio_reader_save(folio_reader_t* reader) {
     if (reader == NULL || !reader->ready) return false;
@@ -1379,6 +1396,7 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
         }
         for (size_t i = 0; i < reader->epub.chapter_count; ++i) {
             if (reader->epub.chapters[i].offset >= reader->file_size ||
+                (i && reader->epub.chapters[i].offset < reader->epub.chapters[i - 1].offset) ||
                 memchr(reader->epub.chapters[i].title, 0, sizeof(reader->epub.chapters[i].title)) == NULL) {
                 set_error(reader, "EPUB 目录位置无效"); goto fail;
             }
@@ -1396,8 +1414,12 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
     reader->page = reader_alloc(sizeof(*reader->page)); reader->scratch = reader_alloc(sizeof(*reader->scratch));
     if (reader->page == NULL || reader->scratch == NULL) { set_error(reader, "内存不足，无法排版书籍"); goto fail; }
     clear_checkpoints(reader);
-    uint32_t saved_offset = load_progress(reader);
-    if (!reader->scan.count) load_layout(reader, saved_offset);
+    uint32_t saved_offset;
+    if (!load_progress(reader, &saved_offset)) goto fail;
+    if (!reader->scan.count) {
+        capture_layout_key(reader);
+        load_layout(reader, saved_offset);
+    }
     OPEN_MARK("progress");
     if (!seek_internal(reader, saved_offset, false)) goto fail;
     if (reader->active_slot >= 0 && saved_offset >= reader->page->start && saved_offset < reader->page->end) {
@@ -1508,7 +1530,6 @@ bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options
         previous.paragraph_gap==options->paragraph_gap && previous.justify==options->justify &&
         previous.disable_indent==options->disable_indent &&
         previous.hide_footer==options->hide_footer && reader->layout_font_size==folio_font_pixel_height(reader->font))return true;
-    reader->layout_font_size=folio_font_pixel_height(reader->font);
     clear_checkpoints(reader);
     uint32_t anchor = reader->anchor;
     bool exact_anchor = reader->exact_anchor;
@@ -1518,6 +1539,7 @@ bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options
         return false;
     }
     if (exact_anchor || resized) { reader->anchor = anchor; reader->exact_anchor = true; }
+    capture_layout_key(reader);
     (void)folio_reader_save(reader);
     return true;
 }
@@ -1714,13 +1736,7 @@ void folio_reader_chapter_label(const folio_reader_t* reader, size_t index, char
     memcpy(out + prefix + strlen(separator), title, strlen(title) + 1);
 }
 size_t folio_reader_current_chapter(const folio_reader_t* reader) {
-    size_t selected = SIZE_MAX;
-    uint32_t best = 0;
-    for (size_t i = 0; i < folio_reader_chapter_count(reader); ++i) {
-        uint32_t offset = reader->epub.chapters[i].offset;
-        if (offset <= reader->page->start && (selected == SIZE_MAX || offset >= best)) { selected = i; best = offset; }
-    }
-    return selected;
+    return folio_reader_chapter_count(reader) ? chapter_at(&reader->epub, reader->page->start) : SIZE_MAX;
 }
 bool folio_reader_jump_chapter(folio_reader_t* reader, size_t index) {
     return index < folio_reader_chapter_count(reader) && folio_reader_seek(reader, reader->epub.chapters[index].offset);
@@ -1754,9 +1770,12 @@ uint32_t folio_reader_chapter_page_number(folio_reader_t* reader) {
     }
     return reader->page->number+1-reader->footer_base;
 }
+bool folio_reader_pagination_pending(const folio_reader_t* reader) {
+    return reader && reader->ready && !reader->pagination_done && !reader->pagination_failed;
+}
 // Count with the exact same layout used by turns and seeks, in small idle slices.
 bool folio_reader_paginate_step(folio_reader_t* reader, unsigned budget) {
-    if(!reader || !reader->ready || reader->pagination_done || reader->pagination_failed)return false;
+    if (!folio_reader_pagination_pending(reader)) return false;
     if(reader->epub.chapter_count && !reader->chapter_pages) {
         reader->chapter_pages=reader_alloc(reader->epub.chapter_count*sizeof(uint32_t));
         if(!reader->chapter_pages){reader->pagination_failed=true;return false;}
@@ -1767,11 +1786,7 @@ bool folio_reader_paginate_step(folio_reader_t* reader, unsigned budget) {
         }
         page_layout_t* page=reader->scratch;
         remember_checkpoint(reader,page);
-        size_t section=SIZE_MAX;uint32_t best=0;
-        for(size_t i=0;i<reader->epub.chapter_count;++i) {
-            uint32_t start=reader->epub.chapters[i].offset;
-            if(start<=page->start && (section==SIZE_MAX || start>=best)){section=i;best=start;}
-        }
+        size_t section = chapter_at(&reader->epub, page->start);
         if(section!=SIZE_MAX)++reader->chapter_pages[section];
         ++reader->pagination_pages;reader->pagination_offset=page->end;
         reader->pagination_paragraph=page->next_paragraph;
@@ -1779,26 +1794,21 @@ bool folio_reader_paginate_step(folio_reader_t* reader, unsigned budget) {
     }
     return true;
 }
-static void chapter_range(const folio_reader_t* reader,uint32_t* start,uint32_t* end) {
-    *start=reader->content_start;*end=reader->file_size;
-    size_t chapter=folio_reader_current_chapter(reader);
-    if(chapter!=SIZE_MAX)*start=reader->epub.chapters[chapter].offset;
-    for(size_t i=0;i<reader->epub.chapter_count;++i) {
-        uint32_t next=reader->epub.chapters[i].offset;
-        if(next>*start && next<*end)*end=next;
-    }
+static uint32_t chapter_end(const folio_reader_t* reader, size_t chapter) {
+    return chapter + 1 < reader->epub.chapter_count ? reader->epub.chapters[chapter + 1].offset : reader->file_size;
 }
 uint32_t folio_reader_page_total(const folio_reader_t* reader,bool chapter) {
     if(!reader || !reader->ready || reader->pagination_failed)return 0;
-    size_t section=folio_reader_current_chapter(reader);
-    if(!chapter || section==SIZE_MAX)return reader->pagination_done?reader->pagination_pages:0;
-    uint32_t start,end;chapter_range(reader,&start,&end);
-    return reader->chapter_pages && reader->pagination_offset>=end?reader->chapter_pages[section]:0;
+    size_t section = chapter ? folio_reader_current_chapter(reader) : SIZE_MAX;
+    if (section == SIZE_MAX) return reader->pagination_done ? reader->pagination_pages : 0;
+    return reader->chapter_pages && reader->pagination_offset >= chapter_end(reader, section) ?
+        reader->chapter_pages[section] : 0;
 }
 unsigned folio_reader_chapter_percent(const folio_reader_t* reader) {
     if(!reader || !reader->ready)return 0;
-    if(folio_reader_current_chapter(reader)==SIZE_MAX)return folio_reader_percent(reader);
-    uint32_t start,end;chapter_range(reader,&start,&end);
+    size_t chapter = folio_reader_current_chapter(reader);
+    if (chapter == SIZE_MAX) return folio_reader_percent(reader);
+    uint32_t start = reader->epub.chapters[chapter].offset, end = chapter_end(reader, chapter);
     if(end<=start)return 0;
     if(reader->page->end>=end)return 100;
     return (unsigned)((uint64_t)(reader->page->start-start)*100/(end-start));

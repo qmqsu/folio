@@ -9,6 +9,9 @@ typedef int esp_err_t;
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_STATE 1
 #define ESP_ERR_NVS_NOT_FOUND 2
+#define ESP_ERR_NVS_INVALID_LENGTH 3
+#define ESP_ERR_NVS_NOT_ENOUGH_SPACE 4
+#define ESP_ERR_NVS_NO_FREE_PAGES 5
 #define HTTPD_RESP_USE_STRLEN -1
 #define HTTPD_SOCK_ERR_TIMEOUT -3
 #define HTTP_GET 0
@@ -49,7 +52,10 @@ typedef int portMUX_TYPE;
 #define portENTER_CRITICAL(x) ((void)(x))
 #define portEXIT_CRITICAL(x) ((void)(x))
 static inline TaskHandle_t xTaskGetCurrentTaskHandle(void){return (void*)1;}
-static inline void vTaskDelay(unsigned ticks){(void)ticks;}
+#define pdPASS 1
+int xTaskCreate(void (*entry)(void*),const char*,unsigned,void*,unsigned,TaskHandle_t*);
+void vTaskDelay(unsigned ticks);
+void vTaskDelete(TaskHandle_t);
 typedef const char* esp_event_base_t;
 typedef void* esp_event_handler_instance_t;
 typedef void (*event_callback_t)(void*,esp_event_base_t,int32_t,void*);
@@ -60,7 +66,7 @@ esp_err_t esp_event_handler_instance_unregister(esp_event_base_t,int32_t,esp_eve
 typedef struct{unsigned id;} esp_netif_t;
 typedef struct{uint32_t addr;} ip4_addr_t;
 typedef struct{ip4_addr_t ip;} esp_netif_ip_info_t;
-typedef struct{esp_netif_ip_info_t ip_info;} ip_event_got_ip_t;
+typedef struct{esp_netif_t* esp_netif;esp_netif_ip_info_t ip_info;} ip_event_got_ip_t;
 #define IPSTR "%u.%u.%u.%u"
 #define IP2STR(ip) (unsigned)(((ip)->addr>>24)&255),(unsigned)(((ip)->addr>>16)&255),(unsigned)(((ip)->addr>>8)&255),(unsigned)((ip)->addr&255)
 esp_err_t esp_netif_init(void);
@@ -117,7 +123,8 @@ int httpd_req_recv(httpd_req_t*,char*,size_t);
 #define WIFI_EVENT_SCAN_DONE 4
 typedef struct {uint8_t ssid[33];int8_t rssi;int authmode;} wifi_ap_record_t;
 esp_err_t esp_wifi_scan_start(const void*,bool);
-esp_err_t esp_wifi_scan_get_ap_records(uint16_t*,wifi_ap_record_t*);
+esp_err_t esp_wifi_scan_get_ap_record(wifi_ap_record_t*);
+esp_err_t esp_wifi_clear_ap_list(void);
 uint32_t esp_random(void);
 
 #define WIFI_ALL_CHANNEL_SCAN 1

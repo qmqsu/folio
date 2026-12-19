@@ -15,8 +15,10 @@ int folio_font_ascent(const folio_font_t* font) { return font->height * 4 / 5; }
 int folio_font_line_height(const folio_font_t* font) { return font->height; }
 int folio_font_pixel_height(const folio_font_t* font) { return font->height; }
 void folio_font_flush_cache(folio_font_t* font) { (void)font; }
+static unsigned advance_calls;
 int folio_font_advance(folio_font_t* font, uint32_t cp, uint32_t previous) {
     (void)previous;
+    ++advance_calls;
     return cp < 128 ? font->height / 2 : font->height;
 }
 bool folio_font_draw_glyph(folio_font_t* font, uint8_t* frame, int x, int y, uint32_t cp) {
@@ -34,14 +36,15 @@ void epd_draw_pixel(int x,int y,uint8_t color,uint8_t* frame) {
 }
 static char mock_epub_path[256];
 bool folio_epub_prepare(const char* path, folio_epub_t* epub, char* error, size_t capacity) {
-    (void)path; (void)error; (void)capacity;
+    (void)error; (void)capacity;
     memset(epub, 0, sizeof(*epub));
     snprintf(epub->text_path, sizeof(epub->text_path), "%s", mock_epub_path);
     snprintf(epub->title, sizeof(epub->title), "Metadata title");
-    epub->chapter_count = 3;
-    epub->chapters = calloc(3, sizeof(*epub->chapters));
-    for (size_t i = 0; i < 3; ++i) {
-        epub->chapters[i].offset = (uint32_t)i * 400;
+    bool large = !strcmp(path, FOLIO_SD_ROOT "/books/large-toc.epub");
+    epub->chapter_count = large ? 2048 : 3;
+    epub->chapters = calloc(epub->chapter_count, sizeof(*epub->chapters));
+    for (size_t i = 0; i < epub->chapter_count; ++i) {
+        epub->chapters[i].offset = large ? (uint32_t)(i / 2) * 48 + 16 : (uint32_t)i * 400;
         snprintf(epub->chapters[i].title, sizeof(epub->chapters[i].title), "Chapter %zu", i + 1);
     }
     return true;
@@ -176,6 +179,87 @@ static void test_torn_slot(void) {
     folio_reader_close(reader);
     free(content);
 }
+static void test_unreadable_progress_slot(void) {
+    char* content = novel(2000);
+    folio_book_t book = write_book("unreadable.txt", content, 2000);
+    free(content);
+    folio_reader_t* reader = open_book(&book);
+    assert(folio_reader_next(reader) && folio_reader_toggle_bookmark(reader));
+    uint32_t saved = folio_reader_position(reader);
+    char slot[sizeof(reader->progress_path) + 4], backup[sizeof(slot) + 8];
+    snprintf(slot, sizeof(slot), "%s.%d", reader->progress_path, reader->active_slot);
+    snprintf(backup, sizeof(backup), "%s.backup", slot);
+    folio_reader_close(reader);
+    // A card I/O error is not a torn slot. The older slot lacks the bookmark.
+    assert(rename(slot, backup) == 0 && mkdir(slot, 0700) == 0);
+    assert(!folio_reader_open(&book, &font) && *folio_reader_last_error());
+    assert(rmdir(slot) == 0 && rename(backup, slot) == 0);
+    reader = open_book(&book);
+    assert(folio_reader_position(reader) == saved && folio_reader_is_bookmarked(reader));
+    folio_reader_close(reader);
+}
+static void test_layout_key_uses_body_font(void) {
+    char* content = novel(32000);
+    folio_book_t book = write_book("body-font.txt", content, 32000);
+    free(content);
+    folio_reader_t* reader = open_book(&book);
+    for (unsigned i = 0; i < 80; ++i) assert(folio_reader_turn(reader, true));
+    uint32_t saved = folio_reader_position(reader);
+    while (folio_reader_paginate_step(reader, 4)) {}
+    uint32_t total = folio_reader_page_total(reader, false);
+    assert(total > 81);
+    // Menus and the footer reuse the same font before the deferred save.
+    assert(folio_font_set_size(&font, 28));
+    advance_calls = 0;
+    assert(folio_reader_save(reader));
+    folio_reader_close(reader);
+    unsigned save_calls = advance_calls;
+    assert(folio_font_set_size(&font, 20));
+    reader = open_book(&book);
+    assert(folio_reader_position(reader) == saved && folio_reader_page_number(reader) == 81);
+    assert(folio_reader_page_total(reader, false) == total);
+    assert(!folio_reader_pagination_pending(reader));
+    assert(save_calls == 0);
+    folio_reader_close(reader);
+    // A real body font size change still invalidates the old checkpoints.
+    assert(folio_font_set_size(&font, 28));
+    reader = open_book(&book);
+    assert(folio_reader_page_total(reader, false) == 0);
+    assert(folio_reader_pagination_pending(reader));
+    assert(folio_reader_anchor(reader) == saved && folio_reader_page_number(reader) > 81);
+    folio_reader_close(reader);
+    assert(folio_font_set_size(&font, 20));
+}
+static void test_large_toc(void) {
+    // Two TOC entries per byte position, plus a short unlisted preface.
+    const unsigned length = 1024 * 48 + 16;
+    char* content = novel(length);
+    folio_book_t cache = write_book("large-toc.txt", content, length);
+    free(content);
+    snprintf(mock_epub_path, sizeof(mock_epub_path), "%s", cache.path);
+    folio_book_t book = write_book("large-toc.epub", "zip", 3);
+    folio_reader_t* reader = open_book(&book);
+    assert(folio_reader_chapter_count(reader) == 2048);
+    assert(folio_reader_current_chapter(reader) == SIZE_MAX && reader->page->end == 16);
+    assert(folio_reader_pagination_pending(reader));
+    while (folio_reader_paginate_step(reader, 4)) {}
+    assert(!folio_reader_pagination_pending(reader) && folio_reader_page_total(reader, false) == 1025);
+    for (unsigned i = 0; i < 1024; ++i) {
+        // A recycled scratch page may still contain the previous page's payload.
+        memset(reader->scratch, 0xa5, sizeof(*reader->scratch));
+        assert(folio_reader_turn(reader, true));
+        assert(folio_reader_current_chapter(reader) == 2 * i + 1);
+        assert(reader->page->title_index == 2 * i + 1);
+        assert(reader->page->start == 16 + 48 * i && reader->page->end == 16 + 48 * (i + 1));
+        assert(reader->page->placement_count == 48 && !folio_reader_image_key(reader));
+        assert(!reader->page->placements[47].note_key);
+        assert(folio_reader_page_total(reader, true) == 1 && folio_reader_chapter_percent(reader) == 100);
+    }
+    assert(!folio_reader_turn(reader, true));
+    assert(folio_reader_jump_chapter(reader, 1024));
+    assert(folio_reader_current_chapter(reader) == 1025);
+    folio_reader_close(reader);
+}
 static void test_failed_read_preserves_page(void) {
     char* content = novel(2000);
     folio_book_t book = write_book("io.txt", content, 2000);
@@ -192,6 +276,8 @@ static void test_failed_read_preserves_page(void) {
     assert(folio_reader_position(reader) == position);
     assert(memcmp(before, reader->page, layout_size) == 0);
     assert(folio_reader_error(reader)[0] != 0);
+    assert(folio_reader_pagination_pending(reader));
+    assert(!folio_reader_paginate_step(reader, 1) && !folio_reader_pagination_pending(reader));
     folio_reader_close(reader);
     free(before); free(content);
 }
@@ -374,14 +460,12 @@ static void test_note_reflow(void) {
     assert(!*folio_reader_error(reader) && labels == 20 && letters == 260 && marker == 1 && picture == 1);
     folio_reader_close(reader);
 }
+static char fixture_map[256], fixture_chart[256];
 static bool fixture_info(const char* file, unsigned* w, unsigned* h, bool* transparent) {
-    FILE* f = fopen(file, "rb");
-    assert(f);
-    int kind = fgetc(f);
-    *transparent = kind == '0';
-    assert(fclose(f) == 0);
-    *w = kind == '2' ? 83 : 1500;
-    *h = kind == '2' ? 78 : 643;
+    *transparent = !strcmp(file, fixture_map);
+    bool glyph = !*transparent && strcmp(file, fixture_chart);
+    *w = glyph ? 83 : 1500;
+    *h = glyph ? 78 : 643;
     return true;
 }
 static unsigned glyph_images;
@@ -395,10 +479,21 @@ static bool write_fixture(void* ctx, const char* url, const char* key) {
     char path[256], name[32];
     snprintf(name, sizeof(name), "img-%s.png", key);
     assert(folio_wr_aux(ctx, name, path, sizeof(path)));
+    // Use real image bytes for cache validation. Only layout metadata is mocked.
+    if (strstr(url, "map")) strcpy(fixture_map, path);
+    if (strstr(url, "chart")) strcpy(fixture_chart, path);
+    char fixture[1024];
+    const char* test_file = __FILE__;
+    const char* base = strrchr(test_file, '/');
+    assert(base);
+    snprintf(fixture, sizeof(fixture), "%.*s/fixtures/ui-cover-light.png", (int)(base - test_file), test_file);
+    FILE* source = fopen(fixture, "rb");
     FILE* f = fopen(path, "wb");
-    assert(f);
-    assert(fputs(strstr(url, "map") ? "0placeholder" : strstr(url, "han") ? "2character" : "1illustration", f) >= 0);
-    assert(fclose(f) == 0);
+    assert(source && f);
+    unsigned char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), source))) assert(fwrite(buf, 1, n, f) == n);
+    assert(!ferror(source) && !fclose(source) && !fclose(f));
     return true;
 }
 static void test_opening_decoration_and_media(void) {
@@ -728,6 +823,7 @@ int main(void) {
     pdf = open_book(&book);
     uint32_t unknown; assert(!folio_reader_word_count(pdf,&unknown));
     assert(pdf->scan.count == 2 && pdf->scan.pixels && !pdf->file);
+    assert(!folio_reader_pagination_pending(pdf) && !folio_reader_pagination_pending(NULL));
     assert(folio_reader_next(pdf) && !folio_reader_next(pdf));
     folio_reader_options_t wide=pdf->options;
     wide.viewport_width=screen_height;wide.viewport_height=screen_width;
@@ -740,6 +836,9 @@ int main(void) {
     test_continuation_and_eof();
     test_restart_and_previous();
     test_torn_slot();
+    test_layout_key_uses_body_font();
+    test_unreadable_progress_slot();
+    test_large_toc();
     test_failed_read_preserves_page();
     test_save_failure_and_bookmark_limit();
     test_bom_gbk_and_punctuation();

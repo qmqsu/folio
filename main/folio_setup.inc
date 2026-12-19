@@ -19,9 +19,14 @@ static void draw_wifi(void) {
     page_header("返回","Wi-Fi","2.4 GHz · 记满 8 个后忘记最久未用的网络");
     panel((EpdRect){48,232,588,88});
     wr_paragraph(72,266,612,24,32,2,INK,s_setup_message);
+    size_t first = s_wifi_page * 6;
+    size_t visible = s_wifi_count > first ? s_wifi_count - first : 0;
+    uint32_t saved = visible ? folio_network_saved_mask(s_wifi_items + first, visible > 6 ? 6 : visible) : 0;
     for(unsigned i=0;i<6;++i){size_t index=s_wifi_page*6+i;if(index>=s_wifi_count)break;
         EpdRect row=wifi_row(i);panel(row);label(72,row.y+42,556,30,INK,s_wifi_items[index].ssid);
-        label(72,row.y+76,300,22,MUTED,folio_network_saved_password(s_wifi_items[index].ssid,NULL,0)?"已保存密码":s_wifi_items[index].secured?"需要密码":"开放网络");
+        const char* hint=!s_wifi_items[index].secured?"开放网络":
+            (saved & (1u << i)) ? "已保存密码" : "需要密码";
+        label(72,row.y+76,300,22,MUTED,hint);
         int signal=s_wifi_items[index].signal;
         if(signal>-127 && signal<0){
             char value[40];
@@ -36,7 +41,7 @@ static void draw_wifi(void) {
     pager(s_wifi_page,s_wifi_count,6);
 }
 static void draw_wifi_input(void) {
-    epd_fill_rect((EpdRect){48,264,588,144},PAPER,fb());panel((EpdRect){48,264,588,144});
+    folio_gfx_fill_rect(fb(), (EpdRect){48,264,588,144}, PAPER);panel((EpdRect){48,264,588,144});
     if(s_wifi_manual)label(72,344,612,32,INK,*s_wifi_name?s_wifi_name:"输入网络名称");
     else wr_paragraph(72,304,612,24,36,3,INK,*s_wifi_password?s_wifi_password:"输入密码");
 }
@@ -71,7 +76,7 @@ static void enter_time(void) {
     snprintf(s_setup_message,sizeof(s_setup_message),"连接 Wi-Fi 后会自动校时，也可手动设置。");show_view(VIEW_TIME,true);
 }
 static void draw_time_card(void) {
-    EpdRect card={48,240,588,208};epd_fill_rect(card,PAPER,fb());panel(card);
+    EpdRect card={48,240,588,208};folio_gfx_fill_rect(fb(), card, PAPER);panel(card);
     char clock[24],date[72];struct tm t;ui_clock(clock,sizeof(clock));const char* period=ui_period();
     if(folio_power_datetime(&t,s_settings.timezone_minutes))snprintf(date,sizeof(date),"%s%s%04d 年 %02d 月 %02d 日",period,*period?" · ":"",t.tm_year+1900,t.tm_mon+1,t.tm_mday);else snprintf(date,sizeof(date),"日期尚未设置");
     centered_in((EpdRect){72,264,540,88},48,INK,clock);centered_in((EpdRect){72,364,540,56},28,MUTED,date);
@@ -83,8 +88,8 @@ static void draw_time(void) {
     action_state((EpdRect){48,472,588,96},"手动设置日期与时间",false,!s_clock_waiting);
     action_state((EpdRect){48,592,588,96},s_clock_waiting?"正在通过 Wi-Fi 同步":"通过 Wi-Fi 同步时间",false,!s_clock_waiting);
     label(48,756,636,28,MUTED,"时间格式");
-    action((EpdRect){48,784,282,96},"24 小时",!FOLIO_CLOCK_12H(&s_settings));
-    action((EpdRect){354,784,282,96},"12 小时",FOLIO_CLOCK_12H(&s_settings));
+    choice((EpdRect){48,784,282,96},"24 小时",!FOLIO_CLOCK_12H(&s_settings));
+    choice((EpdRect){354,784,282,96},"12 小时",FOLIO_CLOCK_12H(&s_settings));
     char zone[48];int tz=s_settings.timezone_minutes;
     snprintf(zone,sizeof(zone),"时区 UTC%c%02d:%02d",tz<0?'-':'+',abs(tz)/60,abs(tz)%60);
     centered_in((EpdRect){152,912,380,80},28,INK,zone);
@@ -92,7 +97,7 @@ static void draw_time(void) {
     wr_paragraph(48,1052,636,24,36,3,MUTED,s_setup_message);
 }
 static void draw_clock_fields(void) {
-    epd_fill_rect((EpdRect){48,352,588,280},PAPER,fb());
+    folio_gfx_fill_rect(fb(), (EpdRect){48,352,588,280}, PAPER);
     const char* labels[]={"年","月","日","时","分"};int values[]={s_clock_edit.tm_year+1900,s_clock_edit.tm_mon+1,s_clock_edit.tm_mday,s_clock_edit.tm_hour,s_clock_edit.tm_min};
     for(unsigned i=0;i<5;++i){EpdRect field=clock_field(i);selected_panel(field,s_clock_field==i);centered_in((EpdRect){field.x,field.y+12,field.width,36},24,MUTED,labels[i]);char text[16];snprintf(text,sizeof(text),i?"%02d":"%04d",values[i]);centered_in((EpdRect){field.x,field.y+56,field.width,56},38,INK,text);}
 }
@@ -122,6 +127,25 @@ static bool setup_back(void) {
     s_clock_waiting=s_clock_ntp_started=s_wifi_scanning=s_wifi_connecting=false;memset(s_wifi_password,0,sizeof(s_wifi_password));
     if(s_view==VIEW_WIFI && s_wifi_return==VIEW_WEREAD)enter_weread();else show_view(VIEW_DEVICE,true);return true;
 }
+static bool wifi_scan_requires_password(bool* scanned) {
+    if(scanned)*scanned=false;
+    for(size_t i=0;i<s_wifi_count;++i)if(!strcmp(s_wifi_items[i].ssid,s_wifi_name)){
+        if(scanned)*scanned=true;
+        return s_wifi_items[i].secured;
+    }
+    return false;
+}
+static void edit_wifi_password(void) {
+    s_wifi_manual=false;
+    s_wifi_keys=0;
+    s_wifi_saved=folio_network_saved_password(s_wifi_name,s_wifi_password,sizeof(s_wifi_password));
+    bool scanned;
+    s_wifi_secured=wifi_scan_requires_password(&scanned) || (s_wifi_saved && s_wifi_password[0]);
+    const char* hint=s_wifi_secured?"密码直接显示，点「连接」自动保存。用大小写、123 和 #+= 切换键盘。":
+        scanned?"开放网络可留空密码直接连接。":"加密网络请输入密码，开放网络可留空。";
+    snprintf(s_setup_message,sizeof(s_setup_message),"%s",hint);
+    show_view(VIEW_WIFI_EDIT,true);
+}
 static bool setup_tap(int x,int y) {
     if(s_view==VIEW_WIFI) {
         if(s_wifi_scanning||s_wifi_connecting)return true;
@@ -131,19 +155,23 @@ static bool setup_tap(int x,int y) {
         if(page==0&&s_wifi_page){--s_wifi_page;show_view(VIEW_WIFI,false);return true;}
         if(page==2&&(s_wifi_page+1)*6<s_wifi_count){++s_wifi_page;show_view(VIEW_WIFI,false);return true;}
         for(unsigned i=0;i<6;++i){size_t n=s_wifi_page*6+i;if(n<s_wifi_count && hit(wifi_row(i),x,y)) {
-            snprintf(s_wifi_name,sizeof(s_wifi_name),"%s",s_wifi_items[n].ssid);s_wifi_saved=folio_network_saved_password(s_wifi_name,s_wifi_password,sizeof(s_wifi_password));s_wifi_manual=false;s_wifi_keys=0;
-            s_wifi_secured=s_wifi_items[n].secured;
-            snprintf(s_setup_message,sizeof(s_setup_message),s_wifi_secured?"密码直接显示；用大小写、123 和 #+= 切换键盘。":"开放网络可留空密码直接连接。");show_view(VIEW_WIFI_EDIT,true);return true;}}
+            snprintf(s_wifi_name,sizeof(s_wifi_name),"%s",s_wifi_items[n].ssid);
+            edit_wifi_password();return true;}}
         return true;
     }
     if(s_view==VIEW_WIFI_EDIT) {
         char* field=s_wifi_manual?s_wifi_name:s_wifi_password;size_t cap=s_wifi_manual?sizeof(s_wifi_name):sizeof(s_wifi_password);
         if(!s_wifi_manual && s_wifi_saved && hit((EpdRect){48,1096,282,96},x,y)){
-            if(folio_network_forget(s_wifi_name,s_setup_message,sizeof(s_setup_message))){s_wifi_saved=s_wifi_connected=false;memset(s_wifi_password,0,sizeof(s_wifi_password));snprintf(s_setup_message,sizeof(s_setup_message),"已忘记此网络，其他网络不受影响。");}
+            if(folio_network_forget(s_wifi_name,s_setup_message,sizeof(s_setup_message))){
+                s_wifi_saved=s_wifi_connected=false;
+                s_wifi_secured=wifi_scan_requires_password(NULL);
+                memset(s_wifi_password,0,sizeof(s_wifi_password));
+                snprintf(s_setup_message,sizeof(s_setup_message),"已忘记此网络，其他网络不受影响。");
+            }
             show_view(VIEW_WIFI_EDIT,false);return true;
         }
         if(hit(!s_wifi_manual&&s_wifi_saved?(EpdRect){354,1096,282,96}:done_rect(),x,y)) {
-            if(s_wifi_manual){if(!s_wifi_name[0])return true;s_wifi_manual=false;s_wifi_saved=folio_network_saved_password(s_wifi_name,s_wifi_password,sizeof(s_wifi_password));s_setup_message[0]=0;show_view(VIEW_WIFI_EDIT,true);return true;}
+            if(s_wifi_manual){if(s_wifi_name[0])edit_wifi_password();return true;}
             if(s_wifi_secured && !s_wifi_password[0]) {
                 snprintf(s_setup_message,sizeof(s_setup_message),"请输入密码。");
                 show_view(VIEW_WIFI_EDIT,false);return true;
@@ -152,27 +180,33 @@ static bool setup_tap(int x,int y) {
             memset(s_wifi_password,0,sizeof(s_wifi_password));s_wifi_connected=false;s_wifi_connecting=true;s_setup_deadline=esp_timer_get_time()+35000000;
             snprintf(s_setup_message,sizeof(s_setup_message),"正在连接所选网络");show_view(VIEW_WIFI,true);return true;
         }
-        for(unsigned i=0;i<31;++i)if(hit(catalog_key(i),x,y)) {size_t n=strlen(field);const char* chars=keyboard_letters(s_wifi_keys);
-            if(i<26 && i<strlen(chars) && n+1<cap){field[n]=chars[i];field[n+1]=0;}
-            else if(i==26&&n+1<cap){field[n]=' ';field[n+1]=0;}
-            else if(i==27&&n)field[n-1]=0;else if(i==28)memset(field,0,cap);
-            else if(i==29)s_wifi_keys=s_wifi_keys<2?2:0;else if(i==30)s_wifi_keys^=1;
-            if(i>=29)refresh_keyboard(s_wifi_keys);
-            else {draw_wifi_input();present_region((EpdRect){48,264,588,144});}
-            break;}
+        for(unsigned i=0;i<31;++i)if(hit(catalog_key(i),x,y)) {
+            if (keyboard_edit(i,field,cap,&s_wifi_keys)) {
+                draw_wifi_input();
+                present_region((EpdRect){48,264,588,144});
+            }
+            break;
+        }
         return true;
     }
     if(s_view==VIEW_TIME) {
         if(hit((EpdRect){48,472,588,96},x,y)&&!s_clock_waiting){if(!folio_power_datetime(&s_clock_edit,s_settings.timezone_minutes))s_clock_edit=(struct tm){.tm_year=126,.tm_mon=0,.tm_mday=1};s_clock_field=0;s_setup_message[0]=0;show_view(VIEW_TIME_EDIT,true);}
         else if(hit((EpdRect){48,592,588,96},x,y)&&!s_clock_waiting){
             if(folio_network_connect(s_setup_message,sizeof(s_setup_message))){s_clock_waiting=true;s_clock_ntp_started=false;s_setup_deadline=esp_timer_get_time()+35000000;snprintf(s_setup_message,sizeof(s_setup_message),"正在连接校时网络，请稍候。");}show_view(VIEW_TIME,false);
-        } else if(hit((EpdRect){48,784,588,96},x,y)){if(x<342)s_settings.reserved[0]&=(uint8_t)~0x10u;else s_settings.reserved[0]|=0x10u;setup_save(VIEW_TIME);}
+        } else if(hit((EpdRect){48,784,282,96},x,y)||hit((EpdRect){354,784,282,96},x,y)){
+            if (FOLIO_CLOCK_12H(&s_settings) == (x >= 354)) return true;
+            if(x<342)s_settings.reserved[0]&=(uint8_t)~0x10u;else s_settings.reserved[0]|=0x10u;
+            setup_save(VIEW_TIME);
+        }
         else if(hit((EpdRect){48,904,96,96},x,y)||hit((EpdRect){540,904,96,96},x,y)){int tz=s_settings.timezone_minutes+(x<342?-30:30);if(tz>=-720&&tz<=840){s_settings.timezone_minutes=tz;setup_save(VIEW_TIME);}}
         return true;
     }
     if(s_view==VIEW_TIME_EDIT) {
-        for(unsigned i=0;i<5;++i)if(hit(clock_field(i),x,y)){s_clock_field=i;draw_clock_fields();present_region((EpdRect){48,352,588,280});return true;}
-        if(hit((EpdRect){48,752,588,96},x,y)){change_clock(x<342?-1:1);draw_clock_fields();present_region((EpdRect){48,352,588,280});}
+        for(unsigned i=0;i<5;++i)if(hit(clock_field(i),x,y)){
+            if (s_clock_field == i) return true;
+            s_clock_field=i;draw_clock_fields();present_region((EpdRect){48,352,588,280});return true;
+        }
+        if(hit((EpdRect){48,752,282,96},x,y)||hit((EpdRect){354,752,282,96},x,y)){change_clock(x<342?-1:1);draw_clock_fields();present_region((EpdRect){48,352,588,280});}
         else if(hit(done_rect(),x,y)){uint32_t utc;
             if(!folio_clock_to_utc(&s_clock_edit,s_settings.timezone_minutes,&utc)||!folio_power_set_time(utc)){snprintf(s_setup_message,sizeof(s_setup_message),"时钟保存失败，请检查日期后重试。");show_view(VIEW_TIME_EDIT,true);}
             else {snprintf(s_setup_message,sizeof(s_setup_message),"时间已保存至设备。");show_view(VIEW_TIME,true);}}
@@ -191,8 +225,10 @@ static void refresh_setup(void) {
     // A visible clock is live, but a draft in TIME_EDIT belongs to the user.
     if(s_view==VIEW_TIME && s_font && folio_power_unix_time()/60!=s_time_clock_minute){
         int64_t idle=s_last_activity;
-        EpdRect status={328,8,324,96};epd_fill_rect(status,PAPER,fb());rail("返回");
-        present_region(status);draw_time_card();present_region((EpdRect){48,240,588,208});
+        folio_gfx_fill_rect(fb(), (EpdRect){328,8,324,96}, PAPER);
+        draw_rail_clock();
+        draw_time_card();
+        present_region((EpdRect){48,8,604,440});
         s_last_activity=idle;
     }
     if(s_view==VIEW_WIFI && s_wifi_scanning) {

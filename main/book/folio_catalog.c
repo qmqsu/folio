@@ -346,15 +346,26 @@ const folio_catalog_metadata_t* folio_catalog_metadata(const folio_catalog_t* ca
 }
 
 static const char* pinyin(uint32_t cp) {
-    size_t left = 0, right = sizeof(catalog_pinyin_map) / sizeof(catalog_pinyin_map[0]);
-    while (left < right) {
-        size_t middle = left + (right - left) / 2;
-        uint32_t word = catalog_pinyin_map[middle], candidate = word >> 9;
-        if (candidate < cp) left = middle + 1;
-        else if (candidate > cp) right = middle;
-        else return catalog_pinyin_syllables[word & 511u];
+    uint32_t page = (cp >> 8) - PINYIN_FIRST_PAGE;
+    if (page >= sizeof(catalog_pinyin_pages) / sizeof(catalog_pinyin_pages[0])) return NULL;
+    unsigned entry = catalog_pinyin_pages[page];
+    if (entry == UINT16_MAX) return NULL;
+
+    unsigned index;
+    if (entry < PINYIN_ENTRY_COUNT) {
+        index = entry + (cp & 255u);
+    } else {
+        // Each sparse page has eight masks. Count only preceding set bits.
+        unsigned block = (entry - PINYIN_ENTRY_COUNT) * 8u + ((cp >> 5) & 7u);
+        uint32_t mask = catalog_pinyin_masks[block];
+        uint32_t bit = UINT32_C(1) << (cp & 31u);
+        if (!(mask & bit)) return NULL;
+        index = catalog_pinyin_starts[block] + __builtin_popcount(mask & (bit - 1u));
     }
-    return NULL;
+    // A 9-bit ID always straddles two bytes, even at the final entry.
+    unsigned byte = (index * 9u) >> 3;
+    unsigned pair = catalog_pinyin_ids[byte] | ((unsigned)catalog_pinyin_ids[byte + 1] << 8);
+    return catalog_pinyin_syllables[(pair >> (index & 7u)) & 511u];
 }
 static char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c; }
 static bool raw_contains(const char* text, const char* query) {

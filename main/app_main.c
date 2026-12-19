@@ -91,6 +91,7 @@ static uint32_t s_lock_preview_minute;
 static bool s_reader_cover, s_lock_preview_off;
 static view_t s_lock_preview_return=VIEW_HOME_SETTINGS;
 static size_t s_wallpaper_page,s_wallpaper_count,s_wallpaper_total;
+static bool s_overlay_picker;
 static char s_wallpaper_path[256];
 static const char* s_reader_notice;
 static int64_t s_reader_notice_until, s_reader_save_due;
@@ -104,6 +105,8 @@ static size_t s_file_page, s_file_count, s_file_total;
 static bool s_files_show_internal;
 static unsigned s_search_keys;
 static unsigned s_transfer_tab;
+static int64_t s_transfer_exit_retry;
+static view_t s_transfer_target;
 static bool s_format_armed;
 static folio_update_info_t s_update_info;
 static bool s_update_ready;
@@ -257,13 +260,21 @@ bool folio_storage_cancelled(void) {return read_pico_sd_media_lost() || folio_ma
 static void show_view(view_t view, bool full);
 static void emergency_shutdown(void);
 static bool stop_transfer(void) {
-    if(!online_quiesce())return false;
-    if(!folio_weread_stop())return false;
-    if(folio_transfer_stop())return true;
-    if(!folio_power_shutdown_pending())show_view(VIEW_TRANSFER,true);
-    return false;
+    return online_quiesce() && folio_weread_stop() && folio_transfer_stop();
+}
+// VIEW_TRANSFER means to finish the normal Back action, including a shelf rescan.
+static void defer_transfer_exit(view_t target) {
+    if (folio_power_shutdown_pending()) return;
+    if (s_transfer_exit_retry) {
+        if (target == VIEW_OFF_CONFIRM) s_transfer_target = target;
+        return;
+    }
+    s_transfer_target = target;
+    s_transfer_exit_retry = esp_timer_get_time() + 500000;
+    show_view(VIEW_TRANSFER, false);
 }
 static void open_book_absolute(size_t index, bool feedback);
+static const folio_book_t* resolve_recent(const char* path, folio_book_t* downloaded);
 static void enter_update(void);
 static void install_update(void);
 static void draw_update(void);
@@ -477,6 +488,14 @@ static const folio_book_t* resolve_book(const char* path, folio_book_t* download
     downloaded->size = (uint32_t)info.st_size;
     return downloaded;
 }
+// Use the same check for the Home status and for reopening the book.
+static const folio_book_t* resolve_recent(const char* path, folio_book_t* downloaded) {
+    if (!s_card_ready) return NULL;
+    const folio_book_t* book = resolve_book(path, downloaded);
+    if (!book || book == downloaded) return book;
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? book : NULL;
+}
 static void open_book(const folio_book_t* book, bool feedback);
 static const folio_book_t* find_recent_book(const folio_recent_book_t* recent) {
     if (!recent || !recent->title[0]) return NULL;
@@ -498,14 +517,18 @@ static void open_recent(size_t index) {
     const folio_recent_book_t* recent = folio_activity_recent(s_activity, index);
     if (!recent) { show_library(); return; }
     // The cached shelf may predate a card change made outside this device.
-    if (access(recent->path, F_OK) == 0) refresh_library_if_stale();
-    else refresh_library();
-    for (int pass = 0; pass < 2; ++pass) {
-        folio_book_t downloaded;
+    folio_book_t downloaded;
+    if (s_library_fresh) {
+        const folio_book_t* cached = resolve_recent(recent->path, &downloaded);
+        if (cached) { open_book(cached, true); return; }
+    }
+    // One rescan also handles path migrations. Re-fetch history after relocation.
+    if (s_card_ready) {
+        refresh_library();
+        recent = folio_activity_recent(s_activity, index);
+        if (!recent) { show_library(); return; }
         const folio_book_t* book = resolve_book(recent->path, &downloaded);
         if (book) { open_book(book, true); return; }
-        if (!s_library_fresh) break;
-        refresh_library();
     }
     const folio_book_t* renamed = find_recent_book(recent);
     if (renamed) { open_book(renamed, true); return; }
@@ -1005,7 +1028,12 @@ static void refresh_locked_time(void* context) {
 static void suspend_device(bool shutdown) {
     s_turn_input = (turn_input_t){0};
     if(s_card_detaching || (s_card_ready && read_pico_sd_media_lost())){(void)handle_card_lost();return;}
-    if(!stop_transfer()){s_suspend_pending=true;s_suspend_power_off=shutdown;return;}
+    if (!stop_transfer()) {
+        s_suspend_pending = true;
+        s_suspend_power_off = shutdown;
+        if (s_view == VIEW_TRANSFER) defer_transfer_exit(VIEW_TRANSFER);
+        return;
+    }
     s_suspend_pending=false;s_online_wifi_setup=false;
     view_t wake_view=s_view;
     if(wake_view==VIEW_TRANSFER || wake_view==VIEW_WEREAD || wake_view==VIEW_WIFI || wake_view==VIEW_WIFI_EDIT || wake_view==VIEW_TIME)wake_view=VIEW_SYSTEM;
@@ -1090,43 +1118,62 @@ static void tools_action(int row) {
 #include "folio_online_ui.inc"
 static void load_wallpapers(void) {
     char error[128];
-    if(!folio_storage_wallpapers(s_wallpaper_page*7,s_file_entries,7,
-        &s_wallpaper_count,&s_wallpaper_total,error,sizeof(error))){
+    bool (*list)(size_t,folio_storage_entry_t*,size_t,size_t*,size_t*,char*,size_t) =
+        s_overlay_picker ? folio_storage_overlays : folio_storage_wallpapers;
+    if(!list(s_wallpaper_page*7,s_file_entries,7,&s_wallpaper_count,&s_wallpaper_total,error,sizeof(error))){
         show_error(error,VIEW_HOME_SETTINGS);return;
     }
-    if(!folio_storage_wallpaper_load(s_wallpaper_path,sizeof(s_wallpaper_path)))s_wallpaper_path[0]=0;
+    bool selected = s_overlay_picker ? folio_storage_overlay_load(s_wallpaper_path,sizeof(s_wallpaper_path))
+                                     : folio_storage_wallpaper_load(s_wallpaper_path,sizeof(s_wallpaper_path));
+    if(!selected)s_wallpaper_path[0]=0;
     show_view(VIEW_WALLPAPERS,true);
 }
 static void select_wallpaper(const char* path) {
     char error[192] = {0};
     folio_wallpaper_image_t image = {0};
     if (folio_main_io_cancelled()) { emergency_shutdown(); return; }
-    show_busy("正在适配壁纸，请稍候");
+    show_busy(s_overlay_picker ? "正在适配透明书封" : "正在适配壁纸，请稍候");
     if (!folio_storage_lock(2000)) {
-        show_error("TF 卡正忙，壁纸尚未更改，请稍后重试。", VIEW_WALLPAPERS);
+        show_error("TF 卡正忙，图片尚未更改，请稍后重试。", VIEW_WALLPAPERS);
         return;
     }
-    bool ready = folio_storage_validate_parent(path, error, sizeof(error)) &&
-        folio_wallpaper_decode_cropped(path, 684, 1216, &image, error, sizeof(error));
-    bool saved = ready && folio_storage_wallpaper_save_prepared(path, image.pixels,
-        image.width, image.height, error, sizeof(error));
+    bool saved = false;
+    if (folio_storage_validate_parent(path, error, sizeof(error))) {
+        if (s_overlay_picker) {
+            bool wide = s_settings.read_orientation == FOLIO_READ_LEFT ||
+                        s_settings.read_orientation == FOLIO_READ_RIGHT;
+            saved = folio_wallpaper_decode_overlay(path, wide ? 1216 : 684, wide ? 684 : 1216,
+                                                  &image, error, sizeof(error)) &&
+                folio_storage_overlay_save_prepared(path, image.pixels, image.width, image.height,
+                                                   error, sizeof(error));
+        } else {
+            saved = folio_wallpaper_decode_cropped(path, 684, 1216, &image, error, sizeof(error)) &&
+                folio_storage_wallpaper_save_prepared(path, image.pixels, image.width, image.height,
+                                                     error, sizeof(error));
+        }
+    }
     folio_wallpaper_image_free(&image);
     folio_storage_unlock();
     if (folio_power_shutdown_pending()) { emergency_shutdown(); return; }
     if (!saved) {
-        show_error(error[0] ? error : "图片未能完成处理，请检查 TF 卡后重试。", VIEW_WALLPAPERS);
+        const char* message = error[0] == '[' ? strchr(error, ']') : NULL;
+        if (message) { ++message; while (*message == ' ') ++message; }
+        else message = error;
+        show_error(*message ? message : "图片未能完成处理，请检查 TF 卡后重试。", VIEW_WALLPAPERS);
         return;
     }
     snprintf(s_wallpaper_path, sizeof(s_wallpaper_path), "%s", path);
     folio_settings_t candidate = s_settings;
-    candidate.keep_page_on_lock = (candidate.keep_page_on_lock & 3u) | (2u << 2);
+    candidate.keep_page_on_lock = s_overlay_picker ? (candidate.keep_page_on_lock & 12u) | 1u :
+                                                     (candidate.keep_page_on_lock & 3u) | (2u << 2);
     if (!folio_settings_save(&candidate)) {
-        show_error("壁纸已选择，关机样式尚未保存，请重试。", VIEW_WALLPAPERS);
+        show_error(s_overlay_picker ? "书封已选择，锁屏样式尚未保存，请重试。" :
+                   "壁纸已选择，关机样式尚未保存，请重试。", VIEW_WALLPAPERS);
         return;
     }
     s_settings = candidate;
     s_lock_preview_return = VIEW_WALLPAPERS;
-    s_lock_preview_off = true;
+    s_lock_preview_off = !s_overlay_picker;
     show_view(VIEW_LOCK_PREVIEW, true);
 }
 static void go_back(void) {
@@ -1213,13 +1260,23 @@ static void handle_tap(int x,int y) {
             if(hit((EpdRect){48+(int)i*200,576,188,96},x,y))s_settings.keep_page_on_lock=(s_settings.keep_page_on_lock&12u)|i;
             if(hit((EpdRect){48+(int)i*200,752,188,96},x,y))s_settings.keep_page_on_lock=(s_settings.keep_page_on_lock&3u)|(i<<2);
         }
-        if(hit((EpdRect){48,864,588,96},x,y)){s_wallpaper_page=0;load_wallpapers();return;}
+        if(hit((EpdRect){48,864,282,96},x,y)||hit((EpdRect){354,864,282,96},x,y)){
+            s_overlay_picker=x<342;s_wallpaper_page=0;load_wallpapers();return;
+        }
         if(hit((EpdRect){48,976,282,96},x,y)||hit((EpdRect){354,976,282,96},x,y)){
             s_lock_preview_return=VIEW_HOME_SETTINGS;s_lock_preview_off=x>=342;show_view(VIEW_LOCK_PREVIEW,true);return;}
         if(old_chart==s_settings.home_chart && old_style==s_settings.keep_page_on_lock)return;
         if(!folio_settings_save(&s_settings))show_error("设置尚未保存，请重试。",VIEW_HOME_SETTINGS);
         else show_view(VIEW_HOME_SETTINGS,false);
     } else if(s_view==VIEW_WALLPAPERS) {
+        if (s_overlay_picker && s_wallpaper_path[0] && hit((EpdRect){48,996,588,76},x,y)) {
+            char error[144] = {0};
+            if (folio_storage_overlay_clear(error,sizeof(error))) {
+                s_wallpaper_path[0] = 0;
+                show_view(VIEW_WALLPAPERS,false);
+            } else show_error(*error ? error : "书封未能清除，请重试。",VIEW_WALLPAPERS);
+            return;
+        }
         int row=list_hit(x,y);
         if(row>=0 && (size_t)row<s_wallpaper_count){
             select_wallpaper(s_file_entries[row].path);return;
@@ -1517,13 +1574,13 @@ static void refresh_home_clock(void) {
     if(s_rail_clock_visible && s_view!=VIEW_TIME && s_font && minute!=s_rail_clock_minute) {
         const EpdRect strip={328,8,324,96};
         int64_t idle=s_last_activity;
-        epd_fill_rect(strip,PAPER,fb());draw_rail_clock();present_region(strip);
+        folio_gfx_fill_rect(fb(), strip, PAPER);draw_rail_clock();present_region(strip);
         s_last_activity=idle;
     }
     if(s_view==VIEW_READING && s_font && s_reader && !s_reader_cover && !s_settings.footer_hidden &&
        minute!=s_reader_clock_minute) {
         int64_t idle=s_last_activity;
-        epd_fill_rect(reader_clock_rect(),PAPER,fb());
+        folio_gfx_fill_rect(fb(), reader_clock_rect(), PAPER);
         draw_reader_clock();present_region(reader_clock_rect());
         s_last_activity=idle;
     }
@@ -1539,7 +1596,7 @@ static void refresh_home_clock(void) {
         }
         if(changed) {
             int64_t last=s_last_activity;
-            show_view(VIEW_HOME,false);
+            refresh_home_header();
             s_last_activity=last;
         }
     }

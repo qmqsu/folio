@@ -591,7 +591,7 @@ static int wallpaper_order(const void* a,const void* b) {
     int order=strcmp(strrchr(first->path,'/')+1,strrchr(second->path,'/')+1);
     return order?order:strcmp(first->path,second->path);
 }
-bool folio_storage_wallpapers(size_t offset,folio_storage_entry_t* entries,size_t capacity,
+static bool image_candidates(bool png_only,size_t offset,folio_storage_entry_t* entries,size_t capacity,
                              size_t* count,size_t* total,char* error,size_t cap) {
     if(count)*count=0;
     if(total)*total=0;
@@ -608,7 +608,7 @@ bool folio_storage_wallpapers(size_t offset,folio_storage_entry_t* entries,size_
         for(size_t i=1;i<source.count;++i) {
             record_t* r=&source.records[i];const char* name=strrchr(r->path,'/')+1;
             if(r->directory || name[0]=='.' || !r->identity.bytes || r->identity.bytes>FOLIO_WALLPAPER_INPUT_MAX ||
-               (!suffix(name,".png") && !suffix(name,".jpg") && !suffix(name,".jpeg")))continue;
+               (!suffix(name,".png") && (png_only || (!suffix(name,".jpg") && !suffix(name,".jpeg")))))continue;
             struct stat info;
             if(!safe_stat(r->path,&info) || !same_identity(r->identity,identity(&info),false) ||
                !append_record(&candidates,r->path,&info,error,cap))goto done;
@@ -626,9 +626,19 @@ bool folio_storage_wallpapers(size_t offset,folio_storage_entry_t* entries,size_
 done:
     free(source.records);free(candidates.records);folio_storage_unlock();return okay;
 }
+bool folio_storage_wallpapers(size_t offset,folio_storage_entry_t* entries,size_t capacity,
+                             size_t* count,size_t* total,char* error,size_t cap) {
+    return image_candidates(false,offset,entries,capacity,count,total,error,cap);
+}
+bool folio_storage_overlays(size_t offset,folio_storage_entry_t* entries,size_t capacity,
+                           size_t* count,size_t* total,char* error,size_t cap) {
+    return image_candidates(true,offset,entries,capacity,count,total,error,cap);
+}
 
 #define WALLPAPER_V1_MAGIC 0x31505746u
 #define WALLPAPER_V2_MAGIC 0x32505746u
+#define OVERLAY_MAGIC 0x314f5746u
+#define OVERLAY_PENDING FOLIO_SD_ROOT "/.folio/overlay.pending"
 enum { WALLPAPER_PICTURE=1,WALLPAPER_LEGACY=2,WALLPAPER_MIGRATING=3 };
 typedef struct {
     uint32_t magic,generation;
@@ -646,35 +656,54 @@ static uint32_t wallpaper_checksum(const void* data,size_t size) {
     for(size_t i=0;i<size;++i)sum=(sum^p[i])*16777619u;
     return sum;
 }
-static bool wallpaper_record_read_checked(unsigned slot,wallpaper_record_t* record,bool* io_error) {
+static void image_record_path(bool overlay,unsigned slot,char path[FOLIO_STORAGE_PATH_CAP]) {
+    snprintf(path,FOLIO_STORAGE_PATH_CAP,FOLIO_SD_ROOT "/.folio/%s.%c",overlay?"overlay":"wallpaper",'a'+slot);
+}
+static bool image_record_read(const char* path,bool overlay,wallpaper_record_t* record,bool* io_error) {
     if(io_error)*io_error=false;
-    char path[FOLIO_STORAGE_PATH_CAP];snprintf(path,sizeof(path),FOLIO_SD_ROOT "/.folio/wallpaper.%c",'a'+slot);
     errno=0;FILE* file=safe_file(path);
     if(!file){if(io_error)*io_error=errno!=ENOENT;return false;}
     uint8_t bytes[sizeof(*record)+1];size_t got=fread(bytes,1,sizeof(bytes),file);
     bool okay=!ferror(file) && (got==sizeof(bytes) || feof(file));if(fclose(file))okay=false;
     if(!okay){if(io_error)*io_error=true;return false;}
     memset(record,0,sizeof(*record));
-    if(got==sizeof(wallpaper_v1_t)) {
+    if(!overlay && got==sizeof(wallpaper_v1_t)) {
         wallpaper_v1_t old;memcpy(&old,bytes,sizeof(old));
         if(old.magic!=WALLPAPER_V1_MAGIC || old.checksum!=wallpaper_checksum(&old,offsetof(wallpaper_v1_t,checksum)))return false;
         record->magic=old.magic;record->generation=old.generation;memcpy(record->name,old.name,sizeof(old.name));
         record->source=WALLPAPER_LEGACY;
     } else if(got==sizeof(*record)) {
         memcpy(record,bytes,sizeof(*record));
-        if(record->magic!=WALLPAPER_V2_MAGIC || record->source<WALLPAPER_PICTURE || record->source>WALLPAPER_MIGRATING ||
+        if(record->magic!=(overlay?OVERLAY_MAGIC:WALLPAPER_V2_MAGIC) ||
            record->checksum!=wallpaper_checksum(record,offsetof(wallpaper_record_t,checksum)))return false;
+        // An explicit empty selection supersedes both older records and caches.
+        if(overlay && !record->source)return !record->name[0] && !record->bytes;
+        if(record->source<WALLPAPER_PICTURE || record->source>(overlay?WALLPAPER_LEGACY:WALLPAPER_MIGRATING))return false;
         if(record->source==WALLPAPER_MIGRATING && (!record->bytes || record->bytes>FOLIO_WALLPAPER_INPUT_MAX))return false;
     } else return false;
-    return memchr(record->name,0,sizeof(record->name)) && wallpaper_path(
+    return memchr(record->name,0,sizeof(record->name)) && (!overlay || suffix(record->name,".png")) && wallpaper_path(
         record->source==WALLPAPER_PICTURE?FOLIO_PICTURE_ROOT:FOLIO_LEGACY_WALLPAPER_ROOT,
         record->name,NULL,FOLIO_STORAGE_PATH_CAP);
 }
+static bool image_record_slot(bool overlay,unsigned slot,wallpaper_record_t* record,bool* io_error) {
+    char path[FOLIO_STORAGE_PATH_CAP];image_record_path(overlay,slot,path);
+    return image_record_read(path,overlay,record,io_error);
+}
 static bool wallpaper_record_read(unsigned slot,wallpaper_record_t* record) {
-    return wallpaper_record_read_checked(slot,record,NULL);
+    return image_record_slot(false,slot,record,NULL);
 }
 static unsigned wallpaper_newest(const wallpaper_record_t records[2],const bool valid[2]) {
     return valid[1] && (!valid[0] || (int32_t)(records[1].generation-records[0].generation)>0)?1:0;
+}
+/* Missing or torn slots are recoverable. On I/O failure the active slot is unknown. */
+static bool image_record_current(bool overlay,wallpaper_record_t* record,unsigned* slot) {
+    wallpaper_record_t records[2];bool io[2];
+    bool valid[2]={image_record_slot(overlay,0,&records[0],&io[0]),image_record_slot(overlay,1,&records[1],&io[1])};
+    if(io[0] || io[1])return false;
+    *slot=wallpaper_newest(records,valid);
+    if(valid[*slot])*record=records[*slot];
+    else memset(record,0,sizeof(*record));
+    return true;
 }
 /* Digest only the selected file, never a book. Migration may resolve a new
  * directory only when all original bytes match, not merely the basename. */
@@ -719,14 +748,12 @@ static bool wallpaper_matches(const char* path,const wallpaper_record_t* record)
         wallpaper_fingerprint_bounded(path,&actual,record->bytes) && actual.bytes==record->bytes &&
         !memcmp(actual.hash,record->hash,sizeof(actual.hash));
 }
-static bool wallpaper_record_plan(wallpaper_record_t* record,unsigned* slot,char* error,size_t cap) {
-    wallpaper_record_t records[2];bool io[2];
-    bool valid[2]={wallpaper_record_read_checked(0,&records[0],&io[0]),wallpaper_record_read_checked(1,&records[1],&io[1])};
-    /* Missing/corrupt inactive slots are recoverable; unreadable slots are not
-     * proof that they are inactive. Never overwrite a possibly active cache. */
-    if(io[0] || io[1])return fail(error,cap,"无法读取壁纸选择记录，原选择保留。");
-    unsigned newest=wallpaper_newest(records,valid);*slot=valid[newest]?1-newest:0;
-    record->magic=WALLPAPER_V2_MAGIC;record->generation=valid[newest]?records[newest].generation+1:1;
+static bool image_record_plan(bool overlay,wallpaper_record_t* record,unsigned* slot,char* error,size_t cap) {
+    wallpaper_record_t current;
+    if(!image_record_current(overlay,&current,slot))return fail(error,cap,"无法读取壁纸选择记录，原选择保留。");
+    *slot=current.magic?1-*slot:0;
+    record->magic=overlay?OVERLAY_MAGIC:WALLPAPER_V2_MAGIC;
+    record->generation=current.generation+1;
     record->checksum=wallpaper_checksum(record,offsetof(wallpaper_record_t,checksum));
     return true;
 }
@@ -754,25 +781,60 @@ static bool wallpaper_sync_parent(const char* path) {
     (void)path;return true;
 #endif
 }
+/* Publish a verified overlay record only to the inactive slot. FAT rename
+ * needs an absent destination. The active record is never removed. */
+static bool overlay_publish(const char* target) {
+#ifdef ESP_PLATFORM
+    struct stat info;
+    if(safe_stat(target,&info)) {
+        if(!S_ISREG(info.st_mode) || unlink(target)!=0)return false;
+    } else if(errno!=ENOENT)return false;
+    return rename(OVERLAY_PENDING,target)==0;
+#else
+    char leaf[FOLIO_STORAGE_PATH_CAP];
+    int parent=safe_parent(target,leaf);
+    if(parent<0)return false;
+    struct stat info;
+    bool safe=fstatat(parent,leaf,&info,AT_SYMLINK_NOFOLLOW)==0?
+        S_ISREG(info.st_mode) && info.st_nlink==1:errno==ENOENT;
+    bool okay=safe && renameat(parent,"overlay.pending",parent,leaf)==0;
+    if(okay)(void)fsync(parent);
+    close(parent);
+    return okay;
+#endif
+}
 static bool wallpaper_record_commit(const wallpaper_record_t* record,unsigned slot,char* error,size_t cap) {
-    char target[FOLIO_STORAGE_PATH_CAP];snprintf(target,sizeof(target),FOLIO_SD_ROOT "/.folio/wallpaper.%c",'a'+slot);
-    if(cancelled(error,cap) || !folio_storage_validate_parent(target,error,cap))return false;
-    FILE* file=wallpaper_safe_write(target);
+    bool overlay=record->magic==OVERLAY_MAGIC;
+    char target[FOLIO_STORAGE_PATH_CAP];image_record_path(overlay,slot,target);
+    const char* staging=overlay?OVERLAY_PENDING:target;
+    if(cancelled(error,cap) || !folio_storage_validate_parent(staging,error,cap))return false;
+    FILE* file=wallpaper_safe_write(staging);
     if(!file)return fail(error,cap,"无法安全保存壁纸选择，原选择保留。");
-    /* Once record bytes may have reached the card, a false result is uncertain.
-     * Never promise the old choice survived an fsync/close/readback failure. */
     bool okay=fwrite(record,1,sizeof(*record),file)==sizeof(*record) && fflush(file)==0 && fsync(fileno(file))==0;
     if(fclose(file))okay=false;
     wallpaper_record_t verify;
-    okay=okay && wallpaper_record_read(slot,&verify) && !memcmp(record,&verify,sizeof(*record));
-    if(okay)okay=wallpaper_sync_parent(target);
+    okay=okay && image_record_read(staging,overlay,&verify,NULL) && !memcmp(record,&verify,sizeof(*record));
+    if(okay)okay=wallpaper_sync_parent(staging);
+    if(overlay) {
+        if(cancelled(error,cap))return false;
+        return (okay && overlay_publish(target)) || fail(error,cap,"无法保存书封，原选择保留。");
+    }
+    /* Wallpaper V2 writes directly to its inactive slot. Its commit may be
+     * uncertain after an fsync/close/readback failure. */
     return okay || fail(error,cap,"壁纸选择提交结果不确定，请重新打开壁纸列表核对。");
 }
 static bool wallpaper_record_write(wallpaper_record_t* record,char* error,size_t cap) {
     if(cancelled(error,cap) || !ensure_root_directory(".folio",error,cap))return false;
     unsigned slot;
-    if(!wallpaper_record_plan(record,&slot,error,cap))return false;
+    if(!image_record_plan(false,record,&slot,error,cap))return false;
     return wallpaper_record_commit(record,slot,error,cap);
+}
+bool folio_storage_overlay_clear(char* error,size_t cap) {
+    if(!begin(error,cap))return false;
+    wallpaper_record_t empty={0};unsigned slot;
+    bool okay=!cancelled(error,cap) && ensure_root_directory(".folio",error,cap) &&
+        image_record_plan(true,&empty,&slot,error,cap) && wallpaper_record_commit(&empty,slot,error,cap);
+    folio_storage_unlock();return okay;
 }
 static bool wallpaper_resolve(const wallpaper_record_t* record,char* path,size_t cap) {
     const char* root=record->source==WALLPAPER_PICTURE?FOLIO_PICTURE_ROOT:FOLIO_LEGACY_WALLPAPER_ROOT;
@@ -785,23 +847,28 @@ static bool wallpaper_resolve(const wallpaper_record_t* record,char* path,size_t
     return wallpaper_path(root,record->name,path,cap) && wallpaper_exists(path);
 }
 #define WALLPAPER_LEGACY_INPUT_MAX (2u*1024u*1024u)
-static bool wallpaper_load(char* path,size_t cap,bool legacy_only) {
+static bool wallpaper_load(char* path,size_t cap,bool legacy_only,bool overlay) {
     if(!path || !cap)return false;
     path[0]=0;
     if(!begin(NULL,0))return false;
-    wallpaper_record_t records[2];bool io[2];
-    bool valid[2]={wallpaper_record_read_checked(0,&records[0],&io[0]),wallpaper_record_read_checked(1,&records[1],&io[1])};
-    unsigned slot=wallpaper_newest(records,valid);
+    wallpaper_record_t record;unsigned slot;
     bool okay=false;
-    if(io[0] || io[1])goto done;
-    if(legacy_only && valid[slot] && records[slot].source==WALLPAPER_MIGRATING &&
-       records[slot].bytes>WALLPAPER_LEGACY_INPUT_MAX)goto done;
-    okay=valid[slot] && wallpaper_resolve(&records[slot],path,cap);
+    if(!image_record_current(overlay,&record,&slot))goto done;
+    if(legacy_only && record.source==WALLPAPER_MIGRATING && record.bytes>WALLPAPER_LEGACY_INPUT_MAX)goto done;
+    okay=record.source && wallpaper_resolve(&record,path,cap);
+    if(overlay) {
+        struct stat info;
+        if(!okay || !safe_stat(path,&info)) {okay=false;goto done;}
+        identity_t source=identity(&info);
+        okay=source.bytes==record.bytes && (uint32_t)source.modified==record.hash[0] &&
+            (uint32_t)((uint64_t)source.modified>>32)==record.hash[1] && source.modified_ns==record.hash[2];
+        goto done;
+    }
     /* An unresolved legacy choice must not select a different picture by name.
      * Keep its durable record and let the caller show the static default. */
-    if(!okay && (!valid[slot] || records[slot].source==WALLPAPER_PICTURE)) {
+    if(!okay && (!record.magic || record.source==WALLPAPER_PICTURE)) {
         folio_storage_entry_t entry;size_t count,total;
-        bool listed=valid[slot]
+        bool listed=record.magic
             ?storage_list_filtered(FOLIO_PICTURE_ROOT,0,false,true,&entry,1,&count,&total,NULL,0)
             :folio_storage_wallpapers(0,&entry,1,&count,&total,NULL,0);
         okay=listed && count && strlen(entry.path)<cap;
@@ -815,8 +882,9 @@ done:
     if(!okay)path[0]=0;
     folio_storage_unlock();return okay;
 }
-bool folio_storage_wallpaper_load(char* path,size_t cap) {return wallpaper_load(path,cap,false);}
-bool folio_storage_wallpaper_load_legacy(char* path,size_t cap) {return wallpaper_load(path,cap,true);}
+bool folio_storage_wallpaper_load(char* path,size_t cap) {return wallpaper_load(path,cap,false,false);}
+bool folio_storage_wallpaper_load_legacy(char* path,size_t cap) {return wallpaper_load(path,cap,true,false);}
+bool folio_storage_overlay_load(char* path,size_t cap) {return wallpaper_load(path,cap,false,true);}
 bool folio_storage_wallpaper_save(const char* path,char* error,size_t cap) {
     if(!begin(error,cap))return false;
     bool okay=false;char checked[FOLIO_STORAGE_PATH_CAP];wallpaper_record_t record={0};
@@ -836,6 +904,7 @@ done:
 #define WALLPAPER_CACHE_MAGIC 0x31435746u
 #define WALLPAPER_CACHE_VERSION 1u
 #define WALLPAPER_CACHE_LAYOUT 1u /* Row-major gray4, left pixel in high nibble. */
+#define OVERLAY_CACHE_LAYOUT 2u /* Row-major gray4/alpha4, one byte per pixel. */
 typedef struct {
     uint32_t magic,version,layout,slot,generation,source,width,height,stride,bytes;
     char name[FOLIO_STORAGE_PATH_CAP];
@@ -851,8 +920,9 @@ static uint32_t wallpaper_crc32(uint32_t crc,const void* data,size_t size) {
     }
     return ~crc;
 }
-static bool wallpaper_cache_dimensions(unsigned width,unsigned height) {
-    return width && height && width<=FOLIO_WALLPAPER_TARGET_MAX_W && height<=FOLIO_WALLPAPER_TARGET_MAX_H;
+static bool image_cache_dimensions(bool overlay,unsigned width,unsigned height) {
+    return width && height && ((width<=FOLIO_WALLPAPER_TARGET_MAX_W && height<=FOLIO_WALLPAPER_TARGET_MAX_H) ||
+        (overlay && width<=FOLIO_WALLPAPER_TARGET_MAX_H && height<=FOLIO_WALLPAPER_TARGET_MAX_W));
 }
 static void* wallpaper_cache_alloc(size_t size) {
 #ifdef ESP_PLATFORM
@@ -869,6 +939,10 @@ static void wallpaper_cache_yield(size_t processed) {
 static void wallpaper_cache_path(unsigned slot,char path[FOLIO_STORAGE_PATH_CAP]) {
     snprintf(path,FOLIO_STORAGE_PATH_CAP,FOLIO_SD_ROOT "/.folio/wallpaper-cache.%c",'a'+slot);
 }
+static void image_cache_path(bool overlay,unsigned slot,char path[FOLIO_STORAGE_PATH_CAP]) {
+    if(overlay)snprintf(path,FOLIO_STORAGE_PATH_CAP,FOLIO_SD_ROOT "/.folio/overlay-cache.%c",'a'+slot);
+    else wallpaper_cache_path(slot,path);
+}
 static bool wallpaper_cache_source(const wallpaper_cache_t* header,identity_t* found) {
     char path[FOLIO_STORAGE_PATH_CAP];struct stat info;
     const char* root=header->source==WALLPAPER_PICTURE?FOLIO_PICTURE_ROOT:FOLIO_LEGACY_WALLPAPER_ROOT;
@@ -883,29 +957,36 @@ static bool wallpaper_cache_source(const wallpaper_cache_t* header,identity_t* f
 }
 static bool wallpaper_cache_read(unsigned slot,const wallpaper_record_t* record,const wallpaper_cache_t* expected,
                                  uint8_t** output,unsigned* width,unsigned* height) {
-    if(record->magic!=WALLPAPER_V2_MAGIC || record->source==WALLPAPER_MIGRATING)return false;
-    char path[FOLIO_STORAGE_PATH_CAP];wallpaper_cache_path(slot,path);
+    bool overlay=record->magic==OVERLAY_MAGIC;
+    if((!overlay && record->magic!=WALLPAPER_V2_MAGIC) || !record->source || record->source==WALLPAPER_MIGRATING)return false;
+    char path[FOLIO_STORAGE_PATH_CAP];image_cache_path(overlay,slot,path);
     FILE* file=safe_file(path);if(!file)return false;
     wallpaper_cache_t header;struct stat info;identity_t source_before,source_after;
-    uint8_t* pixels=NULL;uint8_t buffer[4096];uint32_t crc=0;size_t position=0;
+    enum { BLOCK_SIZE = 4096 };
+    uint8_t* pixels=NULL;uint32_t crc=0;size_t position=0;
     bool okay=fstat(fileno(file),&info)==0 && S_ISREG(info.st_mode);
 #ifndef ESP_PLATFORM
     okay=okay && info.st_nlink==1;
 #endif
     okay=okay && fread(&header,1,sizeof(header),file)==sizeof(header) &&
         header.magic==WALLPAPER_CACHE_MAGIC && header.version==WALLPAPER_CACHE_VERSION &&
-        header.layout==WALLPAPER_CACHE_LAYOUT && header.slot==slot && header.generation==record->generation &&
+        header.layout==(overlay?OVERLAY_CACHE_LAYOUT:WALLPAPER_CACHE_LAYOUT) &&
+        header.slot==slot && header.generation==record->generation &&
         header.source==record->source && !memcmp(header.name,record->name,sizeof(header.name)) &&
-        wallpaper_cache_dimensions(header.width,header.height) && header.stride==(header.width+1u)/2u &&
+        (!overlay || (header.source_bytes==record->bytes && header.source_modified[0]==record->hash[0] &&
+            header.source_modified[1]==record->hash[1] && header.source_modified_ns==record->hash[2])) &&
+        image_cache_dimensions(overlay,header.width,header.height) &&
+        header.stride==(overlay?header.width:(header.width+1u)/2u) &&
         header.bytes==header.stride*header.height &&
         (uint64_t)info.st_size==sizeof(header)+(uint64_t)header.bytes &&
         header.header_crc==wallpaper_crc32(0,&header,offsetof(wallpaper_cache_t,header_crc)) &&
         (!expected || !memcmp(expected,&header,sizeof(header))) && wallpaper_cache_source(&header,&source_before);
-    if(okay && output) {pixels=wallpaper_cache_alloc(header.bytes);okay=pixels!=NULL;}
+    // Read directly into the canvas, or reuse one PSRAM block during write verification.
+    if(okay) {pixels=wallpaper_cache_alloc(output ? header.bytes : BLOCK_SIZE);okay=pixels!=NULL;}
     while(okay && position<header.bytes) {
         if(cancelled(NULL,0)){okay=false;break;}
-        size_t count=header.bytes-position<sizeof(buffer)?header.bytes-position:sizeof(buffer);
-        uint8_t* block=pixels?pixels+position:buffer;
+        size_t count=header.bytes-position<BLOCK_SIZE?header.bytes-position:BLOCK_SIZE;
+        uint8_t* block=output?pixels+position:pixels;
         if(fread(block,1,count,file)!=count){okay=false;break;}
         crc=wallpaper_crc32(crc,block,count);position+=count;wallpaper_cache_yield(position);
     }
@@ -916,26 +997,33 @@ static bool wallpaper_cache_read(unsigned slot,const wallpaper_record_t* record,
     else free(pixels);
     return okay;
 }
-bool folio_storage_wallpaper_cache_load(uint8_t** pixels,unsigned* width,unsigned* height) {
+static bool image_cache_load(bool overlay,uint8_t** pixels,unsigned* width,unsigned* height) {
     if(pixels)*pixels=NULL;
     if(width)*width=0;
     if(height)*height=0;
     if(!pixels || !width || !height || !begin(NULL,0))return false;
-    wallpaper_record_t records[2];bool io[2];
-    bool valid[2]={wallpaper_record_read_checked(0,&records[0],&io[0]),wallpaper_record_read_checked(1,&records[1],&io[1])};
-    unsigned slot=wallpaper_newest(records,valid);
-    bool okay=!io[0] && !io[1] && !cancelled(NULL,0) && valid[slot] &&
-        wallpaper_cache_read(slot,&records[slot],NULL,pixels,width,height);
+    wallpaper_record_t record;unsigned slot;
+    bool okay=image_record_current(overlay,&record,&slot) && !cancelled(NULL,0) &&
+        wallpaper_cache_read(slot,&record,NULL,pixels,width,height);
     folio_storage_unlock();return okay;
 }
-bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixels,unsigned width,unsigned height,
-                                           char* error,size_t cap) {
+bool folio_storage_wallpaper_cache_load(uint8_t** pixels,unsigned* width,unsigned* height) {
+    return image_cache_load(false,pixels,width,height);
+}
+bool folio_storage_overlay_cache_load(uint8_t** pixels,unsigned* width,unsigned* height) {
+    return image_cache_load(true,pixels,width,height);
+}
+static bool image_save_prepared(bool overlay,const char* path,const uint8_t* pixels,unsigned width,unsigned height,
+                                char* error,size_t cap) {
     if(!begin(error,cap))return false;
     bool okay=false;char checked[FOLIO_STORAGE_PATH_CAP];wallpaper_record_t record={0};struct stat info,after;
     const char* name=path?strrchr(path,'/'):NULL;
     if(cancelled(error,cap))goto done;
-    if(!pixels || !wallpaper_cache_dimensions(width,height)) {
+    if(!pixels || !image_cache_dimensions(overlay,width,height)) {
         fail(error,cap,"壁纸缓存尺寸无效，原选择保留。");goto done;
+    }
+    if(overlay && (!name || !suffix(name,".png"))) {
+        fail(error,cap,"请选择 PNG 图片。");goto done;
     }
     if(name && wallpaper_path(FOLIO_PICTURE_ROOT,name+1,checked,sizeof(checked)) && !strcmp(path,checked))record.source=WALLPAPER_PICTURE;
     else if(name && wallpaper_path(FOLIO_LEGACY_WALLPAPER_ROOT,name+1,checked,sizeof(checked)) && !strcmp(path,checked))record.source=WALLPAPER_LEGACY;
@@ -945,11 +1033,20 @@ bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixel
     strcpy(record.name,name+1);
     if(!ensure_root_directory(".folio",error,cap))goto done;
     unsigned slot;
-    if(!wallpaper_record_plan(&record,&slot,error,cap))goto done;
     identity_t source=identity(&info);
-    wallpaper_cache_t header={.magic=WALLPAPER_CACHE_MAGIC,.version=WALLPAPER_CACHE_VERSION,.layout=WALLPAPER_CACHE_LAYOUT,
-        .slot=slot,.generation=record.generation,.source=record.source,.width=width,.height=height,.stride=(width+1u)/2u,
-        .bytes=((width+1u)/2u)*height,.source_bytes=(uint32_t)source.bytes,
+    if(overlay) {
+        // Overlay records use these words for metadata, never for migration.
+        record.bytes=(uint32_t)source.bytes;
+        record.hash[0]=(uint32_t)source.modified;
+        record.hash[1]=(uint32_t)((uint64_t)source.modified>>32);
+        record.hash[2]=source.modified_ns;
+    }
+    if(!image_record_plan(overlay,&record,&slot,error,cap))goto done;
+    unsigned stride=overlay?width:(width+1u)/2u;
+    wallpaper_cache_t header={.magic=WALLPAPER_CACHE_MAGIC,.version=WALLPAPER_CACHE_VERSION,
+        .layout=overlay?OVERLAY_CACHE_LAYOUT:WALLPAPER_CACHE_LAYOUT,
+        .slot=slot,.generation=record.generation,.source=record.source,.width=width,.height=height,.stride=stride,
+        .bytes=stride*height,.source_bytes=(uint32_t)source.bytes,
         .source_modified={(uint32_t)source.modified,(uint32_t)((uint64_t)source.modified>>32)},.source_modified_ns=source.modified_ns};
     memcpy(header.name,record.name,sizeof(header.name));
     for(size_t pos=0;pos<header.bytes;) {
@@ -958,7 +1055,7 @@ bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixel
         header.pixels_crc=wallpaper_crc32(header.pixels_crc,pixels+pos,count);pos+=count;wallpaper_cache_yield(pos);
     }
     header.header_crc=wallpaper_crc32(0,&header,offsetof(wallpaper_cache_t,header_crc));
-    char target[FOLIO_STORAGE_PATH_CAP];wallpaper_cache_path(slot,target);
+    char target[FOLIO_STORAGE_PATH_CAP];image_cache_path(overlay,slot,target);
     if(cancelled(error,cap) || !folio_storage_validate_parent(target,error,cap))goto done;
     FILE* file=wallpaper_safe_write(target);
     if(!file){fail(error,cap,"无法安全写入壁纸缓存，原选择保留。");goto done;}
@@ -980,6 +1077,14 @@ bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixel
     okay=wallpaper_record_commit(&record,slot,error,cap);
 done:
     folio_storage_unlock();return okay;
+}
+bool folio_storage_wallpaper_save_prepared(const char* path,const uint8_t* pixels,unsigned width,unsigned height,
+                                           char* error,size_t cap) {
+    return image_save_prepared(false,path,pixels,width,height,error,cap);
+}
+bool folio_storage_overlay_save_prepared(const char* path,const uint8_t* pixels,unsigned width,unsigned height,
+                                        char* error,size_t cap) {
+    return image_save_prepared(true,path,pixels,width,height,error,cap);
 }
 
 /* Both paths are fixed direct children of the validated root. Host rename is

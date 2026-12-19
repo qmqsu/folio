@@ -238,7 +238,7 @@ static int64_t qr_started;
 static std::vector<Chapter> chapters;
 static size_t selected=SIZE_MAX;
 static size_t download_first;
-static bool download_all;
+static folio_weread_action_t download_action;
 static Progress cloud;
 static folio_weread_position_t local_anchor{},cloud_anchor{};
 static int local_percent;
@@ -382,12 +382,12 @@ static void book_page(size_t page,const char* message=nullptr) {
     for(size_t i=page*FOLIO_WR_PAGE_SIZE;i<chapters.size() && count<FOLIO_WR_PAGE_SIZE;++i,++count){
         copy(items[count].title,chapters[i].title.c_str());
         items[count].cached=present[count];
-        copy(items[count].subtitle,items[count].cached?"已下载 · 点击重新下载":"点击下载本章");
+        copy(items[count].subtitle,items[count].cached?"正文已保存 · 点击重新下载":"点击下载本章");
     }
     size_t have=book_path[0]?folio_weread_cache_chapter_count(book_path):0;
     char default_message[128];
     if(have&&have<chapters.size())
-        snprintf(default_message,sizeof(default_message),"已下载 %u / %u 章，可继续下载剩余章节。",(unsigned)have,(unsigned)chapters.size());
+        snprintf(default_message,sizeof(default_message),"已下载 %u / %u 章。\n可单独补取已下载章节的插图。",(unsigned)have,(unsigned)chapters.size());
     else copy(default_message,"已下载章节可从本地书架打开。");
     portENTER_CRITICAL(&status_mux);status.page=page;status.count=chapters.size();status.item_count=count;
     status.downloaded=(uint32_t)have;status.partial=have&&have<chapters.size();
@@ -644,6 +644,59 @@ static bool fetch_cover(const Book& book,bool* changed) {
     return okay;
 }
 #include "folio_weread_images.inc"
+
+static bool check_illustrations(folio_weread_cache_writer_t* writer, size_t first, size_t end) {
+    // Image requests have their own HTTPS client. Release the text connection
+    // before allocating another TLS session on the device.
+    client.Disconnect();
+    portENTER_CRITICAL(&status_mux);
+    status.completed = 0;
+    status.total = (uint32_t)(end - first);
+    portEXIT_CRITICAL(&status_mux);
+    publish(FOLIO_WR_WORK, "正在逐章检查并补取插图", true);
+    bool complete = true;
+    for (size_t i = first; i < end; ++i) {
+        if (cancelled(nullptr) || access_pause != AccessPause::None) return false;
+        if (folio_weread_cache_has_chapter(writer, i) && !download_images(writer, i))
+            complete = false;
+        portENTER_CRITICAL(&status_mux);
+        status.completed = (uint32_t)(i - first + 1);
+        ++status.revision;
+        portEXIT_CRITICAL(&status_mux);
+    }
+    return complete;
+}
+
+// An interrupted book may have many readable chapters and one unavailable
+// chapter. Repair only the saved chapters, without replaying the failed read.
+static void repair_images(size_t first) {
+    if (selected == SIZE_MAX || chapters.empty()) return;
+    download_first = first;
+    download_action = FOLIO_WR_REPAIR_IMAGES;
+    if (!connected(true)) return;
+    publish(FOLIO_WR_WORK, "正在核对已下载的章节", true);
+    char error[192]{}, exported[256];
+    std::vector<const char*> uids;
+    uids.reserve(chapters.size());
+    for (const auto& chapter : chapters) uids.push_back(chapter.uid.c_str());
+    std::unique_ptr<folio_weread_cache_writer_t, WriterCloser> writer(
+        folio_weread_cache_open_images(active_book.id.c_str(), uids.data(), uids.size(), error, sizeof(error)));
+    if (!writer) { publish(FOLIO_WR_DOWNLOAD_ERROR, error); return; }
+    bool complete = check_illustrations(writer.get(), 0, chapters.size());
+    writer.reset();
+    if (cancelled(nullptr) || access_pause != AccessPause::None) return;
+    // Never replace an existing portable copy with missing-image placeholders.
+    if (complete) {
+        publish(FOLIO_WR_WORK, "正在更新 EPUB 插图", true);
+        if (!folio_weread_cache_export(book_path, exported, sizeof(exported), error, sizeof(error))) {
+            publish(FOLIO_WR_DOWNLOAD_ERROR, error);
+            return;
+        }
+        copy(book_path, exported);
+    }
+    book_page(first / FOLIO_WR_PAGE_SIZE, complete ? "已检查并保存可用插图。" : "部分插图未取得，可重试或重新下载对应章节。");
+}
+
 // Only an interrupted whole-book read can use this one recovery attempt.
 // Login, sync, server denials, rate limits and single chapter requests never do.
 static bool recover_chapter_read(size_t index, const Error& error) {
@@ -668,7 +721,7 @@ static void download(size_t first,bool all) {
     StageTimer timing("download");
     if(selected==SIZE_MAX || chapters.empty())return;
     if(!all && first>=chapters.size())return;
-    download_first=first;download_all=all;
+    download_first=first;download_action=all?FOLIO_WR_DOWNLOAD_ALL:FOLIO_WR_DOWNLOAD_CHAPTER;
     if (!connected(true)) return;
     size_t cached=0;
     if(all){
@@ -744,11 +797,7 @@ static void download(size_t first,bool all) {
     // Reserve space for the whole text snapshot before fetching optional art.
     // A failed read must not be followed by more media requests.
     if(okay && !cancelled(nullptr) && access_pause==AccessPause::None){
-        publish(FOLIO_WR_WORK,"正在检查插图，可返回取消",true);
-        for(size_t i=first;i<end && !cancelled(nullptr) && access_pause==AccessPause::None;++i){
-            if(folio_weread_cache_has_chapter(writer.get(),i) && !download_images(writer.get(),i))
-                images_complete=false;
-        }
+        images_complete=check_illustrations(writer.get(),first,end);
     }
     if(cancelled(nullptr) || access_pause!=AccessPause::None){
         /* Leaving WeRead during a download must not hide the chapters that are
@@ -804,7 +853,7 @@ static void download(size_t first,bool all) {
         book_page(first/FOLIO_WR_PAGE_SIZE,gap);
         return;
     }
-    book_page(first/FOLIO_WR_PAGE_SIZE,!images_complete?"正文已保存，部分插图暂未取得，重试下载可补取。":cover_saved?"下载已保存。现在可以离线阅读。":"正文已保存，封面暂未取得，重试下载可补取。");
+    book_page(first/FOLIO_WR_PAGE_SIZE,!images_complete?"正文已保存，部分插图未取得，可点「补插图」。":cover_saved?"下载已保存。现在可以离线阅读。":"正文已保存，封面暂未取得，重试下载可补取。");
 }
 static const Chapter* find_chapter(const char* uid) {
     for(const auto& chapter:chapters)if(chapter.uid==uid)return &chapter;
@@ -997,8 +1046,12 @@ static void execute(const Command& command) {
             if(state==FOLIO_WR_SHELF)shelf_page(command.index);else if(state==FOLIO_WR_BOOK)book_page(command.index);break;}
         case FOLIO_WR_DOWNLOAD_CHAPTER:download(command.index,false);break;
         case FOLIO_WR_DOWNLOAD_ALL:download(0,true);break;
+        case FOLIO_WR_REPAIR_IMAGES:repair_images(command.index);break;
         case FOLIO_WR_RETRY_DOWNLOAD:
-            if(status.state==FOLIO_WR_DOWNLOAD_ERROR)download(download_first,download_all);
+            if (status.state==FOLIO_WR_DOWNLOAD_ERROR) {
+                if (download_action==FOLIO_WR_REPAIR_IMAGES) repair_images(download_first);
+                else download(download_first,download_action==FOLIO_WR_DOWNLOAD_ALL);
+            }
             break;
         case FOLIO_WR_RETURN_TOC:
             if(status.state==FOLIO_WR_DOWNLOAD_ERROR)book_page(download_first/FOLIO_WR_PAGE_SIZE);
@@ -1150,7 +1203,8 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
     Command command{action,index,{0}};copy(command.value,value);
     // STA lifecycle belongs to the UI thread. Only a user-requested read can
     // bring it back here. Local shelf navigation and paused accounts stay idle.
-    bool downloading = action==FOLIO_WR_DOWNLOAD_CHAPTER || action==FOLIO_WR_DOWNLOAD_ALL || action==FOLIO_WR_RETRY_DOWNLOAD;
+    bool downloading = action==FOLIO_WR_DOWNLOAD_CHAPTER || action==FOLIO_WR_DOWNLOAD_ALL ||
+                       action==FOLIO_WR_REPAIR_IMAGES || action==FOLIO_WR_RETRY_DOWNLOAD;
     if (can_connect && (downloading || action==FOLIO_WR_REFRESH || action==FOLIO_WR_RETRY ||
                         action==FOLIO_WR_SELECT_BOOK || action==FOLIO_WR_CHECK_SYNC)) {
         folio_network_status_t net;
@@ -1160,7 +1214,7 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
             if (!folio_network_start_station(message,sizeof(message))) {
                 portENTER_CRITICAL(&status_mux);
                 if (downloading && action != FOLIO_WR_RETRY_DOWNLOAD) {
-                    download_all = action == FOLIO_WR_DOWNLOAD_ALL;
+                    download_action = action;
                     download_first = index;
                 }
                 status.state=downloading?FOLIO_WR_DOWNLOAD_ERROR:FOLIO_WR_ERROR;copy(status.message,message);++status.revision;
@@ -1171,7 +1225,10 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
         }
     }
     portENTER_CRITICAL(&status_mux);status.busy=true;
-    if(downloading)copy(status.message,"正在准备下载，可返回取消");
+    if(downloading){
+        status.completed=status.total=0;
+        copy(status.message,action==FOLIO_WR_REPAIR_IMAGES?"正在核对已下载的章节":"正在准备下载，可返回取消");
+    }
     if(action==FOLIO_WR_UPLOAD_POSITION){
         status.completed=status.total=0;
         copy(status.message,"正在核对本机和微信读书进度");

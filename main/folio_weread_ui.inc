@@ -2,6 +2,11 @@
 static EpdRect wr_left(int y){return (EpdRect){48,y,280,96};}
 static EpdRect wr_right(int y){return (EpdRect){356,y,280,96};}
 static EpdRect wr_account(unsigned i){return (EpdRect){48+(int)i*200,984,188,96};}
+static EpdRect wr_repair_button(void){return (EpdRect){448,872,188,96};}
+static bool wr_can_repair(void){
+    return s_wr_status.state==FOLIO_WR_BOOK && s_wr_status.can_read && s_wr_status.downloaded &&
+           s_wr_status.item_count && !s_wr_status.busy;
+}
 static EpdRect wr_row(unsigned i){return (EpdRect){48,240+(int)i*104,588,96};}
 static EpdRect wr_digit(unsigned i){return (EpdRect){48+(int)(i%3)*200,440+(int)(i/3)*112,188,96};}
 static bool wr_can_relogin(void) {
@@ -85,10 +90,13 @@ static void draw_weread(void) {
             label(64,baseline_for_center_y(32,s_wr_status.items[i].title,r.y+30),588,32,INK,s_wr_status.items[i].title);
             label(64,baseline_for_center_y(24,s_wr_status.items[i].subtitle,r.y+72),588,24,MUTED,s_wr_status.items[i].subtitle);
             icon((EpdRect){604,r.y+36,24,24},s_wr_status.items[i].cached?FOLIO_ICON_CHECK:FOLIO_ICON_CHEVRON_RIGHT,INK);
-            if(i+1<s_wr_status.item_count)epd_fill_rect((EpdRect){64,r.y+103,556,1},RULE,fb());
+            if(i+1<s_wr_status.item_count)folio_gfx_fill_rect(fb(), (EpdRect){64,r.y+103,556,1}, RULE);
         }
         if(!s_wr_status.item_count){panel((EpdRect){48,280,588,480});wr_message(388,5,s_wr_status.message);}
-        else if(s_wr_status.state==FOLIO_WR_BOOK) wr_message(914,2,s_wr_status.message);
+        else if(wr_can_repair()){
+            wr_paragraph(64,910,432,24,40,2,MUTED,s_wr_status.message);
+            action(wr_repair_button(),"补插图",false);
+        }else if(s_wr_status.state==FOLIO_WR_BOOK) wr_message(914,2,s_wr_status.message);
         if(s_wr_status.state==FOLIO_WR_SHELF){
             char count[48];
             snprintf(count,sizeof(count),s_wr_status.query[0]?"找到 %u 本":"共 %u 本",(unsigned)s_wr_status.count);
@@ -252,11 +260,11 @@ static void weread_tap(int x,int y) {
             else if(i==9)s_wr_otp[0]=0;
             else if(i==10 && n<4){s_wr_otp[n]='0';s_wr_otp[n+1]=0;}
             else if(i==11 && n)s_wr_otp[n-1]=0;
-            epd_fill_rect((EpdRect){48,328,588,88},PAPER,fb());panel((EpdRect){48,328,588,88});
+            folio_gfx_fill_rect(fb(), (EpdRect){48,328,588,88}, PAPER);panel((EpdRect){48,328,588,88});
             centered_in((EpdRect){64,328,556,88},38,INK,s_wr_otp[0]?s_wr_otp:"输入4位验证码");
             present_region((EpdRect){48,328,588,88});
             if((n==4)!=(strlen(s_wr_otp)==4)){
-                epd_fill_rect(done_rect(),PAPER,fb());
+                folio_gfx_fill_rect(fb(), done_rect(), PAPER);
                 action_state(done_rect(),"提交验证码",true,strlen(s_wr_otp)==4);
                 present_region(done_rect());
             }
@@ -280,7 +288,10 @@ static void weread_tap(int x,int y) {
             else if(hit(wr_account(1),x,y)){s_wr_confirm=3;show_view(VIEW_WEREAD,false);}
             else if(hit(wr_account(2),x,y))folio_weread_command(FOLIO_WR_REFRESH,0,NULL);
         }else {
-            if(hit((EpdRect){48,984,188,96},x,y) && s_wr_status.can_read)weread_open(s_wr_status.local_path,UINT32_MAX);
+            if(wr_can_repair() && hit(wr_repair_button(),x,y)){
+                if(folio_weread_command(FOLIO_WR_REPAIR_IMAGES,s_wr_status.page*FOLIO_WR_PAGE_SIZE,NULL))
+                    show_view(VIEW_WEREAD,false);
+            }else if(hit((EpdRect){48,984,188,96},x,y) && s_wr_status.can_read)weread_open(s_wr_status.local_path,UINT32_MAX);
             else if(hit((EpdRect){248,984,188,96},x,y) && s_wr_status.can_read)folio_weread_command(FOLIO_WR_CHECK_SYNC,0,NULL);
             else if(hit((EpdRect){448,984,188,96},x,y) && folio_weread_command(FOLIO_WR_DOWNLOAD_ALL,0,NULL))show_view(VIEW_WEREAD,false);
         }return;

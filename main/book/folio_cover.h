@@ -39,3 +39,18 @@ bool folio_cover_draw_image_fit(const char* path,uint8_t* framebuffer,EpdRect re
 uint8_t* folio_cover_decode_legacy_jpeg_file(const char* path, unsigned max_w, unsigned max_h,
                                            unsigned* width, unsigned* height, size_t* peak_bytes,
                                            bool (*cancelled)(void*), void* cancel_context);
+
+// Shared PNG backend. Hooks must remain valid through close on the same task.
+struct _pngle_t;
+typedef struct {
+    void* (*allocate)(size_t count, size_t bytes);
+    void (*release)(void* ptr);
+    bool (*check_output)(size_t bytes);
+    bool* inflate_done;
+} folio_png_hooks_t;
+typedef enum {
+    FOLIO_PNG_STOP, FOLIO_PNG_MORE, FOLIO_PNG_BAD_STREAM, FOLIO_PNG_BAD_SIZE
+} folio_png_drain_t;
+struct _pngle_t* folio_png_open(const folio_png_hooks_t* hooks);
+folio_png_drain_t folio_png_drain_step(struct _pngle_t* png);
+void folio_png_close(struct _pngle_t* png);

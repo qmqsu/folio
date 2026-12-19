@@ -74,7 +74,8 @@ static void debug_status(unsigned id) {
         (unsigned)s_ripple_cleanups,folio_page_turn_last_result(),
         (int)wr.sync_local,(int)wr.sync_cloud,(unsigned)wr.downloaded,(int)wr.partial);
 }
-static void debug_execute(const folio_debug_command_t* c) {
+// Keep the large status snapshots off the input/rendering call stack.
+static __attribute__((noinline)) void debug_control(const folio_debug_command_t* c) {
     // Observation is not user activity: STATUS/SCREEN must not prevent idle lock.
     if(c->kind==DBG_STATUS){debug_status(c->id);return;}
     if(c->kind==DBG_CANCEL){debug_release();printf("@FOLIO %u OK\n",c->id);return;}
@@ -121,8 +122,11 @@ static void debug_execute(const folio_debug_command_t* c) {
         s_debug_checksum=folio_debug_hash(s_debug_frame,s_debug_size);s_debug_deadline=esp_timer_get_time()+60000000;
         printf("@FOLIO %u BEGIN %d %d %u\n",c->id,epd_width(),epd_height(),(unsigned)s_debug_size);return;
     }
+}
+static void debug_execute(const folio_debug_command_t* c) {
     if(c->kind==DBG_TAP)handle_tap(c->x,c->y);
     else if(c->kind==DBG_KEY)handle_key(c->x,false);
+    else {debug_control(c);return;}
     s_last_activity=esp_timer_get_time();
     printf("@FOLIO %u OK\n",c->id);
 }

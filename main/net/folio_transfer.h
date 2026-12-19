@@ -33,8 +33,8 @@ typedef struct {
 } folio_transfer_status_t;
 
 // UI task only: start/stop. Stop cancels work and stops HTTP/Wi-Fi. It is
-// idempotent. A false result retains live handles in the stopping state for a
-// later retry: the caller MUST NOT unmount/remount the SD, sleep, or destroy its
+// idempotent. A false result means shutdown is pending or failed. Poll again
+// from the UI loop. The caller MUST NOT unmount/remount the SD, sleep, or destroy its
 // users until stop succeeds. No credentials/session secrets are logged.
 bool folio_transfer_start(const folio_transfer_config_t* config, char* error, size_t cap);
 bool folio_transfer_stop(void);

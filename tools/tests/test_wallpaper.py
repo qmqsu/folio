@@ -20,6 +20,33 @@ def png(w, h, *, raw=None, depth=8, interlace=0, extra=b''):
     if raw is None: raw = (b'\0' + bytes([127]) * w) * h
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w,h,depth,0,0,0,interlace)) + extra + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND',b'')
 
+def overlay_fixtures(f):
+    def save(name, width, height, depth, color, raw, metadata=b''):
+        header = struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0)
+        data = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + metadata +
+                chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+        (f / name).write_bytes(data)
+        return data
+
+    # Alternating clear white and opaque black must downsample to translucent black.
+    clear = b'\xff\xff\xff\0'
+    ink = b'\0\0\0\xff'
+    edge = save('overlay-edge.png', 2, 2, 8, 6, b'\0' + clear + ink + b'\0' + ink + clear)
+    (f / 'overlay-crc.png').write_bytes(edge[:-1] + bytes([edge[-1] ^ 1]))
+    (f / 'overlay-truncated.png').write_bytes(edge[:-7])
+    save('overlay-excess.png', 2, 2, 8, 6, (b'\0' + ink + clear) * 3)
+    save('overlay-gray.png', 3, 1, 8, 4, b'\0\xff\0\xaa\x80\xff\xff')
+    save('overlay-gray-key.png', 3, 1, 1, 0, b'\0\x40', chunk(b'tRNS', b'\0\0'))
+    save('overlay-rgb-key.png', 2, 1, 8, 2, b'\0\xff\0\0\0\xff\0',
+         chunk(b'tRNS', struct.pack('>HHH', 255, 0, 0)))
+    palette = chunk(b'PLTE', b'\0\0\0\xaa\xaa\xaa\xff\xff\xff')
+    save('overlay-palette.png', 3, 1, 2, 3, b'\0\x18', palette + chunk(b'tRNS', b'\0\x80'))
+    save('overlay-unused.png', 3, 1, 2, 3, b'\0\x68', palette + chunk(b'tRNS', b'\0'))
+    save('overlay-bad-key.png', 3, 1, 1, 0, b'\0\x40', chunk(b'tRNS', b'\0\2'))
+    save('overlay-bad-palette.png', 3, 1, 2, 3, b'\0\x18', palette + chunk(b'tRNS', bytes(4)))
+    Image.new('RGBA', (8192, 128), (255, 0, 0, 128)).save(f / 'overlay-wide.png')
+    Image.new('LA', (8000, 4000), (170, 204)).save(f / 'overlay-max-pixels.png', compress_level=1)
+
 def fixtures():
     OUT.mkdir(parents=True, exist_ok=True)
     f = OUT / 'fixtures'; f.mkdir(exist_ok=True)
@@ -100,6 +127,7 @@ def fixtures():
 
 def main():
     f=OUT/'fixtures' if '--reuse' in sys.argv else fixtures()
+    overlay_fixtures(f)
     toolchain=Path('/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin')
     sdk=Path('/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk')
     cc=os.environ.get('CC',str(toolchain/'clang') if (toolchain/'clang').exists() else 'cc')

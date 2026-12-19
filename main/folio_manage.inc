@@ -12,9 +12,17 @@ static void enter_transfer(void) {
     close_reader();folio_cover_clear_cache();
     char error[192];
     folio_network_status_t network;folio_network_get_status(&network);
-    if(network.running && !stop_transfer())return;
-    if(!folio_transfer_start(NULL,error,sizeof(error))) {
-        if(!stop_transfer())return;
+    if (network.running && !stop_transfer()) {
+        defer_transfer_exit(VIEW_TRANSFER);
+        return;
+    }
+    if (!folio_transfer_start(NULL,error,sizeof(error))) {
+        if (!stop_transfer()) {
+            snprintf(s_error,sizeof(s_error),"%s",error);
+            s_error_return = VIEW_SYSTEM;
+            defer_transfer_exit(VIEW_ERROR);
+            return;
+        }
         show_error(error,VIEW_DEVICE);return;
     }
     s_transfer_tab=0;show_view(VIEW_TRANSFER,true);
@@ -258,7 +266,12 @@ static bool manage_back(void) {
         case VIEW_CATALOG:apply_catalog();return true;
         case VIEW_DEVICE:show_view(VIEW_SYSTEM,true);return true;
         case VIEW_TRANSFER:
-            if(!stop_transfer())return true;
+            if (s_transfer_exit_retry && s_transfer_target != VIEW_TRANSFER) return true;
+            if (!stop_transfer()) {
+                defer_transfer_exit(VIEW_TRANSFER);
+                return true;
+            }
+            s_transfer_exit_retry = 0;
             folio_cover_clear_cache();
             if(s_wr_network_setup){s_wr_network_setup=false;enter_weread();return true;}
             if(!s_font)load_card(false,false);
@@ -280,25 +293,44 @@ static bool manage_back(void) {
         default:return false;
     }
 }
+// Return true only when the input field needs repainting.
+static bool keyboard_edit(unsigned i, char* field, size_t capacity, unsigned* mode) {
+    if (i == 29 || i == 30) {
+        *mode = i == 29 ? (*mode < 2 ? 2 : 0) : (*mode ^ 1);
+        refresh_keyboard(*mode);
+        return false;
+    }
+    size_t n = strlen(field);
+    if (i <= 26) {
+        const char* letters = keyboard_letters(*mode);
+        if (n + 1 >= capacity || (i < 26 && i >= strlen(letters))) return false;
+        field[n] = i == 26 ? ' ' : letters[i];
+        field[n + 1] = '\0';
+    } else if (i == 27 && n) {
+        size_t start = n - 1;
+        while (start && ((unsigned char)field[start] & 0xc0) == 0x80) --start;
+        memset(field + start, 0, n - start);
+    } else if (i == 28 && n) {
+        memset(field, 0, capacity);
+    } else return false;
+    return true;
+}
+
 static void edit_search_key(unsigned i,char* query,size_t capacity,unsigned* mode) {
-    size_t n=strlen(query);const char* letters=keyboard_letters(*mode);
-    if(i<26 && i<strlen(letters) && n+1<capacity){query[n]=letters[i];query[n+1]='\0';}
-    else if(i==26 && n+1<capacity){query[n]=' ';query[n+1]='\0';}
-    else if(i==27 && n) {do{--n;}while(n && ((unsigned char)query[n]&0xC0)==0x80);query[n]='\0';}
-    else if(i==28)query[0]='\0';
-    else if(i==29)*mode=*mode<2?2:0;
-    else if(i==30)*mode^=1;
-    if(i>=29)refresh_keyboard(*mode);
-    else {draw_search_input(query);present_region((EpdRect){48,540,588,76});}
+    if (!keyboard_edit(i,query,capacity,mode)) return;
+    draw_search_input(query);
+    present_region((EpdRect){48,540,588,76});
 }
 
 static bool manage_tap(int x,int y) {
     if(s_view==VIEW_CATALOG) {
         if(hit(done_rect(),x,y)) {apply_catalog();return true;}
         for(unsigned i=0;i<3;++i)if(hit((EpdRect){48+(int)i*200,252,188,72},x,y)) {
+            if (s_catalog_options.filter == i) return true;
             s_catalog_options.filter=(folio_catalog_filter_t)i;show_view(s_view,false);return true;
         }
         for(unsigned i=0;i<4;++i)if(hit((EpdRect){48+(int)(i%2)*300,348+(int)(i/2)*84,288,72},x,y)) {
+            if (s_catalog_options.sort == i) return true;
             s_catalog_options.sort=(folio_catalog_sort_t)i;show_view(s_view,false);return true;
         }
         for(unsigned i=0;i<31;++i)if(hit(catalog_key(i),x,y)) {
@@ -317,6 +349,7 @@ static bool manage_tap(int x,int y) {
         }return true;
     }
     if(s_view==VIEW_TRANSFER) {
+        if (s_transfer_exit_retry) return true;
         // Hit-test the same snapshot that drew the buttons; a network event must
         // not turn the visible Finish button into an address switch.
         if(s_font && s_transfer_status.sta_connected && hit(transfer_address_rect(),x,y)) {
@@ -365,7 +398,17 @@ static bool manage_tap(int x,int y) {
 }
 static void refresh_transfer_status(void) {
     static int64_t next;
-    if(s_view!=VIEW_TRANSFER || esp_timer_get_time()<next)return;
+    if (s_view != VIEW_TRANSFER) return;
+    if (s_transfer_exit_retry) {
+        int64_t now = esp_timer_get_time();
+        if (now >= s_transfer_exit_retry && !s_suspend_pending) {
+            s_transfer_exit_retry = now + 500000;
+            if (s_transfer_target == VIEW_TRANSFER) manage_back();
+            else show_view(s_transfer_target, true);
+        }
+        return;
+    }
+    if (esp_timer_get_time() < next) return;
     next=esp_timer_get_time()+2000000;
     folio_transfer_status_t status;folio_transfer_get_status(&status);
     bool changed=status.running!=s_transfer_status.running || status.busy!=s_transfer_status.busy ||
@@ -374,8 +417,14 @@ static void refresh_transfer_status(void) {
         memcmp(status.recent,s_transfer_status.recent,sizeof(status.recent))!=0;
     unsigned old=s_transfer_status.total?(unsigned)((uint64_t)s_transfer_status.received*10/s_transfer_status.total):0;
     unsigned current=status.total?(unsigned)((uint64_t)status.received*10/status.total):0;
-    if(changed || old!=current) {
-        int64_t last=s_last_activity;bool progress=status.received!=s_transfer_status.received;
-        show_view(VIEW_TRANSFER,false);s_last_activity=progress?esp_timer_get_time():last;
+    // Slow transfers can be active for minutes without crossing a 10% step.
+    bool progress = status.received != s_transfer_status.received;
+    if (changed || old != current) {
+        int64_t last = s_last_activity;
+        show_view(VIEW_TRANSFER,false);
+        if (!progress) s_last_activity = last;
+    } else if (progress) {
+        s_transfer_status.received = status.received;
+        s_last_activity = esp_timer_get_time();
     }
 }

@@ -102,7 +102,7 @@ static int library_hit(int x,int y) {
     return -1;
 }
 static void rule_at(int x,int y,int length,uint8_t color) {
-    epd_fill_rect((EpdRect){x,y,length,1},color,fb());
+    folio_gfx_fill_rect(fb(), (EpdRect){x,y,length,1}, color);
 }
 static void panel(EpdRect r) { folio_gfx_round_rect(fb(),r,UI_RADIUS,UI_BORDER,2); }
 static void selected_panel(EpdRect r,bool selected) {
@@ -114,12 +114,21 @@ static int text_width(int size,const char* value) {
     while(cursor && *cursor) { uint32_t cp=folio_utf8_next(&cursor); if(cp=='\n') break; sum+=folio_font_advance(s_font,cp,0); }
     return sum;
 }
+// Reserve the ellipsis only if a visible line actually overflows.
+static bool line_overflows(const char* text, int available) {
+    while (*text && *text != '\n') {
+        available -= folio_font_advance(s_font, folio_utf8_next(&text), 0);
+        if (available < 0) return true;
+    }
+    return false;
+}
 static void label(int x,int baseline,int right,int size,uint8_t color,const char* value) {
     if (!s_font || !value || right<=x) return;
     (void)folio_font_set_size(s_font,size);
     const char* cursor=value;
-    int dots=text_width(size,"...");
-    bool truncate=text_width(size,value)>right-x;
+    bool truncate = line_overflows(value, right - x);
+    int dots = truncate ? 3 * folio_font_advance(s_font, '.', 0) : 0;
+    if (dots > right - x) return;
     while(*cursor) {
         uint32_t cp=folio_utf8_next(&cursor); if(cp=='\n') break;
         int advance=folio_font_advance(s_font,cp,0);
@@ -148,7 +157,7 @@ static void measure_ui_text(int size,const char* value,int max_width,ui_text_run
     if(!s_font || !value || max_width<=0)return;
     (void)folio_font_set_size(s_font,size);
     const char* cursor=value;
-    while(*cursor && run->count<125) {
+    while(*cursor && run->count<125 && run->advance<=max_width) {
         uint32_t cp=folio_utf8_next(&cursor); if(cp=='\n')break;
         run->codepoints[run->count++]=cp;
         run->advance+=folio_font_advance(s_font,cp,0);
@@ -254,6 +263,13 @@ static void action_state(EpdRect rect,const char* title,bool primary,bool enable
     centered_in((EpdRect){rect.x+16,rect.y,rect.width-32,rect.height},32,enabled?INK:RULE,title);
 }
 static void action(EpdRect rect,const char* title,bool primary) { action_state(rect,title,primary,true); }
+// A short marker identifies a persistent choice even on a low-contrast panel.
+static void choice(EpdRect rect, const char* title, bool selected) {
+    selected_panel(rect, selected);
+    centered_in((EpdRect){rect.x+10, rect.y, rect.width-20, rect.height}, 32, selected ? INK : MUTED, title);
+    if (selected) folio_gfx_fill_round_rect(fb(), (EpdRect){
+        rect.x + rect.width/2 - 14, rect.y + rect.height - 15, 28, 4}, 2, INK);
+}
 static void text_action(EpdRect rect,const char* title) {
     action(rect,title,false);
 }
@@ -419,8 +435,12 @@ static void scan_library(bool migrate) {
     s_library_fresh=migrate;
 }
 static void refresh_library(void) { scan_library(true); }
-static const char* book_format(const folio_book_t* book) {
-    const char* ext=strrchr(book->path,'.'); return ext && !strcasecmp(ext,".pdf") ? "PDF" : ext && strcasecmp(ext,".epub")==0 ? "EPUB" : "TXT";
+static const char* book_format(const char* path) {
+    const char* ext = strrchr(path, '.');
+    if (ext && !strcasecmp(ext, ".pdf")) return "PDF";
+    if (ext && !strcasecmp(ext, ".epub")) return "EPUB";
+    if (ext && !strcasecmp(ext, ".wrb")) return "微信读书";
+    return "TXT";
 }
 static void book_size(char* out,size_t cap,uint64_t bytes) {
     const unsigned mb=1024*1024;
@@ -432,19 +452,50 @@ static void book_size(char* out,size_t cap,uint64_t bytes) {
     uint64_t tenths=(bytes/mb)*10+((bytes%mb)*10+mb/2)/mb;
     snprintf(out,cap,"%llu.%u MB",(unsigned long long)(tenths/10),(unsigned)(tenths%10));
 }
-static void cover_placeholder(EpdRect r,const char* title,const char* format,bool missing_label) {
-    epd_fill_rect(r,PAPER,fb());
-    if(r.width>=100) {
-        folio_gfx_outline(fb(),r,RULE);
-        int size=r.width>=160?30:22;
-        label(r.x+12,r.y+30,r.x+r.width-12,20,MUTED,format);
-        paragraph(r.x+12,r.y+r.height/2-12,r.x+r.width-12,size,size+8,2,INK,title);
-        if(missing_label)label(r.x+12,r.y+r.height-16,r.x+r.width-12,20,MUTED,"暂无封面");
-    } else icon((EpdRect){r.x+(r.width-28)/2,r.y+(r.height-32)/2,28,32},FOLIO_ICON_BOOK,MUTED);
+// Balance short titles across two lines without splitting a UTF-8 sequence.
+static void book_title(EpdRect rect, int size, const char* title, bool align_center) {
+    int total = text_width(size, title);
+    int used = 0;
+    const char* split = title;
+    char first[128];
+    while (*split && *split != '\n') {
+        int width;
+        const char* next = ui_token(split, rect.width, &width);
+        if (used + width > rect.width || (size_t)(next-title) >= sizeof(first)) break;
+        used += width;
+        split = next;
+        if (total > rect.width && used * 2 >= total) break;
+    }
+    size_t bytes = (size_t)(split - title);
+    memcpy(first, title, bytes);
+    first[bytes] = 0;
+    while (*split == ' ' || *split == '\n') ++split;
+    int leading = size + 10;
+    int center = rect.y + rect.height/2 - (*split ? leading/2 : 0);
+    for (int line = 0; line < (*split ? 2 : 1); ++line) {
+        const char* value = line ? split : first;
+        if (align_center)
+            centered_in((EpdRect){rect.x, center - leading/2, rect.width, leading}, size, INK, value);
+        else
+            label(rect.x, baseline_for_center_y(size, value, center), rect.x+rect.width, size, INK, value);
+        center += leading;
+    }
 }
-static void cover(EpdRect r,const char* path,const char* title,const char* format,bool current) {
-    (void)current;
-    if(!folio_cover_draw(path,fb(),r))cover_placeholder(r,title,format,true);
+
+static void cover_placeholder(EpdRect r,const char* title,const char* format,bool missing_label) {
+    folio_gfx_fill_rect(fb(), r, PAPER);
+    folio_gfx_outline(fb(),r,RULE);
+    int spine = r.width >= 100 ? 8 : 4;
+    folio_gfx_fill_rect(fb(), (EpdRect){r.x,r.y,spine,r.height}, MUTED);
+    int center = r.x + (r.width + spine)/2;
+    if(r.width>=100) {
+        int body = r.width - spine - 16;
+        centered_in((EpdRect){center-56,r.y+14,112,32},20,MUTED,format);
+        rule_at(center-22,r.y+54,44,RULE);
+        book_title((EpdRect){center-body/2,r.y+60,body,r.height-120},30,title,true);
+        if(missing_label)centered_in((EpdRect){center-60,r.y+r.height-54,120,40},20,MUTED,"暂无封面");
+        else icon((EpdRect){center-14,r.y+r.height-48,28,28},FOLIO_ICON_BOOK,MUTED);
+    } else icon((EpdRect){center-14,r.y+(r.height-28)/2,28,28},FOLIO_ICON_BOOK,MUTED);
 }
 static void settings_tabs(void);
 #include "folio_home.inc"
@@ -458,12 +509,13 @@ static void draw_library(bool paging) {
     const char* filters[]={"全部","最近","未读"};
     char count[40]; snprintf(count,sizeof(count),"%s · %u 本%s",filters[s_catalog_options.filter],
         (unsigned)s_shelf_count,*s_search?" · 搜索中":"");
-    page_header(NULL,"书架",s_library_incomplete?"内存不足，仅显示部分书籍":count);
+    page_header(NULL,"书架",NULL);
+    label(48, 200, 332, 26, MUTED, s_library_incomplete ? "内存不足 · 部分书籍" : count);
     bool list=s_settings.library_list!=0;
     panel((EpdRect){348,112,288,96});
     for(unsigned i=0;i<3;++i) {
         EpdRect r=library_tool(i);
-        if(i)epd_fill_rect((EpdRect){r.x,r.y+24,1,48},RULE,fb());
+        if(i)folio_gfx_fill_rect(fb(), (EpdRect){r.x,r.y+24,1,48}, RULE);
         if(i==0) {folio_gfx_circle(fb(),r.x+44,r.y+44,12,INK,2);folio_gfx_line(fb(),r.x+53,r.y+53,r.x+64,r.y+64,INK,2);}
         else icon((EpdRect){r.x+32,r.y+28,32,32},i==1?FOLIO_ICON_GRID:FOLIO_ICON_LIST,INK);
         if((i==1&&!list)||(i==2&&list))folio_gfx_fill_round_rect(fb(),(EpdRect){r.x+36,r.y+76,24,3},1,INK);
@@ -475,10 +527,7 @@ static void draw_library(bool paging) {
         const folio_catalog_metadata_t* metadata=folio_catalog_metadata(s_catalog,book->path);
         const char* title=metadata && *metadata->title ? metadata->title : book->title;
         bool current=strcmp(book->path,s_current_book)==0;
-        char size[32],meta[56];book_size(size,sizeof(size),book->size);
-        snprintf(meta,sizeof(meta),"%s  ·  %s",book_format(book),size);
         const char* byline=metadata && metadata->author[0] ? metadata->author : NULL;
-        const char* detail=byline ? byline : current ? "上次阅读" : meta;
         EpdRect thumb=shelf_thumbnail_rect(row);
         bool drawn;
         if(paging) {
@@ -486,14 +535,27 @@ static void draw_library(bool paging) {
             if(cached==FOLIO_COVER_UNCHECKED)s_shelf_pending_covers|=1u<<row;
             drawn=cached==FOLIO_COVER_DRAWN;
         } else drawn=folio_cover_draw(book->path,fb(),thumb);
-        if(!drawn)cover_placeholder(thumb,title,book_format(book),false);
+        const char* format = book_format(book->path);
+        if(!drawn)cover_placeholder(thumb,title,format,false);
         if(list) {
-            label(r.x+72,baseline_for_center_y(32,title,r.y+32),r.x+r.width-16,32,INK,title);
-            label(r.x+72,baseline_for_center_y(22,detail,r.y+72),r.x+r.width-16,22,current?INK:MUTED,detail);
+            char size[32],meta[56];
+            book_size(size,sizeof(size),book->size);
+            const char* detail = byline ? byline : current ? "上次阅读" : format;
+            if (byline || current) snprintf(meta,sizeof(meta),"%s  ·  %s",format,size);
+            else snprintf(meta,sizeof(meta),"%s",size);
+            int right = r.x + r.width;
+            int detail_right = right - text_width(22,meta) - 16;
+            label(r.x+72,baseline_for_center_y(32,title,r.y+32),right-12,32,INK,title);
+            label(r.x+72,baseline_for_center_y(22,detail,r.y+72),detail_right,22,current?INK:MUTED,detail);
+            right_label(right,baseline_for_center_y(22,meta,r.y+72),22,MUTED,meta);
             if(row+1<per_page && i+1<s_shelf_count)rule_at(r.x+72,r.y+103,r.width-72,RULE);
         } else {
             centered_in((EpdRect){r.x+6,r.y+256,160,40},28,INK,title);
-            centered_in((EpdRect){r.x+6,r.y+304,160,30},22,current?INK:MUTED,byline ? byline : current ? "上次阅读" : book_format(book));
+            centered_in((EpdRect){r.x+6,r.y+304,160,30},22,current?INK:MUTED,byline ? byline : current ? "上次阅读" : format);
+        }
+        if (current) {
+            if (list) folio_gfx_fill_round_rect(fb(),(EpdRect){r.x-16,r.y+18,5,60},2,INK);
+            else folio_gfx_fill_round_rect(fb(),(EpdRect){r.x+70,r.y+336,32,4},2,INK);
         }
     }
     if(!s_shelf_count) {
@@ -553,16 +615,16 @@ static void reader_chapter_label(size_t chapter,int size,int max_width,char* out
     const char* raw=folio_reader_chapter_title(s_reader,chapter);
     if(!out[0] || !strcmp(out,raw) || text_width(size,out)<=max_width)return;
     // Keep the section number visible when its parent title is too long.
-    char suffix[144],parent[192];
+    char suffix[144];
     snprintf(suffix,sizeof(suffix)," · %s",raw);
     size_t length=strlen(out),tail=strlen(suffix);
     if(length<tail || strcmp(out+length-tail,suffix))return;
-    snprintf(parent,sizeof(parent),"%.*s",(int)(length-tail),out);
-    length=strlen(parent);
+    length -= tail;
     while(length) {
-        --length;while(length && ((unsigned char)parent[length]&0xc0)==0x80)--length;
-        parent[length]=0;
-        snprintf(out,cap,"%s...%s",parent,suffix);
+        --length;while(length && ((unsigned char)out[length]&0xc0)==0x80)--length;
+        if (length + 3 + tail >= cap) continue;
+        memcpy(out + length, "...", 3);
+        memcpy(out + length + 3, suffix, tail + 1);
         if(text_width(size,out)<=max_width)return;
     }
     snprintf(out,cap,"%s",raw);
@@ -590,7 +652,7 @@ static void draw_reader_clock(void) {
 }
 static void draw_reader_footer(void) {
     if(s_settings.footer_hidden)return;
-    epd_fill_rect(reader_footer_rect(),PAPER,fb());
+    folio_gfx_fill_rect(fb(), reader_footer_rect(), PAPER);
     draw_reader_clock();
     size_t chapter=folio_reader_current_chapter(s_reader);
     char chapter_label[192], page[40];
@@ -623,7 +685,8 @@ static void draw_reader_body(folio_reader_t* reader,const char* book) {
         drawn = folio_cover_draw_bytes_fit(bytes, size, fb(), area);
         free(bytes);
     }
-    if(!drawn)centered_in(area,28,MUTED,"插图暂不可用，可重新下载本章");
+    if(!drawn)centered_in(area,28,MUTED,folio_wr_path_id(book,path,sizeof(path))?
+        "插图暂不可用，可在微信读书目录补插图":"插图暂不可用");
     if (mixed) folio_reader_draw(reader, fb());
 }
 /* Inline annotation popup. The page stays visible around a paper panel; the
@@ -689,12 +752,12 @@ static bool note_open(const char* key) {
 }
 static void draw_note_popup(void) {
     EpdRect box = s_note_panel;
-    epd_fill_rect(box, PAPER, fb());
+    folio_gfx_fill_rect(fb(), box, PAPER);
     panel(box);
     int right = box.x + box.width - 28;
     label(box.x + 28, box.y + 58, right, 34, INK, "注释");
     (void)folio_font_set_size(s_font, 30);
-    epd_fill_rect((EpdRect){box.x + 24, box.y + 84, box.width - 48, 1}, RULE, fb());
+    folio_gfx_fill_rect(fb(), (EpdRect){box.x + 24, box.y + 84, box.width - 48, 1}, RULE);
     size_t first = (size_t)s_note_page * s_note_rows;
     int baseline = box.y + 132;
     for (size_t i = first; i < s_note_line_count && i < first + s_note_rows; ++i) {
@@ -760,14 +823,14 @@ static void draw_reader(void) {
 }
 static void refresh_reader_pagination(void) {
     if(s_view!=VIEW_READING || !s_reader || s_reader_cover || s_reader_notice ||
-       s_settings.footer_hidden || FOLIO_READER_FOOTER(&s_settings)==2)return;
+       s_settings.footer_hidden || FOLIO_READER_FOOTER(&s_settings)==2 ||
+       !folio_reader_pagination_pending(s_reader))return;
     // Leave the input loop free immediately after a gesture or display refresh.
     if(esp_timer_get_time()-s_last_activity < 750000)return;
     (void)folio_font_set_size(s_font,s_settings.font_size);
     uint32_t before=folio_reader_page_total(s_reader,s_settings.progress_chapter!=0);
     (void)folio_reader_paginate_step(s_reader,1);
-    if(!s_settings.footer_hidden && FOLIO_READER_FOOTER(&s_settings)!=2 &&
-        before!=folio_reader_page_total(s_reader,s_settings.progress_chapter!=0)) {
+    if(before!=folio_reader_page_total(s_reader,s_settings.progress_chapter!=0)) {
         int64_t activity=s_last_activity;draw_reader_footer();present_region(reader_footer_rect());s_last_activity=activity;
     }
 }
@@ -775,21 +838,26 @@ static void draw_tools(void) {
     bool wide=width()>height();
     int top=wide?202:480;
     draw_reader();
-    epd_fill_rect((EpdRect){0,top,width(),height()-top},PAPER,fb());
+    folio_gfx_fill_rect(fb(), (EpdRect){0,top,width(),height()-top}, PAPER);
     panel((EpdRect){32,top+8,width()-64,height()-top-24});
     const folio_catalog_metadata_t* metadata=folio_catalog_metadata(s_catalog,s_current_book);
     label(56,top+72,width()-264,38,INK,folio_reader_title(s_reader));
-    label(56,top+120,width()-264,26,MUTED,metadata&&metadata->author[0]?metadata->author:"作者未知");
+    char position[64];
+    snprintf(position,sizeof(position),"第 %lu 页  ·  %u%%",
+             (unsigned long)folio_reader_page_number(s_reader),folio_reader_percent(s_reader));
+    label(56,top+120,width()-264,26,MUTED,metadata && metadata->author[0] ? metadata->author : position);
     uint64_t seconds=metadata?metadata->reading_seconds:0;char duration[48];
-    if(seconds<3600)snprintf(duration,sizeof(duration),"%u分钟",(unsigned)(seconds/60));
-    else snprintf(duration,sizeof(duration),"%llu小时",(unsigned long long)(seconds/3600));
+    home_duration(seconds,duration,sizeof(duration));
     int duration_size=38;while(duration_size>24 && text_width(duration_size,duration)>184)duration_size-=2;
     right_label(width()-56,top+72,duration_size,INK,duration);
     right_label(width()-56,top+120,26,MUTED,"累计阅读");
-    const char* names[]={"目录","书签",folio_reader_is_bookmarked(s_reader)?"移除书签":"添加书签","同步进度","排版","字体"};
-    const folio_icon_t icons[]={FOLIO_ICON_LIST,FOLIO_ICON_BOOKMARK,FOLIO_ICON_BOOKMARK,FOLIO_ICON_REFRESH,FOLIO_ICON_TYPE,FOLIO_ICON_TYPE};
+    bool marked = folio_reader_is_bookmarked(s_reader);
+    const char* names[]={"目录","书签",marked?"移除书签":"添加书签","同步进度","排版","字体"};
+    const folio_icon_t icons[]={FOLIO_ICON_LIST,FOLIO_ICON_BOOKMARK,
+        marked ? FOLIO_ICON_BOOKMARK_REMOVE : FOLIO_ICON_BOOKMARK_ADD,
+        FOLIO_ICON_SYNC,FOLIO_ICON_SETTINGS,FOLIO_ICON_TYPE};
     for(unsigned i=0;i<6;++i) {
-        EpdRect r=tool_rect(i); panel(r);
+        EpdRect r=tool_rect(i); selected_panel(r,i==2 && marked);
         ui_text_run_t title; measure_ui_text(30,names[i],r.width-24,&title);
         int title_height=title.ink?title.bottom-title.top:30;
         int top=r.y+(r.height-44-16-title_height)/2;
@@ -799,7 +867,9 @@ static void draw_tools(void) {
     panel(tool_bottom(0)); panel(tool_bottom(1));
     icon_label(tool_bottom(0),FOLIO_ICON_BOOK,32,30,INK,"回到书架");
     icon_label(tool_bottom(1),FOLIO_ICON_REFRESH,32,30,INK,"刷新");
-    action(tool_bottom(2),"继续阅读",true);
+    EpdRect resume = tool_bottom(2);
+    folio_gfx_fill_round_rect(fb(), resume, UI_RADIUS, INK);
+    centered_on(resume, 32, PAPER, INK, "继续阅读");
 }
 static void draw_contents(bool bookmarks) {
     size_t count=bookmarks?folio_reader_bookmark_count(s_reader):folio_reader_chapter_count(s_reader);
@@ -815,16 +885,19 @@ static void draw_contents(bool bookmarks) {
         size_t i=s_list_page*list_rows()+row; if(i>=count)break;
         int y=LIST_TOP+(int)row*LIST_ROW;
         char chapter_label[192];
-        reader_chapter_label(i,34,488,chapter_label,sizeof(chapter_label));
+        if (!bookmarks) reader_chapter_label(i,34,488,chapter_label,sizeof(chapter_label));
         const char* title=bookmarks?folio_reader_bookmark_title(s_reader,i):chapter_label;
         bool current=!bookmarks && folio_reader_current_chapter(s_reader)==i;
         selected_panel((EpdRect){48,y,588,96},current);
         char ordinal[20]; snprintf(ordinal,sizeof(ordinal),"%02u",(unsigned)i+1);
         int center_y=y+(current?32:48);
-        label(64,baseline_for_center_y(24,ordinal,center_y),112,24,MUTED,ordinal);
+        centered_in((EpdRect){56,center_y-22,68,44},24,MUTED,ordinal);
         label(132,baseline_for_center_y(34,title,center_y),bookmarks?516:620,34,INK,title);
         if(current)label(132,baseline_for_center_y(22,"正在阅读",y+74),620,22,MUTED,"正在阅读");
-        if(bookmarks)icon((EpdRect){580,y+34,28,28},FOLIO_ICON_CLOSE,MUTED);
+        if (bookmarks) {
+            folio_gfx_fill_rect(fb(), (EpdRect){532,y+20,1,56}, RULE);
+            icon((EpdRect){572,y+32,32,32},FOLIO_ICON_CLOSE,MUTED);
+        }
     }
     if(!count) {
         icon((EpdRect){306,398,72,72},bookmarks?FOLIO_ICON_BOOKMARK:FOLIO_ICON_LIST,INK);
@@ -835,7 +908,7 @@ static void draw_contents(bool bookmarks) {
 }
 static void toggle_row(int y,const char* name,bool on) {
     label(72,baseline_for_center_y(30,name,y+48),332,30,INK,name);
-    action(toggle_rect(y,false),"关闭",!on); action(toggle_rect(y,true),"开启",on);
+    choice(toggle_rect(y,false),"关闭",!on); choice(toggle_rect(y,true),"开启",on);
 }
 static bool power_group(void) { return s_view==VIEW_HOME_SETTINGS || s_settings_tab==1; }
 static const unsigned reading_tabs[] = {0, 3, 2};
@@ -856,28 +929,36 @@ static EpdRect animation_choice(unsigned style) {
     return reading_choice(938 + 108 * (int)(style/3),style%3);
 }
 static void settings_tabs(void) {
-    if (!power_group()) {
-        const char* names[] = {"排版","翻页","阅读显示"};
-        for (unsigned i=0;i<3;++i)
-            action(reading_choice(216,i),names[i],s_settings_tab==reading_tabs[i]);
-        return;
+    const char* reading[] = {"排版","翻页","阅读显示"};
+    const char* power[] = {"外观","电源"};
+    bool display = power_group();
+    rule_at(48, 306, 588, RULE);
+    for (unsigned i = 0; i < (display ? 2u : 3u); ++i) {
+        EpdRect tab = display ? (EpdRect){48+(int)i*300,216,288,96} : reading_choice(216,i);
+        bool selected = display ? i == (unsigned)(s_view == VIEW_SETTINGS) : s_settings_tab == reading_tabs[i];
+        centered_in(tab, 32, selected ? INK : MUTED, display ? power[i] : reading[i]);
+        if (selected) folio_gfx_fill_round_rect(fb(),
+            (EpdRect){tab.x+tab.width/2-48,304,96,5}, 2, INK);
     }
-    const char* names[2]={"外观","电源"};
-    unsigned selected=s_view==VIEW_SETTINGS;
-    for(unsigned i=0;i<2;++i)action((EpdRect){48+(int)i*300,216,288,96},names[i],selected==i);
 }
 static void draw_settings(void) {
     page_header(s_settings_return==VIEW_SYSTEM?"设置":"阅读",power_group()?"显示与电源":"阅读与排版","调整会自动保存");
     settings_tabs();
     if(!s_settings_tab) {
         panel((EpdRect){48,328,588,160});
-        label(64,baseline_for_center_y(22,"字体与预览",346),540,22,MUTED,"字体与预览"); icon((EpdRect){592,332,28,28},FOLIO_ICON_CHEVRON_RIGHT,INK);
-        paragraph(72,422,612,s_settings.font_size,s_settings.font_size+s_settings.line_gap,1,INK,"慢慢读，读到字里行间。\n书页之间，自有天地。");
+        const char* face = folio_font_builtin_label(s_active_font);
+        label(72,baseline_for_center_y(22,"字体与预览",362),352,22,MUTED,"字体与预览");
+        right_label(562,370,22,MUTED,face ? face : "TF 卡字体");
+        icon((EpdRect){580,348,28,28},FOLIO_ICON_CHEVRON_RIGHT,INK);
+        const char* sample = "慢慢读，读到字里行间。";
+        if (text_width(s_settings.font_size,sample) > 540) sample = "慢慢读，慢慢想。";
+        int baseline = baseline_for_center_y(s_settings.font_size,sample,428);
+        label(72,baseline,612,s_settings.font_size,INK,sample);
         const char* names[]={"字号","行距","段距","页边距"};
         unsigned values[]={s_settings.font_size,s_settings.line_gap,s_settings.paragraph_gap,s_settings.margin};
-        const unsigned minimum[]={24,0,0,24}, maximum[]={56,24,32,80}, step[]={2,2,4,8};
+        const unsigned minimum[]={24,0,0,24}, maximum[]={FOLIO_READING_FONT_MAX,24,32,80}, step[]={2,2,4,8};
         for(int i=0;i<4;++i) {
-            int y=setting_step(i,-1).y; panel((EpdRect){48,y,588,96}); label(72,baseline_for_center_y(30,names[i],y+48),306,32,INK,names[i]);
+            int y=setting_step(i,-1).y; panel((EpdRect){48,y,588,96}); label(72,baseline_for_center_y(32,names[i],y+48),306,32,INK,names[i]);
             char value[24]; snprintf(value,sizeof(value),"%u",values[i]); centered_in((EpdRect){436,y,96,96},30,INK,value);
             icon((EpdRect){364,y+32,32,32},FOLIO_ICON_MINUS,values[i]>=minimum[i]+step[i]?INK:RULE);
             icon((EpdRect){572,y+32,32,32},FOLIO_ICON_PLUS,values[i]+step[i]<=maximum[i]?INK:RULE);
@@ -922,7 +1003,7 @@ static void draw_settings(void) {
         for (unsigned row = 0; row < 2; ++row) {
             label(48,turn_choice(row,0).y-24,636,30,INK,titles[row]);
             for (unsigned column = 0; column < 2; ++column)
-                action(turn_choice(row,column),options[row][column],selected[row]==column);
+                choice(turn_choice(row,column),options[row][column],selected[row]==column);
         }
         label(48,670,636,26,MUTED,"轻点屏幕中央打开菜单");
         toggle_row(702,"晃动翻页",s_settings.shake_next);
@@ -931,7 +1012,7 @@ static void draw_settings(void) {
         label(48,916,636,30,INK,"翻页动画");
         static const char* const styles[FOLIO_TURN_COUNT]={"普通","水波纹","斜掠","翻页阴影","百叶窗","折线翻页"};
         for(unsigned i=0;i<FOLIO_TURN_COUNT;++i)
-            action(animation_choice(i),styles[i],s_settings.page_animation==i);
+            choice(animation_choice(i),styles[i],s_settings.page_animation==i);
     } else {
         toggle_row(336,"底部状态",!s_settings.footer_hidden);
         const char* titles[]={"显示方式","计算范围"};
@@ -940,18 +1021,18 @@ static void draw_settings(void) {
             int y=448+(int)row*112;
             label(72,baseline_for_center_y(30,titles[row],y+48),332,30,INK,titles[row]);
             unsigned selected=row?s_settings.progress_chapter:(FOLIO_READER_FOOTER(&s_settings)==2);
-            for(unsigned i=0;i<2;++i)action(toggle_rect(y,i!=0),choices[row][i],selected==i);
+            for(unsigned i=0;i<2;++i)choice(toggle_rect(y,i!=0),choices[row][i],selected==i);
         }
         label(48,700,636,26,MUTED,"文字下划线");
         const char* lines[]={"关闭","直线","虚线"};
-        for(unsigned i=0;i<3;++i)action((EpdRect){48+(int)i*200,716,188,96},lines[i],s_settings.underline==i);
+        for(unsigned i=0;i<3;++i)choice((EpdRect){48+(int)i*200,716,188,96},lines[i],s_settings.underline==i);
         label(48,864,636,26,MUTED,"下划线深浅");
         const char* shades[]={"浅","中","深"};
-        for(unsigned i=0;i<3;++i)action((EpdRect){48+(int)i*200,880,188,96},shades[i],s_settings.underline_shade==i);
+        for(unsigned i=0;i<3;++i)choice((EpdRect){48+(int)i*200,880,188,96},shades[i],s_settings.underline_shade==i);
         label(48,1032,636,26,MUTED,"阅读方向");
         static const char* const directions[]={"正向","倒向","左横屏","右横屏"};
         for(unsigned i=0;i<FOLIO_READ_ORIENTATION_COUNT;i++)
-            action(orientation_choice(i),directions[i],s_settings.read_orientation==i);
+            choice(orientation_choice(i),directions[i],s_settings.read_orientation==i);
     }
 }
 static void draw_fonts(void) {
@@ -985,10 +1066,17 @@ static void draw_system(void) {
     page_header(NULL,"设置",NULL);
     const char* names[]={"阅读与排版","无线传书","微信读书","显示与电源","系统设置"};
     const folio_icon_t icons[]={FOLIO_ICON_TYPE,FOLIO_ICON_WIFI,FOLIO_ICON_BOOK,FOLIO_ICON_GRID,FOLIO_ICON_SETTINGS};
+    char layout[48], idle[48];
+    snprintf(layout,sizeof(layout),"字号 %u",s_settings.font_size);
+    snprintf(idle,sizeof(idle),"%u 分钟锁屏",s_settings.idle_minutes);
+    const char* detail[] = {layout,"手机 · 电脑","云书架",idle,esp_app_get_description()->version};
     for(unsigned i=0;i<5;++i) {
-        EpdRect row=system_row(i);panel(row);icon((EpdRect){72,row.y+32,32,32},icons[i],INK);
-        label(128,baseline_for_center_y(32,names[i],row.y+48),564,32,INK,names[i]);
-        icon((EpdRect){588,row.y+36,24,24},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+        EpdRect row=system_row(i);
+        if (i) rule_at(112,row.y-8,524,RULE);
+        icon((EpdRect){52,row.y+28,40,40},icons[i],INK);
+        label(116,baseline_for_center_y(34,names[i],row.y+48),362,34,INK,names[i]);
+        right_label(568,baseline_for_center_y(24,detail[i],row.y+48),24,MUTED,detail[i]);
+        icon((EpdRect){604,row.y+32,32,32},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
     }
     EpdRect lock={48,936,282,96},off={354,936,282,96};panel(lock);panel(off);
     icon_label(lock,FOLIO_ICON_LOCK,32,30,INK,"锁屏");icon_label(off,FOLIO_ICON_POWER,32,30,INK,"关机");
@@ -998,7 +1086,7 @@ static void draw_jump(void) {
     page_header("阅读","阅读进度",folio_reader_title(s_reader));
     panel((EpdRect){48,256,588,184});
     char value[32]; snprintf(value,sizeof(value),"%u%%",s_jump_percent); centered_in((EpdRect){72,256,540,184},72,INK,value);
-    rule_at(48,480,588,RULE); epd_fill_rect((EpdRect){48,478,(int)(588*s_jump_percent/100),4},INK,fb());
+    rule_at(48,480,588,RULE); folio_gfx_fill_rect(fb(), (EpdRect){48,478,(int)(588*s_jump_percent/100),4}, INK);
     int handle=48+(int)(588*s_jump_percent/100); folio_gfx_circle(fb(),handle,480,8,INK,3);
     label(48,534,200,24,MUTED,"0%"); centered(342,534,100,24,MUTED,"50%"); right_label(636,534,24,MUTED,"100%");
     const char* steps[]={"-10%","-1%","+1%","+10%"};
@@ -1066,6 +1154,15 @@ static bool draw_selected_wallpaper(EpdRect rect) {
     return folio_storage_wallpaper_load_legacy(path, sizeof(path)) &&
         folio_cover_draw_image(path, fb(), rect);
 }
+static bool draw_selected_overlay(void) {
+    uint8_t* pixels = NULL;
+    unsigned w = 0, h = 0;
+    if (!folio_storage_overlay_cache_load(&pixels, &w, &h)) return false;
+    bool drawn = !folio_power_shutdown_pending() &&
+        folio_gfx_blend_overlay(fb(), pixels, w, h, epd_get_rotation());
+    free(pixels);
+    return drawn;
+}
 static bool draw_lock(bool shutdown) {
     unsigned style=shutdown?FOLIO_OFF_STYLE(&s_settings):FOLIO_LOCK_STYLE(&s_settings);
     epd_set_rotation(style==1?reading_rotation():EPD_ROT_INVERTED_PORTRAIT);
@@ -1082,8 +1179,10 @@ static bool draw_lock(bool shutdown) {
             snprintf(book.title,sizeof(book.title),"%s",title);
             folio_reader_options_t options=reader_options();
             folio_reader_t* preview=folio_reader_open_with_options(&book,s_font,&options);
-            if(preview){draw_reader_body(preview,path);folio_reader_close(preview);body_drawn=true;}
+            if(preview){draw_reader_body(preview,path);folio_reader_discard(preview);body_drawn=true;}
         }
+        // A custom design owns the whole canvas. Don't paint a badge over it.
+        if (!shutdown && draw_selected_overlay()) return true;
     }
     if(!body_drawn)epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
     if(body_drawn){}
@@ -1091,7 +1190,7 @@ static bool draw_lock(bool shutdown) {
     else if(shutdown && style==2 && draw_selected_wallpaper((EpdRect){0,0,width(),height()}))return true;
     else if(!shutdown && style==2)draw_lock_time();
     else draw_off_default();
-    EpdRect badge={48,height()-112,width()-96,80};epd_fill_rect(badge,PAPER,fb());panel(badge);
+    EpdRect badge={48,height()-112,width()-96,80};folio_gfx_fill_rect(fb(), badge, PAPER);panel(badge);
     icon((EpdRect){72,height()-88,32,32},shutdown?FOLIO_ICON_POWER:FOLIO_ICON_LOCK,INK);
     label(124,height()-62,290,28,INK,shutdown?"已关机":"已锁屏");
     right_label(width()-72,height()-62,24,MUTED,shutdown?"按电源键开机":"按电源键继续阅读");
@@ -1105,7 +1204,9 @@ static void refresh_lock_preview(void) {
     draw_lock(false);present(false);s_last_activity=idle;
 }
 static void draw_wallpapers(void) {
-    page_header("个性化","关机壁纸","PNG / JPG · 最大 32 MiB");
+    if (s_overlay_picker)
+        page_header("显示与电源","透明书封","选择透明 PNG，锁屏时叠在阅读正文上");
+    else page_header("个性化","关机壁纸","PNG / JPG · 最大 32 MiB");
     for(size_t i=0;i<s_wallpaper_count;++i){
         EpdRect r={48,LIST_TOP+(int)i*LIST_ROW,588,96};
         bool selected=!strcmp(s_wallpaper_path,s_file_entries[i].path);
@@ -1118,7 +1219,13 @@ static void draw_wallpapers(void) {
         label(72,baseline_for_center_y(20,detail,r.y+72),504,20,MUTED,detail);
         if(selected)icon((EpdRect){588,r.y+34,28,28},FOLIO_ICON_CHECK,INK);
     }
-    if(!s_wallpaper_count){
+    if (s_overlay_picker && !s_wallpaper_count) {
+        icon((EpdRect){306,380,72,72},FOLIO_ICON_BOOK,INK);
+        centered_in((EpdRect){64,504,556,76},36,INK,"添加一张透明书封");
+        centered_in((EpdRect){64,608,556,56},26,MUTED,"将透明 PNG 上传到 picture 目录");
+        centered_in((EpdRect){64,676,556,56},24,MUTED,"建议尺寸 684 × 1216 · 最大 32 MiB");
+        centered_in((EpdRect){64,766,556,56},24,MUTED,"未选择书封时保留阅读正文");
+    } else if(!s_wallpaper_count){
         icon((EpdRect){306,380,72,72},FOLIO_ICON_GRID,INK);
         centered_in((EpdRect){64,504,556,76},36,INK,"放入一张喜欢的图片");
         centered_in((EpdRect){64,608,556,56},26,MUTED,"支持无线传书 · 上传到 picture");
@@ -1126,6 +1233,8 @@ static void draw_wallpapers(void) {
         centered_in((EpdRect){64,736,556,48},24,MUTED,"最长边 8192 · 选择时自动适配屏幕");
         centered_in((EpdRect){64,824,556,56},24,MUTED,"未选择图片时使用 Folio 默认画面");
     }
+    if (s_overlay_picker && s_wallpaper_path[0])
+        action((EpdRect){48,996,588,76},"取消书封，保留正文",false);
     pager(s_wallpaper_page,s_wallpaper_total,7);
 }
 #include "folio_manage_ui.inc"
@@ -1151,12 +1260,17 @@ static void show_view(view_t view,bool full) {
        !folio_weread_stop()){
         s_wr_leaving=true;s_wr_target=view;return;
     }
-    if(s_view==VIEW_TRANSFER && view!=VIEW_TRANSFER && !stop_transfer())return;
+    if (s_view == VIEW_TRANSFER && view != VIEW_TRANSFER && !stop_transfer()) {
+        defer_transfer_exit(view);
+        return;
+    }
+    if (view != VIEW_TRANSFER) s_transfer_exit_retry = 0;
     if(view==VIEW_TRANSFER || view==VIEW_WEREAD || view==VIEW_FILES || view==VIEW_FILE_ACTION ||
        view==VIEW_STORAGE || view==VIEW_UPDATE)s_library_fresh=false;
     activity_track(false,false);
     if(!s_reader && (view==VIEW_READING || view==VIEW_TOOLS || view==VIEW_TOC || view==VIEW_BOOKMARKS || view==VIEW_JUMP || view==VIEW_BOOKMARK_DELETE)) view=VIEW_LIBRARY;
-    if(view==VIEW_OFF_CONFIRM && s_view!=VIEW_OFF_CONFIRM)s_power_return=s_view;
+    if (view == VIEW_OFF_CONFIRM && s_view != VIEW_OFF_CONFIRM)
+        s_power_return = s_view == VIEW_TRANSFER ? VIEW_SYSTEM : s_view;
     if((s_view==VIEW_TOC || s_view==VIEW_JUMP || s_view==VIEW_BOOKMARKS) && view==VIEW_READING)s_reader_cover=false;
     bool paging=view==VIEW_LIBRARY && s_view==VIEW_LIBRARY && !full;
     if(view!=VIEW_LIBRARY && s_shelf_touch.touched) {
@@ -1167,7 +1281,15 @@ static void show_view(view_t view,bool full) {
     s_view=view;
     epd_set_rotation(view==VIEW_READING || view==VIEW_TOOLS ? reading_rotation() : EPD_ROT_INVERTED_PORTRAIT);
     s_rail_clock_visible=false;
-    if(!s_font && view==VIEW_OFF_CONFIRM) {
+    if (view == VIEW_TRANSFER && s_transfer_exit_retry) {
+        memset(&s_transfer_status, 0, sizeof(s_transfer_status));
+        epd_hl_set_all_white(&s_hw.hl);
+        icon((EpdRect){310,440,64,64},FOLIO_ICON_WIFI,INK);
+        if (s_font) {
+            centered(342,596,588,38,INK,"正在关闭无线传书");
+            centered(342,662,588,26,MUTED,"请稍候，不要拔卡");
+        } else ascii_centered_in((EpdRect){48,540,588,96},3,"STOPPING WI-FI TRANSFER");
+    } else if(!s_font && view==VIEW_OFF_CONFIRM) {
         epd_hl_set_all_white(&s_hw.hl); folio_gfx_text(fb(),48,156,3,"POWER OFF?",INK);
         folio_gfx_text(fb(),48,268,2,"PRESS POWER TO START AGAIN",INK);
         panel((EpdRect){48,984,588,96}); ascii_centered_in((EpdRect){48,984,588,96},2,"CANCEL");
