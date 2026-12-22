@@ -613,8 +613,12 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
     }
     return true;
 }
+static const char* mock_epub_author = "";
 bool folio_epub_metadata(const char* path,char* title,size_t title_cap,char* author,size_t author_cap,char* error,size_t error_cap) {
-    (void)path;if(title_cap)*title='\0';if(author_cap)*author='\0';if(error_cap)*error='\0';return true;
+    if (title_cap) *title = '\0';
+    if (author_cap) snprintf(author, author_cap, "%s", strstr(path, "一页微光.epub") ? mock_epub_author : "");
+    if (error_cap) *error = '\0';
+    return true;
 }
 void folio_epub_free(folio_epub_t* epub) { free(epub->notes); free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
 bool folio_epub_note_text(const char* path, const char* key, char* out, size_t cap) {
@@ -1153,7 +1157,8 @@ static void test_heatmap_calendar(const char* directory) {
             // Rounded corners retain the original background; even zero-reading
             // days must be painted, so skipped future slots cannot pass above.
             assert(screen[cell.y * SCREEN_W + cell.x] == 0x55);
-            assert(screen[cell.y * SCREEN_W + cell.x + cell.width/2] == (index == 27 ? 0 : seconds ? shade : (RULE>>4)*17));
+            assert(screen[cell.y * SCREEN_W + cell.x + cell.width/2] == (seconds ? shade : (RULE>>4)*17));
+            assert(screen[(cell.y+1) * SCREEN_W + cell.x + cell.width/2] == shade);
             for (unsigned previous = 0; previous < index; ++previous) {
                 EpdRect other = home_heat_cell(previous);
                 assert(cell.x >= other.x + other.width || other.x >= cell.x + cell.width ||
@@ -1617,16 +1622,47 @@ static void test_lock_overlay(const char* directory) {
     uint8_t* locked=malloc(sizeof(screen));assert(off && body && locked);
     memcpy(off,screen,sizeof(screen));
     handle_tap(342,900);tap_rect(back_rect());
+    handle_tap(142,620);
+    assert(FOLIO_LOCK_STYLE(&s_settings) == 0 && !draw_lock(false));
+    memcpy(locked, screen, sizeof(screen));
+    for (unsigned mode = 0; mode < FOLIO_READ_ORIENTATION_COUNT; ++mode) {
+        s_settings.read_orientation = mode;
+        assert(!draw_lock(false) && !memcmp(locked, screen, sizeof(screen)));
+    }
+    s_settings.read_orientation = saved.read_orientation;
     handle_tap(342,620);
     assert(FOLIO_LOCK_STYLE(&s_settings)==1 && FOLIO_OFF_STYLE(&s_settings)==2);
+    // This area is transparent and stays clear of the lock badge on every axis.
+    EpdRect page = {120, 120, SCREEN_W - 240, 860};
+    uint32_t page_hash[FOLIO_READ_ORIENTATION_COUNT];
+    for (unsigned mode = 0; mode < FOLIO_READ_ORIENTATION_COUNT; ++mode) {
+        s_settings.read_orientation = mode;
+        assert(!draw_lock(false));
+        page_hash[mode] = screen_hash(page);
+    }
+    assert(page_hash[FOLIO_READ_LEFT] != page_hash[FOLIO_READ_UPRIGHT]);
+    s_settings.read_orientation = saved.read_orientation;
     assert(!draw_lock(false));memcpy(body,screen,sizeof(screen));
     save_pgm(directory,"overlay-body");
     show_view(VIEW_HOME_SETTINGS,true);save_pgm(directory,"overlay-settings");
     handle_tap(188,910);
     assert(s_view==VIEW_WALLPAPERS && s_overlay_picker && s_wallpaper_count==2 && !*s_wallpaper_path);
+    // Selecting a portrait PNG while reading sideways must keep its full canvas.
+    s_settings.read_orientation = FOLIO_READ_LEFT;
     tap_wallpaper_path(path);
     assert(s_view==VIEW_LOCK_PREVIEW && !s_lock_preview_off && s_lock_preview_return==VIEW_WALLPAPERS);
     assert(FOLIO_LOCK_STYLE(&persisted_settings)==1 && FOLIO_OFF_STYLE(&persisted_settings)==2);
+    assert(!screen[20*SCREEN_W+610] && screen[61*SCREEN_W+610]==255);
+    save_pgm(directory, "overlay-preview-left");
+    for (unsigned mode = 0; mode < FOLIO_READ_ORIENTATION_COUNT; ++mode) {
+        s_settings.read_orientation = mode;
+        assert(draw_lock(false));
+        assert(!screen[20*SCREEN_W+610] && screen[61*SCREEN_W+610]==255);
+        assert(screen_hash(page) == page_hash[mode]);
+        assert(s_settings.read_orientation == mode);
+    }
+    s_settings.read_orientation = saved.read_orientation;
+    assert(draw_lock(false));
     memcpy(locked,screen,sizeof(screen));save_pgm(directory,"overlay-preview");
     assert(!memcmp(body+120*SCREEN_W,screen+120*SCREEN_W,860*SCREEN_W));
     assert(!screen[20*SCREEN_W+610] && screen[61*SCREEN_W+610]==255);
@@ -1851,6 +1887,31 @@ static void test_auto_shutdown_settings(const char* directory) {
     puts("Auto shutdown UI: every duration, disabled hit guards, preserved selection and save rollback passed");
 }
 
+static void test_recent_authors(const char* directory) {
+    const char* path = folio_activity_recent(s_activity, 0)->path;
+    EpdRect row = home_recent_rect(0);
+    EpdRect detail = {152, row.y + 50, 370, 32};
+    EpdRect percent = {536, row.y + 24, 76, 48};
+    draw_home();
+    uint32_t fallback = screen_hash(detail), progress = screen_hash(percent);
+    assert(!strcmp(home_recent_byline(path, book_format(path)), "EPUB"));
+    const char* authors[] = {" \t　", "　页间", "一位名字很长很长的作者和一位名字也很长的合著者"};
+    for (unsigned i = 0; i < 3; ++i) {
+        mock_epub_author = authors[i];
+        assert(folio_catalog_sync(s_catalog, s_books, s_book_count, mock_utc, true));
+        draw_home();
+        assert((screen_hash(detail) == fallback) == (i == 0));
+        assert(screen_hash(percent) == progress);
+        if (i == 1) {
+            assert(!strcmp(home_recent_byline(path, book_format(path)), "页间"));
+            save_pgm(directory, "home-recent-author");
+        }
+        if (i == 2) save_pgm(directory, "home-recent-long-author");
+    }
+    mock_epub_author = "";
+    assert(folio_catalog_sync(s_catalog, s_books, s_book_count, mock_utc, true));
+}
+
 static void test_home(const char* directory, const char* font_path) {
     snprintf(s_settings.font_path, sizeof(s_settings.font_path), "%s", font_path);
     load_card(false, true);
@@ -1879,6 +1940,7 @@ static void test_home(const char* directory, const char* font_path) {
     save_pgm(directory, "38-home-migrated-session");
 
     fixture_activity();
+    test_recent_authors(directory);
     test_heatmap_calendar(directory);
     assert(folio_cover_draw(s_books[0].path, screen, (EpdRect){48,176,196,280}));
     assert(folio_cover_draw(s_books[1].path, screen, (EpdRect){280,176,112,168}));
@@ -2595,6 +2657,12 @@ static void test_setup(const char* directory) {
     assert(s_wifi_secured);
     save_pgm(directory,"84-wifi-forgotten");go_back();go_back();
     s_settings=saved;mock_utc=saved_utc;show_view(VIEW_SYSTEM,true);
+    for (unsigned i = 0; i < 5; ++i) {
+        EpdRect row = system_row(i);
+        assert(screen[row.y * SCREEN_W + 342] == (UI_BORDER >> 4) * 17);
+        assert(screen[(row.y + 48) * SCREEN_W + row.x] == (UI_BORDER >> 4) * 17);
+        assert(screen[(row.y - 8) * SCREEN_W + 342] == 255);
+    }
     save_pgm(directory,"77-settings-system");
 }
 static void test_keyboard(void) {
@@ -3119,6 +3187,11 @@ int main(int argc, char** argv) {
     handle_tap(150,550);assert(s_view==VIEW_READING);
     advance_clock(12);activity_track(true,true);open_tools();
     assert(timed_book->reading_seconds>timed_before);
+    for (unsigned i = 0; i < 3; ++i) {
+        EpdRect button = tool_bottom(i);
+        assert(screen[(button.y + 12) * SCREEN_W + button.x + 16] == 255);
+        assert(screen[button.y * SCREEN_W + button.x + 16] != 255);
+    }
     save_pgm(argv[2], "04-reading-menu");
     tap_rect(tool_rect(2)); assert(s_view == VIEW_TOOLS && folio_reader_is_bookmarked(s_reader));
     save_pgm(argv[2], "reading-menu-marked");

@@ -34,6 +34,8 @@
 .github/release-notes/1.1.5.ota.md
 .github/release-notes/1.2.0.md
 .github/release-notes/1.2.0.ota.md
+.github/release-notes/1.2.1.md
+.github/release-notes/1.2.1.ota.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release

@@ -92,13 +92,16 @@ void folio_gfx_outline(uint8_t* fb, EpdRect rect, uint8_t color) {
 
 bool folio_gfx_blend_overlay(uint8_t* fb, const uint8_t* pixels, unsigned sw, unsigned sh,
                              enum EpdRotation rotation) {
-    int w = epd_rotated_display_width(), h = epd_rotated_display_height();
+    // Canvas dimensions follow the overlay transform, independent of the page.
+    bool portrait = rotation == EPD_ROT_PORTRAIT || rotation == EPD_ROT_INVERTED_PORTRAIT;
+    int w = portrait ? epd_height() : epd_width();
+    int h = portrait ? epd_width() : epd_height();
     if (!fb || !pixels || w <= 0 || h <= 0 || (unsigned)rotation > EPD_ROT_INVERTED_PORTRAIT)
         return false;
     bool resized = sw != (unsigned)w || sh != (unsigned)h;
     if (resized && (sw != (unsigned)h || sh != (unsigned)w)) return false;
 
-    // After an orientation change, keep the whole design centered and upright.
+    // Older caches may have been prepared on a landscape canvas.
     int dw = w, dh = h;
     if (resized) {
         if (w > h) dw = (int)(sw * h / sh);

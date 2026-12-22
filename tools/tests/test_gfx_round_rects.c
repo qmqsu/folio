@@ -86,6 +86,16 @@ static void check_overlay(int w, int h) {
         epd_draw_pixel(x+(w-dw)/2,y+(h-dh)/2,0,expected);
     assert(folio_gfx_blend_overlay(screen,overlay,h,w,rotation));
     assert(!memcmp(screen, expected, sizeof(screen)));
+
+    // The lock artwork uses the same glass coordinates for every page rotation.
+    memset(overlay, 0, sizeof(overlay));
+    overlay[20 * WIDTH + 610] = 0x0f;
+    overlay[21 * WIDTH + 610] = 0x6f;
+    memset(screen, 0xff, sizeof(screen));
+    memcpy(expected, screen, sizeof(screen));
+    expected[((WIDTH - 1 - 610) * HEIGHT + 20) / 2] = 0x60;
+    assert(folio_gfx_blend_overlay(screen, overlay, WIDTH, HEIGHT, EPD_ROT_INVERTED_PORTRAIT));
+    assert(!memcmp(screen, expected, sizeof(screen)));
 }
 
 int main(void) {

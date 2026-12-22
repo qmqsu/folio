@@ -1140,9 +1140,7 @@ static void select_wallpaper(const char* path) {
     bool saved = false;
     if (folio_storage_validate_parent(path, error, sizeof(error))) {
         if (s_overlay_picker) {
-            bool wide = s_settings.read_orientation == FOLIO_READ_LEFT ||
-                        s_settings.read_orientation == FOLIO_READ_RIGHT;
-            saved = folio_wallpaper_decode_overlay(path, wide ? 1216 : 684, wide ? 684 : 1216,
+            saved = folio_wallpaper_decode_overlay(path, epd_height(), epd_width(),
                                                   &image, error, sizeof(error)) &&
                 folio_storage_overlay_save_prepared(path, image.pixels, image.width, image.height,
                                                    error, sizeof(error));

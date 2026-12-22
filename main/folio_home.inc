@@ -72,8 +72,7 @@ static void home_heatmap(int32_t today) {
         uint8_t shade=!seconds?PAPER:seconds<15*60?0xB0:seconds<30*60?0x60:INK;
         EpdRect cell=home_heat_cell(i);
         folio_gfx_fill_round_rect(fb(),cell,4,shade);
-        if (i == 27) folio_gfx_round_rect(fb(),cell,4,INK,3);
-        else if(!seconds)folio_gfx_round_rect(fb(),cell,4,RULE,1);
+        if(!seconds)folio_gfx_round_rect(fb(),cell,4,RULE,1);
     }
 }
 
@@ -131,6 +130,17 @@ static void home_continue(bool available) {
     }
 }
 
+static const char* home_recent_byline(const char* path, const char* format) {
+    const folio_catalog_metadata_t* metadata = folio_catalog_metadata(s_catalog, path);
+    const char* author = metadata ? metadata->author : "";
+    while (*author) {
+        const char* start = author;
+        uint32_t cp = folio_utf8_next(&author);
+        if (cp > ' ' && cp != 0xa0 && cp != 0x3000) return start;
+    }
+    return format;
+}
+
 static void home_recents(bool first_available) {
     size_t count=folio_activity_recent_count(s_activity);
     if(count>FOLIO_RECENT_LIMIT) count=FOLIO_RECENT_LIMIT;
@@ -149,16 +159,25 @@ static void home_recents(bool first_available) {
         const char* format = book_format(book->path);
         if (!drawn) cover_placeholder(thumb,book->title,format,true);
         label(152,baseline_for_center_y(32,book->title,card.y+30),520,32,available?INK:MUTED,book->title);
-        char progress[64];
-        if(!available)snprintf(progress,sizeof(progress),"文件缺失 · 记录保留");
-        else if(book->page)snprintf(progress,sizeof(progress),"%s  ·  第 %lu 页",format,
-                                   (unsigned long)book->page);
-        else snprintf(progress,sizeof(progress),"%s",format);
-        label(152,baseline_for_center_y(24,progress,card.y+66),560,24,MUTED,progress);
+        const char* detail = available ? home_recent_byline(book->path, format) : "文件缺失 · 记录保留";
+        int baseline;
+        int detail_right = 560;
         if (available && book->page) {
+            char progress[32];
             snprintf(progress,sizeof(progress),"%lu%%",(unsigned long)book->percent);
             right_label(612,baseline_for_center_y(26,progress,card.y+48),26,MUTED,progress);
-        } else icon((EpdRect){584,card.y+34,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+            // Keep both progress fields visible even when the author needs an ellipsis.
+            snprintf(progress,sizeof(progress),"  ·  第 %lu 页",(unsigned long)book->page);
+            int page_x = 152 + text_width(24, detail);
+            detail_right = 520 - text_width(24, progress);
+            if (page_x > detail_right) page_x = detail_right;
+            baseline = baseline_for_center_y(24, progress, card.y+66);
+            label(page_x,baseline,520,24,MUTED,progress);
+        } else {
+            icon((EpdRect){584,card.y+34,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+            baseline = baseline_for_center_y(24, detail, card.y+66);
+        }
+        label(152,baseline,detail_right,24,MUTED,detail);
         if(i+1<count)rule_at(152,card.y+98,460,RULE);
     }
     if(!count) {

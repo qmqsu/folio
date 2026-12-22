@@ -867,9 +867,7 @@ static void draw_tools(void) {
     panel(tool_bottom(0)); panel(tool_bottom(1));
     icon_label(tool_bottom(0),FOLIO_ICON_BOOK,32,30,INK,"回到书架");
     icon_label(tool_bottom(1),FOLIO_ICON_REFRESH,32,30,INK,"刷新");
-    EpdRect resume = tool_bottom(2);
-    folio_gfx_fill_round_rect(fb(), resume, UI_RADIUS, INK);
-    centered_on(resume, 32, PAPER, INK, "继续阅读");
+    action(tool_bottom(2),"继续阅读",true);
 }
 static void draw_contents(bool bookmarks) {
     size_t count=bookmarks?folio_reader_bookmark_count(s_reader):folio_reader_chapter_count(s_reader);
@@ -1072,11 +1070,11 @@ static void draw_system(void) {
     const char* detail[] = {layout,"手机 · 电脑","云书架",idle,esp_app_get_description()->version};
     for(unsigned i=0;i<5;++i) {
         EpdRect row=system_row(i);
-        if (i) rule_at(112,row.y-8,524,RULE);
-        icon((EpdRect){52,row.y+28,40,40},icons[i],INK);
-        label(116,baseline_for_center_y(34,names[i],row.y+48),362,34,INK,names[i]);
-        right_label(568,baseline_for_center_y(24,detail[i],row.y+48),24,MUTED,detail[i]);
-        icon((EpdRect){604,row.y+32,32,32},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+        panel(row);
+        icon((EpdRect){72,row.y+32,32,32},icons[i],INK);
+        label(128,baseline_for_center_y(32,names[i],row.y+48),362,32,INK,names[i]);
+        right_label(564,baseline_for_center_y(24,detail[i],row.y+48),24,MUTED,detail[i]);
+        icon((EpdRect){588,row.y+36,24,24},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
     }
     EpdRect lock={48,936,282,96},off={354,936,282,96};panel(lock);panel(off);
     icon_label(lock,FOLIO_ICON_LOCK,32,30,INK,"锁屏");icon_label(off,FOLIO_ICON_POWER,32,30,INK,"关机");
@@ -1158,8 +1156,9 @@ static bool draw_selected_overlay(void) {
     uint8_t* pixels = NULL;
     unsigned w = 0, h = 0;
     if (!folio_storage_overlay_cache_load(&pixels, &w, &h)) return false;
+    // The page keeps its reading direction. The cover stays upright on the glass.
     bool drawn = !folio_power_shutdown_pending() &&
-        folio_gfx_blend_overlay(fb(), pixels, w, h, epd_get_rotation());
+        folio_gfx_blend_overlay(fb(), pixels, w, h, EPD_ROT_INVERTED_PORTRAIT);
     free(pixels);
     return drawn;
 }
