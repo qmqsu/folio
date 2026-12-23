@@ -47,7 +47,7 @@ static void upload(const char* root,const char* source,const char* name,bool exp
         FILE* original=fopen(source,"rb"),*saved=fopen(target,"rb");assert(original && saved);
         int a,b;do{a=fgetc(original);b=fgetc(saved);assert(a==b);}while(a!=EOF);
         assert(!ferror(original) && !ferror(saved));fclose(original);fclose(saved);
-        assert(folio_transfer_saved_only(target,kind)==(folio_upload_saved_only(kind) || !strncmp(name,"utf16",5) || !strncmp(name,"utf32",5)));
+        assert(folio_transfer_saved_only(target,kind)==(folio_upload_saved_only(kind) || !strcmp(name,"encrypted.mobi") || !strncmp(name,"utf16",5) || !strncmp(name,"utf32",5)));
     }
     char cache[512];snprintf(cache,sizeof(cache),"%s/.folio/cache",root);DIR* dir=opendir(cache);
     if(dir){struct dirent* e;while((e=readdir(dir)))assert(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."));closedir(dir);}
@@ -67,7 +67,7 @@ int main(int argc,char** argv){
         {"large-pixels.png","large-pixels.png",true},{"large-bytes.png","large-bytes.png",true},{"depth16.png","depth16.png",true},{"interlaced.png","interlaced.png",true},
         {"large.jpg","large.jpg",true},{"bad-crc.png","bad-crc.png",false},{"no-eoi.jpg","no-eoi.jpg",false},
         {"good.pdf","Document.PDF",true},{"bad.pdf","bad.pdf",false},{"binary.txt","fake.pdf",false},
-        {"good.mobi","Book.MOBI",true},{"good.mobi","Book.AZW3",true},{"bad.mobi","bad.mobi",false},{"binary.txt","fake.azw3",false},
+        {"good.mobi","Book.MOBI",true},{"encrypted.mobi","encrypted.mobi",true},{"good.mobi","Book.AZW3",true},{"bad.mobi","bad.mobi",false},{"binary.txt","fake.azw3",false},
         {"good.gif","Image.GIF",true},{"bad.gif","bad.gif",false},{"good.bmp","Image.BMP",true},
         {"good.webp","Image.WebP",true},{"good.heic","Image.HEIC",true},{"good.heic","Image.HEIF",true},{"bad.heic","bad.heic",false},
         {"binary.txt","fake.gif",false},{"binary.txt","fake.bmp",false},{"binary.txt","fake.webp",false},{"binary.txt","fake.heif",false},

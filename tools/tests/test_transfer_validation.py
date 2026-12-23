@@ -37,8 +37,16 @@ def main():
         # Structural fixtures only; not a HEVC decode/readability claim.
         data['good.heic']=box(b'ftyp',b'heic\0\0\0\0mif1heic')+box(b'meta',b'\0\0\0\0'+box(b'free',b'\0'))+box(b'mdat',b'\x01\x02')
         data['bad.heic']=data['good.heic'][:-1]
-        mobi=bytearray(86+16+232);mobi[:4]=b'Book';mobi[60:68]=b'BOOKMOBI';mobi[76:78]=struct.pack('>H',1);mobi[78:82]=struct.pack('>I',86)
-        mobi[86:88]=b'\0\x01';mobi[102:106]=b'MOBI';mobi[106:110]=struct.pack('>I',232);data['good.mobi']=bytes(mobi)
+        text = b'<p>Read me.</p>'
+        mobi = bytearray(94 + 16 + 232)
+        mobi[60:68] = b'BOOKMOBI'
+        struct.pack_into('>HI', mobi, 76, 2, 94)
+        struct.pack_into('>I', mobi, 86, len(mobi))
+        struct.pack_into('>HHIHH', mobi, 94, 1, 0, len(text), 1, 4096)
+        struct.pack_into('>4sIIIII', mobi, 110, b'MOBI', 232, 2, 65001, 123, 6)
+        data['good.mobi'] = bytes(mobi) + text
+        struct.pack_into('>H', mobi, 94 + 12, 1)
+        data['encrypted.mobi'] = bytes(mobi) + text
         data['bad.mobi']=data['good.mobi'][:105]
         for name,content in data.items():(fixtures/name).write_bytes(content)
         with zipfile.ZipFile(fixtures/'good.epub','w',compression=zipfile.ZIP_DEFLATED) as z:
@@ -63,7 +71,7 @@ def main():
         toolchain=Path('/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin');sdk=Path('/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk')
         compiler=os.environ.get('CC',str(toolchain/'clang') if (toolchain/'clang').exists() else 'cc')
         flags=['-isysroot',str(sdk),'-B'+str(toolchain)] if sdk.exists() else []
-        sources=['tools/tests/test_transfer_validation.c','main/net/folio_upload.c','main/net/folio_transfer_validate.c','main/folio_update.c']+['main/book/'+f for f in ['folio_font.c','folio_text.c','folio_gbk_table.c','folio_epub.c','folio_zip.c','folio_xml.c','folio_cover.c','folio_jpeg.c']]
+        sources=['tools/tests/test_transfer_validation.c','main/net/folio_upload.c','main/net/folio_transfer_validate.c','main/folio_update.c']+['main/book/'+f for f in ['folio_font.c','folio_text.c','folio_gbk_table.c','folio_epub.c', 'folio_mobi.c','folio_zip.c','folio_xml.c','folio_cover.c','folio_jpeg.c']]
         cmd=[compiler,'-std=c11','-D_POSIX_C_SOURCE=200809L','-DFOLIO_EPUB_HOST_TEST',f'-DFOLIO_SD_ROOT="{card}"','-Wall','-Wextra','-Werror','-g','-O1','-fno-omit-frame-pointer','-fsanitize=address,undefined','-fno-sanitize-recover=all',*flags,'-Itools/tests/cover_stubs','-Itools/tests/epub_integration_stubs','-Itools/tests/update_stubs','-Itools/tests/ui_stubs','-Imain','-Imain/book','-Imain/net',*sources,'-lz','-lm','-o',str(folder/'test')]
         subprocess.run(cmd,cwd=ROOT,check=True);subprocess.run([str(folder/'test'),str(card),str(fixtures)],cwd=ROOT,check=True,timeout=60)
 if __name__=='__main__':main()

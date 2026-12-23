@@ -414,7 +414,7 @@ static folio_storage_category_t category(const char* path) {
     // Publication pointers are books and derived indexes are caches. Time
     // ledgers (.wrt.*), settings and history remain non-rebuildable "other".
     if(!strcmp(relative,"/.folio/catalog.a") || !strcmp(relative,"/.folio/catalog.b"))return FOLIO_STORAGE_CACHE;
-    if (suffix(path, ".pdf") || suffix(path, ".epub") || suffix(path, ".txt") || suffix(path,".wrb")) return FOLIO_STORAGE_BOOK;
+    if (suffix(path, ".pdf") || suffix(path, ".epub") || suffix(path, ".mobi") || suffix(path, ".txt") || suffix(path,".wrb")) return FOLIO_STORAGE_BOOK;
     if (suffix(path, ".ttf") || suffix(path, ".otf") || suffix(path, ".ttc")) return FOLIO_STORAGE_FONT;
     return FOLIO_STORAGE_OTHER;
 }
@@ -473,7 +473,7 @@ static bool filter_book_covers(inventory_t* inventory, size_t* available, char* 
         const record_t* r=&inventory->records[i];
         const char* ext=strrchr(strrchr(r->path,'/')+1,'.');
         if(!r->directory && ext && (!strcasecmp(ext,".pdf") || !strcasecmp(ext,".txt") ||
-           !strcasecmp(ext,".epub") || !strcasecmp(ext,".wrb")))
+           !strcasecmp(ext,".epub") || !strcasecmp(ext,".mobi") || !strcasecmp(ext,".wrb")))
             books[count++]=(file_stem_t){r->path,(size_t)(ext-r->path)};
     }
     qsort(books,count,sizeof(*books),stem_order);

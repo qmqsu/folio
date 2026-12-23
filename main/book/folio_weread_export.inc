@@ -631,7 +631,7 @@ bool folio_weread_cache_public_path(const char *path, char *out, size_t cap) {
     if (okay) okay = cache_lstat(target, &st) == 0 && ordinary_file(&st);
     if (okay) okay = folio_wr_index_save(target, m->book_id);
     if (okay) copy_text(out, cap, target);
-    free(m);
+    manifest_free(m);
     folio_storage_unlock();
     return okay;
 }
@@ -783,7 +783,7 @@ done:
             if (cache_lstat(legacy, &old) == 0 && ordinary_file(&old)) (void)unlink(legacy);
         }
     }
-    free(m);
+    manifest_free(m);
     folio_storage_unlock();
     if (!okay && error && cap && !*error)
         fail(error, cap, "EPUB 未完成，已下载章节仍保留，请重试。");
@@ -809,7 +809,7 @@ void folio_weread_cache_migrate(void) {
             if (m && wr_epub_name(m, final) && writable_path(final) && cache_lstat(final, &st) &&
                 errno == ENOENT)
                 (void)rename(backup, final);
-            free(m);
+            manifest_free(m);
         }
         closedir(pending);
     }

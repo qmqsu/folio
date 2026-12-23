@@ -801,9 +801,84 @@ static void test_chapter_display_context(void) {
     }
     folio_epub_free(&reader->epub); free(reader);
 }
+static folio_book_t mobi_file(const char* name) {
+    folio_book_t b = {.title = "MOBI"};
+    snprintf(b.path, sizeof(b.path), BOOK_DIR "/%s", name);
+    return b;
+}
+
+static void test_mobi(void) {
+    folio_book_t books[32];
+    size_t count = folio_library_scan(books, 32);
+    folio_book_t book = mobi_file("Chinese.MoBi");
+    size_t i = 0;
+    while (i < count && strcmp(books[i].path, book.path)) ++i;
+    assert(i < count);
+    char title[128], author[128];
+    assert(folio_mobi_metadata(book.path, title, sizeof(title), author, sizeof(author)));
+    assert(!strcmp(title, "山川笔记") && !strcmp(author, "林舟"));
+    assert(folio_mobi_metadata(book.path, title, 6, author, 3));
+    assert(!strcmp(title, "山") && !*author);
+    folio_reader_t* r = open_book(&books[i]);
+    assert(!strcmp(folio_reader_title(r), "山川笔记") && !strcmp(folio_reader_encoding(r), "MOBI"));
+    assert(folio_reader_chapter_count(r) == 2);
+    assert(!strcmp(r->epub.chapters[1].title, "第二章 远山"));
+    char line[128];
+    rewind(r->file);
+    assert(fgets(line, sizeof(line), r->file) && !strcmp(line, "第一章 山路\n"));
+    assert(fgets(line, sizeof(line), r->file) && !strcmp(line, "雪&风。\n"));
+    assert(folio_reader_jump_chapter(r, 1) && folio_reader_next(r));
+    assert(folio_reader_toggle_bookmark(r) && folio_reader_save(r));
+    uint32_t position = folio_reader_position(r);
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s", r->epub.text_path);
+    folio_reader_close(r);
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        if (reopen) assert(!unlink(cache));
+        r = open_book(&book);
+        assert(folio_reader_position(r) == position && folio_reader_current_chapter(r) == 1);
+        assert(folio_reader_bookmark_count(r) == 1 && folio_reader_bookmark_position(r, 0) == position);
+        folio_reader_close(r);
+    }
+    book = mobi_file("sections.mobi");
+    r = open_book(&book);
+    assert(folio_reader_chapter_count(r) == 2 && r->epub.chapters[0].offset > 0);
+    assert(!strcmp(r->epub.chapters[0].title, "第一節 風"));
+    folio_reader_close(r);
+    const char* names[] = {"packed.mobi", "dictionary.mobi", "western.mobi"};
+    const char* lines[] = {"abcabc A\n", "abcabc\n", "“café”\n"};
+    for (i = 0; i < 3; ++i) {
+        book = mobi_file(names[i]);
+        r = open_book(&book);
+        rewind(r->file);
+        assert(fgets(line, sizeof(line), r->file) && !strcmp(line, lines[i]));
+        folio_reader_close(r);
+    }
+    book = mobi_file("image.mobi");
+    r = open_book(&book);
+    assert(folio_reader_next(r));
+    const char* key = folio_reader_image_key(r);
+    assert(key && !strcmp(key, "0000000000000001"));
+    size_t cover_size, image_size;
+    uint8_t* cover = folio_mobi_image(book.path, NULL, &cover_size);
+    uint8_t* image = folio_mobi_image(book.path, key, &image_size);
+    assert(cover && image && image_size == cover_size && !memcmp(cover, image, image_size));
+    free(image); free(cover);
+    assert(!folio_mobi_image(book.path, "ffffffffffffffff", &image_size));
+    folio_reader_close(r);
+    const char* broken[] = {"encrypted", "kf8", "distance", "trailing", "cycle", "short", "truncated", "offset"};
+    for (i = 0; i < sizeof(broken) / sizeof(*broken); ++i) {
+        snprintf(book.path, sizeof(book.path), BOOK_DIR "/%s.mobi", broken[i]);
+        assert(!folio_reader_open(&book, &font) && *folio_reader_last_error());
+        if (!i) assert(strstr(folio_reader_last_error(), "加密"));
+        if (i == 1) assert(strstr(folio_reader_last_error(), "KF8"));
+    }
+    puts("MOBI: shelf, metadata, UTF-8, CP1252, PalmDOC, HUFF/CDIC, images, progress, TOC and damaged files passed");
+}
 int main(void) {
     assert(ensure_directory(FOLIO_SD_ROOT));
     assert(ensure_directory(BOOK_DIR));
+    test_mobi();
     folio_book_t book = {.title="Reflow", .path=BOOK_DIR "/Reflow.PDF"};
     folio_reader_t *pdf = open_book(&book);
     assert(!strcmp(folio_reader_encoding(pdf),"PDF"));

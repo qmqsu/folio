@@ -20,6 +20,7 @@
 #include "folio_activity.h"
 #include "folio_catalog.h"
 #include "folio_cover.h"
+#include "folio_mobi.h"
 #include "folio_wallpaper.h"
 #include "folio_weread_paths.h"
 #include "folio_font.h"

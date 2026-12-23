@@ -12,6 +12,11 @@
 #include "folio_weread_cache.h"
 
 static bool cancel_now, fat_rename;
+static size_t allocation_limit = SIZE_MAX;
+static void* bounded_calloc(size_t count, size_t size) {
+    if (size && count > allocation_limit / size) return NULL;
+    return calloc(count, size);
+}
 static int fail_write_after = -1, fail_sync_after = -1, fail_rename_after = -1;
 static unsigned write_calls, sync_calls, rename_calls;
 static size_t checked_write(const void* p, size_t n, size_t count, FILE* f) {
@@ -38,7 +43,9 @@ static int checked_rename(const char* a, const char* b) {
 #define fwrite checked_write
 #define fsync checked_sync
 #define rename checked_rename
+#define calloc bounded_calloc
 #include "../../main/book/folio_weread_cache.c"
+#undef calloc
 #undef folio_io_cancelled
 #undef folio_storage_cancelled
 #undef fwrite
@@ -215,7 +222,7 @@ static void test_crash_and_corruption(void) {
     assert(folio_weread_cache_revision(path) == revision); // A torn pointer falls back.
     publish(w); assert(folio_weread_cache_revision(path) == new_revision);
     manifest_t* latest_manifest = open_manifest(path, error, sizeof(error), false); assert(latest_manifest);
-    char body_path[256]; assert(object_path(body_path, "crash", 'b', latest_manifest->body_hash)); free(latest_manifest);
+    char body_path[256]; assert(object_path(body_path, "crash", 'b', latest_manifest->body_hash)); manifest_free(latest_manifest);
     f = fopen(body_path, "r+b"); assert(f); assert(fputc('?', f) != EOF); assert(!fclose(f));
     assert(folio_weread_cache_revision(path) == revision); // Bad derived text also falls back.
     publish(w); assert(folio_weread_cache_revision(path) == new_revision); // Verified source repairs it.
@@ -269,7 +276,7 @@ static void test_publish_reuse_integrity(void) {
            !strcmp(m->records[2].chapter.title, "第三章（新版）"));
     char manifest_path[256], body_path[256], published_path[256]; strcpy(published_path, path);
     assert(object_path(manifest_path, "reuse", 'm', m->checksum));
-    assert(object_path(body_path, "reuse", 'b', m->body_hash)); free(m);
+    assert(object_path(body_path, "reuse", 'b', m->body_hash)); manifest_free(m);
     // Same-size damage must be repaired, not accepted as an unchanged cache.
     damage_byte(body_path, 0); unsigned writes = write_calls; publish(w);
     assert(write_calls > writes && folio_weread_cache_revision(path) == revision);
@@ -319,6 +326,7 @@ static void test_bounds_and_failures(void) {
     char quota_path[256]; assert(named_path(quota_path, "bounds", "reserved.bin"));
     FILE* f = fopen(quota_path, "wb"); assert(f); assert(!ftruncate(fileno(f), FOLIO_WEREAD_BOOK_BYTES)); assert(!fclose(f));
     assert(!folio_weread_cache_begin("bounds", "x", "", toc, 3, error, sizeof(error)));
+    assert(strstr(error, "空间不足"));
     assert(!unlink(quota_path));
     w = begin("bounds");
     write_chapter(w, 2, "Full", FOLIO_WEREAD_TEXT);
@@ -503,7 +511,7 @@ static void test_legacy_manifest_upgrade(void) {
     memcpy(legacy.title, source->title, sizeof(legacy.title));
     memcpy(legacy.author, source->author, sizeof(legacy.author));
     memcpy(legacy.records, source->records, sizeof(chapter_record_t) * legacy.count);
-    free(source);
+    manifest_free(source);
     legacy.checksum = hash(&legacy, offsetof(legacy_manifest_t, checksum));
     char snapshot[256]; assert(object_path(snapshot, "legacy_up", 'm', legacy.checksum));
     FILE* f = fopen(snapshot, "wb"); assert(f);
@@ -726,8 +734,50 @@ static void test_mapping_block_boundaries(void) {
     assert(fputc((unsigned char)text[prefix+1],f)!=EOF);assert(!fclose(f));
     map_roundtrip(0,0);free(text);folio_weread_cache_close(w);
 }
+static void test_fragmented_heap(void) {
+    // A few hundred chapters must not need a contiguous 950 KB allocation.
+    enum { count = 256 };
+    folio_weread_chapter_t* chapters = calloc(count, sizeof(*chapters));
+    assert(chapters);
+    for (unsigned i = 0; i < count; ++i) {
+        snprintf(chapters[i].uid, sizeof(chapters[i].uid), "%u", i + 1);
+        snprintf(chapters[i].title, sizeof(chapters[i].title), "第%u章", i + 1);
+    }
+    allocation_limit = 64 * 1024;
+    folio_weread_cache_writer_t* w = folio_weread_cache_begin("series", "合订本", "", chapters, count, error, sizeof(error));
+    expect(w != NULL);
+    assert(!folio_weread_cache_begin("busy", "书", "", toc, 3, error, sizeof(error)) && strstr(error, "任务"));
+    write_chapter(w, 0, "第一章", FOLIO_WEREAD_TEXT);
+    publish(w);
+    uint64_t revision = folio_weread_cache_revision(path);
+    assert(revision);
+    write_chapter(w, count - 1, "末章", FOLIO_WEREAD_TEXT);
+    folio_weread_cache_close(w);
+    allocation_limit = 8 * 1024;
+    assert(!folio_weread_cache_begin("series", "合订本", "", chapters, count, error, sizeof(error)));
+    assert(strstr(error, "内存"));
+    allocation_limit = 64 * 1024;
+    w = folio_weread_cache_begin("series", "合订本", "", chapters, count, error, sizeof(error));
+    expect(w != NULL);
+    assert(folio_weread_cache_has_chapter(w, 0) && folio_weread_cache_has_chapter(w, count - 1));
+    assert(folio_weread_cache_revision(path) == revision);
+    publish(w);
+    assert(folio_weread_cache_revision(path) && folio_weread_cache_revision(path) != revision);
+    publish_without_writes(w);
+    folio_weread_cache_close(w);
+    fail_sync_after = 0;
+    assert(!folio_weread_cache_begin("series", "合订本", "", chapters, count, error, sizeof(error)));
+    assert(strstr(error, "无法保存下载进度"));
+    w = folio_weread_cache_begin("series", "合订本", "", chapters, count, error, sizeof(error));
+    expect(w != NULL);
+    assert(folio_weread_cache_has_chapter(w, count - 1));
+    folio_weread_cache_close(w);
+    allocation_limit = SIZE_MAX;
+    free(chapters);
+}
 int main(void) {
     assert(!mkdir(FOLIO_SD_ROOT, 0777));
+    test_fragmented_heap();
     test_exact_mapping(); test_illustration_offsets(); test_partial_resume_change(); test_crash_and_corruption(); test_bounds_and_failures(); test_checkpoint_torn();
     test_revision_and_maximum_toc(); test_publish_reuse_integrity();
     test_public_names();

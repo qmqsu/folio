@@ -13,6 +13,7 @@
 #include "epdiy.h"
 #include "esp_heap_caps.h"
 #include "folio_epub.h"
+#include "folio_mobi.h"
 #include "folio_pdf.h"
 #include "folio_text.h"
 #include "folio_weread_cache.h"
@@ -90,7 +91,7 @@ struct folio_reader {
     folio_epub_t epub;
     uint64_t wr_note_source;
     folio_pdf_scan_t scan;
-    bool is_pdf, is_epub, is_weread, ready, dirty;
+    bool is_pdf, is_epub, is_weread, is_mobi, ready, dirty;
     char title[FOLIO_BOOK_TITLE_CAP], path[FOLIO_BOOK_PATH_CAP];
     char progress_path[sizeof(PROGRESS_DIR) + 32], error[128];
     uint64_t path_hash, source_hash, text_hash, layout_hash;
@@ -177,7 +178,8 @@ size_t folio_library_scan(folio_book_t* books, size_t capacity) {
         if (item->d_name[0] == '.') continue;
         const char* extension = strrchr(item->d_name, '.');
         if (extension == NULL || (strcasecmp(extension, ".txt") != 0 && strcasecmp(extension, ".epub") != 0 &&
-                                  strcasecmp(extension, ".pdf") != 0 && strcasecmp(extension, ".wrb") != 0)) continue;
+                                  strcasecmp(extension, ".pdf") != 0 && strcasecmp(extension, ".mobi") != 0 &&
+                                  strcasecmp(extension, ".wrb") != 0)) continue;
         folio_book_t* book = &books[count];
         memset(book, 0, sizeof(*book));
         int path_len = snprintf(book->path, sizeof(book->path), "%s/%s", BOOK_DIR, item->d_name);
@@ -1334,7 +1336,9 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
     const char* extension = strrchr(reader->path, '.');
     bool is_weread = native_cache || (extension != NULL && strcasecmp(extension, ".wrb") == 0);
     reader->is_weread = is_weread;
-    reader->is_epub = is_weread || (extension != NULL && strcasecmp(extension, ".epub") == 0);
+    reader->is_mobi = !is_weread && extension && !strcasecmp(extension, ".mobi");
+    // These formats share the UTF-8 text, chapter and illustration layout.
+    reader->is_epub = is_weread || reader->is_mobi || (extension != NULL && strcasecmp(extension, ".epub") == 0);
     reader->is_pdf = extension && !strcasecmp(extension, ".pdf");
     if (reader->is_pdf) {
         folio_font_flush_cache(font);
@@ -1374,31 +1378,40 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
             set_error(reader,"无法读取 PDF 文本缓存"); goto fail;
         }
     } else if (reader->is_epub) {
-        bool inspected = !is_weread || inspect_cached(source, source_path, &reader->source_hash, &reader->source_size, NULL, NULL, NULL);
+        bool inspected = (!is_weread && !reader->is_mobi) ||
+            inspect_cached(source, source_path, &reader->source_hash, &reader->source_size, NULL, NULL, NULL);
         fclose(source);
-        if (!inspected) { set_error(reader, "无法读取 EPUB 文件"); goto fail; }
-        if (is_weread ? !folio_weread_cache_prepare(reader->path, &reader->epub, reader->error, sizeof(reader->error)) :
-                       !folio_epub_prepare(reader->path, &reader->epub, reader->error, sizeof(reader->error))) goto fail;
-        OPEN_MARK("epub_prepare");
-        if (!is_weread) {
+        if (!inspected) { set_error(reader, "无法读取书籍文件"); goto fail; }
+        if (reader->is_mobi) {
+            if (!ensure_directory(STATE_DIR)) { set_error(reader, "无法创建 MOBI 文本缓存"); goto fail; }
+            reader->epub.source_hash = reader->source_hash;
+            reader->epub.source_size = reader->source_size;
+            snprintf(reader->epub.text_path, sizeof(reader->epub.text_path), STATE_DIR "/mobi1-%08lx%08lx.txt",
+                (unsigned long)(uint32_t)(reader->source_hash >> 32), (unsigned long)(uint32_t)reader->source_hash);
+            if (!folio_mobi_prepare(reader->path, &reader->epub, reader->error, sizeof(reader->error))) goto fail;
+        } else if (is_weread) {
+            if (!folio_weread_cache_prepare(reader->path, &reader->epub, reader->error, sizeof(reader->error))) goto fail;
+        } else {
+            if (!folio_epub_prepare(reader->path, &reader->epub, reader->error, sizeof(reader->error))) goto fail;
             reader->source_hash = reader->epub.source_hash;
             reader->source_size = reader->epub.source_size;
         }
+        OPEN_MARK("epub_prepare");
         reader->file = fopen(reader->epub.text_path, "rb");
         if (reader->file) attach_io_buffer(reader, reader->file);
         if (reader->file == NULL || !inspect_cached(reader->file, reader->epub.text_path, &reader->text_hash, &reader->file_size,
                                                 &reader->encoding, &reader->content_start, &reader->word_count)) {
-            set_error(reader, "无法读取 EPUB 文本缓存"); goto fail;
+            set_error(reader, "无法读取书籍文本缓存"); goto fail;
         }
-        if (reader->encoding != FOLIO_ENCODING_UTF8) { set_error(reader, "EPUB 文本编码无效"); goto fail; }
+        if (reader->encoding != FOLIO_ENCODING_UTF8) { set_error(reader, "书籍文本编码无效"); goto fail; }
         if (reader->epub.chapter_count > 0 && reader->epub.chapters == NULL) {
-            set_error(reader, "EPUB 目录缓存无效"); goto fail;
+            set_error(reader, "书籍目录缓存无效"); goto fail;
         }
         for (size_t i = 0; i < reader->epub.chapter_count; ++i) {
             if (reader->epub.chapters[i].offset >= reader->file_size ||
                 (i && reader->epub.chapters[i].offset < reader->epub.chapters[i - 1].offset) ||
                 memchr(reader->epub.chapters[i].title, 0, sizeof(reader->epub.chapters[i].title)) == NULL) {
-                set_error(reader, "EPUB 目录位置无效"); goto fail;
+                set_error(reader, "书籍目录位置无效"); goto fail;
             }
         }
         if (reader->epub.title[0]) copy_utf8(reader->title, sizeof(reader->title), reader->epub.title, strlen(reader->epub.title));
@@ -1891,6 +1904,7 @@ const char* folio_reader_encoding(const folio_reader_t* reader) {
     if (reader == NULL) return "";
     if (reader->is_weread) return "微信读书";
     if (reader->is_pdf) return "PDF";
+    if (reader->is_mobi) return "MOBI";
     if (reader->is_epub) return "EPUB";
     return reader->encoding == FOLIO_ENCODING_GBK ? "GBK" : "UTF-8";
 }

@@ -16,6 +16,7 @@
 #include <zlib.h>
 
 #include "../../main/book/folio_epub.h"
+#include "../../main/book/folio_mobi.h"
 #include "../../main/book/folio_weread_cache.h"
 #include "../../main/book/folio_font.h"
 #include "../../main/book/folio_reader.h"

@@ -518,7 +518,8 @@ int main(void){
     response_used=0;assert(status_handler(&req)==ESP_OK && strstr(response_body,"\"recent_count\":5") && strstr(response_body,"\"saved_only\":true") && !strstr(response_body,s_token));
     request_directory=NULL;request_name="wire-short.txt";request_body="he";req.content_len=5;
     assert(upload_handler(&req)==ESP_FAIL);folio_transfer_get_status(&state);assert(state.recent[0].result==FOLIO_UPLOAD_TRUNCATED);
-    request_name="saved.MOBI";request_body="hello";req.content_len=5;assert(upload_handler(&req)==ESP_OK && strstr(response_body,"\"saved_only\":true") && strstr(response_body,"暂不支持阅读"));
+    request_name="saved.MOBI";request_body="hello";req.content_len=5;assert(upload_handler(&req)==ESP_OK && strstr(response_body,"\"saved_only\":false"));
+    request_name="saved.AZW3";request_body="hello";assert(upload_handler(&req)==ESP_OK && strstr(response_body,"\"saved_only\":true") && strstr(response_body,"暂不支持阅读"));
     static char body[32770], uploaded[sizeof(body)];
     for(size_t i=0;i<sizeof(body)-1;++i)body[i]=(char)('a'+i%26);
     receive_limit=731;request_body=body;request_name="batched.txt";req.content_len=sizeof(body)-1;

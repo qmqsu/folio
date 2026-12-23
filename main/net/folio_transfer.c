@@ -675,7 +675,7 @@ static esp_err_t upload_handler(httpd_req_t* req) {
     if(result)return upload_error(req,name,result,result_status(result),error[0]?error:folio_upload_message(result));
     const char* message=kind==FOLIO_UPLOAD_TXT && saved_only?"已原样保存；请转换为 UTF-8 或 GBK 后阅读。":folio_upload_is_image(kind)?"已保存，能否设为壁纸以设备图像支持为准。":
         saved_only?"已原样保存；设备暂不支持阅读此格式。":
-        (kind==FOLIO_UPLOAD_TXT || kind==FOLIO_UPLOAD_EPUB)?"已保存；阅读兼容性以设备支持为准。":"上传完成。";
+        (kind==FOLIO_UPLOAD_TXT || kind==FOLIO_UPLOAD_EPUB || kind==FOLIO_UPLOAD_MOBI)?"已保存；阅读兼容性以设备支持为准。":"上传完成。";
     record_upload(name,req->content_len,FOLIO_UPLOAD_OK,saved_only,message);set_message(message);
     response_headers(req);httpd_resp_set_type(req,"application/json; charset=utf-8");
     char reply[256];snprintf(reply,sizeof(reply),"{\"ok\":true,\"saved_only\":%s,\"message\":\"%s\"}",saved_only?"true":"false",message);

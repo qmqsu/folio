@@ -10,6 +10,7 @@
 
 #include "esp_heap_caps.h"
 #include "folio_epub.h"
+#include "folio_mobi.h"
 #include "folio_pdf.h"
 #include "folio_weread_paths.h"
 #include "folio_weread_cache.h"
@@ -317,6 +318,8 @@ bool folio_catalog_sync(folio_catalog_t* catalog, const folio_book_t* books,
             } else if (pointer && !native) {
                 catalog_error(catalog,"部分微信读书缓存信息未能读取，暂时使用文件名。");okay=false;
             }
+            if (!native && extension && !strcasecmp(extension, ".mobi"))
+                folio_mobi_metadata(book->path, title, sizeof(title), author, sizeof(author));
             if (!native && extension && !strcasecmp(extension,".pdf"))
                 folio_pdf_metadata(book->path,title,sizeof(title),author,sizeof(author));
             if (extension && !strcasecmp(extension,".txt")) text_byline(book->path,author,sizeof(author));

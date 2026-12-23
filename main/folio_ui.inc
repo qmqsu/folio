@@ -438,6 +438,7 @@ static void refresh_library(void) { scan_library(true); }
 static const char* book_format(const char* path) {
     const char* ext = strrchr(path, '.');
     if (ext && !strcasecmp(ext, ".pdf")) return "PDF";
+    if (ext && !strcasecmp(ext, ".mobi")) return "MOBI";
     if (ext && !strcasecmp(ext, ".epub")) return "EPUB";
     if (ext && !strcasecmp(ext, ".wrb")) return "微信读书";
     return "TXT";
@@ -561,7 +562,7 @@ static void draw_library(bool paging) {
     if(!s_shelf_count) {
         icon((EpdRect){302,404,80,80},FOLIO_ICON_BOOK,INK);
         centered(342,574,588,38,INK,s_book_count?"没有符合条件的书":"从第一本书开始");
-        centered(342,638,588,26,MUTED,s_book_count?"试试更短的书名、拼音或首字母":"将 TXT、EPUB 或 PDF 放进 TF 卡的 books 目录");
+        centered(342,638,588,26,MUTED,s_book_count?"试试更短的书名、拼音或首字母":"将 TXT、EPUB、MOBI 或 PDF 放进 books 目录");
         text_action((EpdRect){174,704,336,96},s_book_count?"修改筛选条件":"重新扫描书架");
     }
     size_t pages=library_pages();
@@ -681,7 +682,9 @@ static void draw_reader_body(folio_reader_t* reader,const char* book) {
                  folio_cover_draw_image_fit(path, fb(), area);
     if (!drawn) {
         size_t size = 0;
-        uint8_t* bytes = folio_epub_illustration(book, key, &size);
+        const char* ext = strrchr(book, '.');
+        uint8_t* bytes = ext && !strcasecmp(ext, ".mobi") ?
+            folio_mobi_image(book, key, &size) : folio_epub_illustration(book, key, &size);
         drawn = folio_cover_draw_bytes_fit(bytes, size, fb(), area);
         free(bytes);
     }

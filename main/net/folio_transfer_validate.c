@@ -1,4 +1,5 @@
 #include "folio_upload.h"
+#include "folio_mobi.h"
 #include "folio_font.h"
 #include "folio_text.h"
 #include "folio_update.h"
@@ -272,6 +273,7 @@ static unsigned unicode_bom(const unsigned char h[4],bool* little) {
 }
 bool folio_transfer_saved_only(const char* path,folio_upload_kind_t kind) {
     if(folio_upload_saved_only(kind))return true;
+    if(kind==FOLIO_UPLOAD_MOBI)return !folio_mobi_metadata(path,NULL,0,NULL,0);
     if(kind!=FOLIO_UPLOAD_TXT)return false;
     unsigned char h[4]={0};bool little;FILE* f=fopen(path,"rb");
     if(!f)return true;
@@ -299,7 +301,7 @@ bool folio_transfer_validate(const char* path,folio_upload_kind_t kind,char* err
     bool ok=false;
     if(kind==FOLIO_UPLOAD_EPUB)ok=validate_epub(path,error,cap);
     else if(kind==FOLIO_UPLOAD_TTF)ok=folio_font_validate_file(path);
-    else if(kind==FOLIO_UPLOAD_PDF || folio_upload_saved_only(kind))ok=saved_file(path,kind);
+    else if(kind==FOLIO_UPLOAD_PDF || kind==FOLIO_UPLOAD_MOBI || folio_upload_saved_only(kind))ok=saved_file(path,kind);
     else if(kind==FOLIO_UPLOAD_FIRMWARE)ok=folio_update_validate_image(path,error,cap);
     else if(kind==FOLIO_UPLOAD_SHA256) {
         FILE* file=fopen(path,"rb");char bytes[162]={0};size_t length=file?fread(bytes,1,161,file):0;

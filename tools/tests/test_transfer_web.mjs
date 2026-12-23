@@ -76,7 +76,7 @@ const server=http.createServer(async(req,res)=>{
   if(name.includes('停止')){delay(()=>json(200,{ok:true}),2500);return;}
   store[folder].push({name,bytes:body.length});
   if(name.includes('响应丢失')){res.writeHead(200,{'Content-Type':'application/json','Content-Length':'200'});res.write('{');delay(()=>req.socket.destroy(),25);return;}
-  delay(()=>json(200,{ok:true,saved_only:/\.(mobi|azw3|png|jpg|gif|heic)$/i.test(name),message:/\.pdf$/i.test(name)?'文字 PDF 可从书架打开。':'文件已保存。'}),name.includes('慢校验')?900:100);return;
+  delay(()=>json(200,{ok:true,saved_only:/\.(azw3|png|jpg|gif|heic)$/i.test(name),message:/\.pdf$/i.test(name)?'文字 PDF 可从书架打开。':'文件已保存。'}),name.includes('慢校验')?900:100);return;
  }
  if(url.pathname==='/api/delete'){const form=new URLSearchParams(body.toString());const name=form.get('name'),kind=form.get('kind');deletes.push({name,kind});store[kind]=store[kind].filter(f=>f.name!==name);json(200,{ok:true});return;}
  json(404,{error:'Not found'});
@@ -149,6 +149,13 @@ async function layout(label){const data=await page.evaluate(()=>{
  });results.layouts.push({label,...data});assert.equal(data.scrollWidth,data.width,label+' document overflow');assert.deepEqual(data.overflow,[],label+' element overflow');assert.deepEqual(data.smallTargets,[],label+' touch targets');assert.equal(data.bodyFont,'16px');assert.ok(data.logHeight>=440);assert.equal(data.logWidth,data.logScrollWidth,label+' internal log horizontal overflow');}
 try{
  await checkTransparentCover();
+ reset();await open();
+ await page.locator('#pick').setInputFiles([payload('山川笔记.MOBI'),payload('旧档案.azw3')]);
+ await page.locator('#upload').click();await queueState(1,'上传成功');
+ assert.deepEqual(uploads.map(x=>x.folder),['books','books']);
+ assert.doesNotMatch(await page.locator('.queue-item').nth(0).innerText(),/仅保存|不可在设备阅读/);
+ assert.match(await page.locator('.queue-item').nth(1).innerText(),/仅保存/);
+ check('MOBI book upload and save-only AZW3');
  for(const width of [320,390,768,1440]){
   reset();await open(width,width===1440?1000:844);assert.equal(await page.locator('#login, #login-form, #code').count(),0);assert.equal(await page.getByText('访问码').count(),0);
   await page.locator('#pick').setInputFiles([payload(longName),payload('损坏的书.epub'),payload('慢校验-旅行札记.txt'),payload('存档.pdf'),payload('动画.gif')]);

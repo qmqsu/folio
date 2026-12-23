@@ -2,6 +2,7 @@
 #include "folio_cover.h"
 #include "folio_weread_paths.h"
 #include "folio_epub.h"
+#include "folio_mobi.h"
 #include "esp_heap_caps.h"
 
 #include <limits.h>
@@ -576,7 +577,11 @@ static cover_image_t* cover_store(uint8_t* pixels, unsigned w, unsigned h) {
 static cover_image_t* cover_load(const char* path) {
     size_t size = 0; uint8_t* source = NULL; uint8_t* pixels = NULL; unsigned w = 0, h = 0;
     const char* dot = strrchr(path, '.');
-    if (dot && !strcasecmp(dot, ".epub")) {
+    if (dot && !strcasecmp(dot, ".mobi")) {
+        source = folio_mobi_image(path, NULL, &size);
+        if (source) pixels = cover_decode(source, size, &w, &h);
+        free(source);
+    } else if (dot && !strcasecmp(dot, ".epub")) {
         char error[96];
         if (folio_epub_cover(path, &source, &size, error, sizeof(error))) pixels = cover_decode(source, size, &w, &h);
         free(source);

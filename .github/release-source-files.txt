@@ -37,6 +37,8 @@
 .github/release-notes/1.2.0.ota.md
 .github/release-notes/1.2.1.md
 .github/release-notes/1.2.1.ota.md
+.github/release-notes/1.2.2.md
+.github/release-notes/1.2.2.ota.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release
@@ -289,6 +291,8 @@ main/book/folio_gbk_table.c
 main/book/folio_gbk_table.h
 main/book/folio_jpeg.c
 main/book/folio_jpeg.h
+main/book/folio_mobi.c
+main/book/folio_mobi.h
 main/book/folio_pdf.c
 main/book/folio_pdf.h
 main/book/folio_pinyin_table.inc
@@ -478,6 +482,7 @@ tools/tests/online_update_stubs/freertos/semphr.h
 tools/tests/online_update_stubs/freertos/task.h
 tools/tests/online_update_stubs/lwip/sys.h
 tools/tests/online_update_stubs/psa/crypto.h
+tools/tests/mobi_fixtures.py
 tools/tests/pdf_fixtures.py
 tools/tests/pgm_to_png.py
 tools/tests/pmu_stubs/driver/i2c_master.h

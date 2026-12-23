@@ -12,7 +12,7 @@ compile_catalog() {
     "$catalog_cc" -std=c11 -D_POSIX_C_SOURCE=200809L "-DFOLIO_SD_ROOT=\"$catalog_tmp/card\"" \
         -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
         -Wall -Wextra -Werror "$@" -Itools/tests/ui_stubs -Imain/book \
-        tools/tests/test_catalog.c main/book/folio_text.c main/book/folio_gbk_table.c \
+        tools/tests/test_catalog.c main/book/folio_text.c main/book/folio_mobi.c main/book/folio_gbk_table.c \
         -o "$catalog_tmp/catalog_test"
 }
 if [ -x "$catalog_toolchain/clang" ] && [ -d "$catalog_sdk" ]; then

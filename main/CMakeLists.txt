@@ -30,6 +30,7 @@ idf_component_register(
         "book/folio_cover.c"
         "book/folio_wallpaper.c"
         "book/folio_reader.c"
+        "book/folio_mobi.c"
         "book/folio_pdf.c"
         "book/folio_jpeg.c"
         "book/folio_epub.c"
@@ -76,6 +77,6 @@ if(CONFIG_COMPILER_OPTIMIZATION_SIZE)
 else()
     # Also keep I/O paths small in local performance builds.
     set_source_files_properties("net/weread/folio_weread_client.cc" "net/folio_weread.cpp" "net/folio_transfer.c"
-        "book/folio_weread_cache.c" "book/folio_epub.c" "book/folio_xml.c" "book/folio_zip.c"
+        "book/folio_weread_cache.c" "book/folio_mobi.c" "book/folio_epub.c" "book/folio_xml.c" "book/folio_zip.c"
         PROPERTIES COMPILE_OPTIONS "-Os")
 endif()
