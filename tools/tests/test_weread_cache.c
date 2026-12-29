@@ -443,12 +443,13 @@ static void test_image_flag(void) {
     folio_epub_t p; expect(folio_weread_cache_prepare(path, &p, error, sizeof(error)));
     assert(p.chapter_count == 1); free(p.chapters);
     folio_weread_cache_close(w);
-    const char* ids[] = {"10", "20", "30"};
-    const char* wrong[] = {"20", "10", "30"};
     uint64_t revision = folio_weread_cache_revision(path);
-    assert(!folio_weread_cache_open_images("image_flag", wrong, 3, error, sizeof(error)));
-    w = folio_weread_cache_open_images("image_flag", ids, 3, error, sizeof(error));
-    assert(w && !folio_weread_cache_has_chapter(w, 1));
+    size_t count = 0;
+    assert(!folio_weread_cache_open_images("image_flag", NULL, error, sizeof(error)));
+    w = folio_weread_cache_open_images("image_flag", &count, error, sizeof(error));
+    assert(w && count == 3 && !folio_weread_cache_has_chapter(w, 1));
+    assert(!strcmp(folio_weread_cache_image_uid(w, 0), "10"));
+    assert(!folio_weread_cache_image_uid(w, 1) && !folio_weread_cache_image_uid(w, count));
     unsigned writes = write_calls;
     visits = 0;
     expect(folio_weread_cache_images(w, 0, count_image, &visits)); assert(visits == 1);
@@ -484,8 +485,21 @@ static void test_legacy_image_upgrade(void) {
     folio_weread_cache_close(w);
     map_roundtrip(3, utf16_prefix(raw, "<img"));
     map_roundtrip(20, utf16_prefix(raw, "乙"));
-    w = begin("old_images");
+    // "Repair images" must bind a preferred lazy URL to the old key without
+    // calling the text writer or changing stored offsets and chapter hashes.
+    size_t count = 0;
+    uint64_t before = folio_weread_cache_revision(path);
     char key[17] = {0};
+    w = folio_weread_cache_open_images("old_images", &count, error, sizeof(error));
+    assert(w && count == 3);
+    unsigned writes = write_calls;
+    expect(folio_weread_cache_images(w, 0, check_lazy_image, key));
+    assert(!strncmp(key, previous + 4, 16));
+    folio_weread_cache_close(w);
+    assert(writes == write_calls && before == folio_weread_cache_revision(path));
+    map_roundtrip(20, utf16_prefix(raw, "乙"));
+    key[0] = 0;
+    w = begin("old_images");
     expect(folio_weread_cache_images(w, 0, check_lazy_image, key));
     assert(key[0] && strncmp(key, previous + 4, 16));
     publish(w);

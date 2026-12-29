@@ -66,7 +66,14 @@ static void test_cache_and_layout(void) {
     assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_ABSENT && epub_calls==before+1);
     folio_cover_begin_shelf();
     assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_UNCHECKED);
-    copy_fixture("wide.png","absent.png");assert(folio_cover_draw(path,framebuffer,rect));assert(epub_calls==before+2);
+    assert(!folio_cover_prepare(path) && epub_calls==before+2);
+    assert(!folio_cover_prepare(path) && epub_calls==before+2);
+    copy_fixture("wide.png","absent.png");assert(folio_cover_draw(path,framebuffer,rect));assert(epub_calls==before+3);
+    path_for("retry.epub",path);touch_book("retry.epub");copy_fixture("wide.png","retry.png");
+    fail_allocations=1;assert(!folio_cover_prepare(path));fail_allocations=0;
+    assert(folio_cover_draw_cached(path,framebuffer,rect)==FOLIO_COVER_ABSENT);
+    folio_cover_begin_shelf();
+    assert(folio_cover_draw(path,framebuffer,rect));
     path_for("wide.txt",path);touch_book("wide.txt");
     memset(framebuffer,33,sizeof(framebuffer));assert(folio_cover_draw(path,framebuffer,rect));
     assert(framebuffer[60*684+50]==255); assert(framebuffer[204*684+146]==0);
@@ -155,7 +162,10 @@ static void test_large_illustrations(void) {
         uint8_t* source = read_fixture(names[i], &size);
         assert(source);
         unsigned w, h;
-        assert(!cover_decode(source, size, &w, &h));
+        uint8_t* thumb = cover_decode(source, size, &w, &h);
+        assert(thumb && w == COVER_W && h > 0 && h <= COVER_H);
+        free(thumb);
+        assert(folio_cover_validate_file(path));
         assert(!folio_cover_draw_bytes(source, size, framebuffer, area));
         memset(framebuffer, 33, sizeof(framebuffer));
         assert(folio_cover_draw_bytes_fit(source, size, framebuffer, area));
@@ -193,7 +203,11 @@ static void test_fragmented_illustration(void) {
     assert(rejected_blocks && !s_work_live && !clipped);
     assert(framebuffer[0] == 255 && framebuffer[1215*684] == 255);
     assert(framebuffer[608*684+342] != 255 && framebuffer[608*684+342] != 33);
-    // Original cover and wallpaper paths must keep their allocation policy.
+    // Thumbnails can recover without full-size planes. Wallpaper policy is unchanged.
+    unsigned tw, th;
+    uint8_t* thumb = cover_decode(source, size, &tw, &th);
+    assert(thumb && tw == COVER_W && th == COVER_H);
+    free(thumb);
     assert(!folio_cover_draw_bytes(source, size, framebuffer, page));
     assert(!folio_cover_draw_bytes_fit(source, size/2, framebuffer, page));
     char path[1024]; path_for("large.jpg", path);

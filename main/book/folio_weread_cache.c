@@ -111,7 +111,7 @@ struct folio_weread_cache_writer {
     manifest_t manifest;
     int resume_slot;
     uint64_t used_bytes;
-    bool images_only, media_counted;
+    bool images_only, media_counted, layout_invalidated;
     bool check_images[FOLIO_WEREAD_CHAPTER_LIMIT];
 };
 static bool writer_active;
@@ -824,12 +824,11 @@ static unsigned image_attribute(const uint8_t* attr, size_t length, bool legacy)
             return i < 3 || legacy ? 1 : 2;
     return 0;
 }
-static bool image_tag(sink_t* sink, const uint8_t* raw, size_t at, size_t end, uint32_t native) {
+static size_t image_source(sink_t* sink, const uint8_t* raw, size_t at, size_t end, bool legacy, char url[2048]) {
     // Lazy-loaded images commonly put a shared placeholder in src. Resolve
     // attributes first, then use the same URL for both the marker and download.
     size_t selected = 0, size = 0;
     unsigned priority = 0;
-    bool legacy = sink->legacy_images;
     while (at < end) {
         while (at < end && isspace(raw[at])) ++at;
         size_t name = at;
@@ -865,15 +864,25 @@ static bool image_tag(sink_t* sink, const uint8_t* raw, size_t at, size_t end, u
         selected = start; size = n; priority = rank;
         if (legacy || rank == 2) break;
     }
-    if (!priority) return true;
-    char url[2048], key[17];
+    if (!priority) return 0;
     size_t used = 0;
     for (size_t i = 0; i < size; ++i) {
         if (i + 5 <= size && !memcmp(raw + selected + i, "&amp;", 5)) { url[used++] = '&'; i += 4; }
         else url[used++] = (char)raw[selected+i];
     }
     url[used] = 0;
+    return used;
+}
+static bool image_tag(sink_t* sink, const uint8_t* raw, size_t at, size_t end, uint32_t native) {
+    char url[2048], key[17];
+    size_t used = image_source(sink, raw, at, end, sink->legacy_images, url);
+    if (!used) {
+        // An old chapter without a marker cannot acquire one in a read-only repair.
+        return !(sink->legacy_images && sink->visit_image && image_source(sink, raw, at, end, false, url));
+    }
     snprintf(key, sizeof(key), "%016llx", (unsigned long long)hash(url, used));
+    // Keep the old on-card marker and offsets, but request the real lazy URL.
+    if (sink->legacy_images && sink->visit_image && !image_source(sink, raw, at, end, false, url)) return false;
     sink->has_markup = true;
     if (sink->visit_image && !sink->visit_image(sink->image_context, url, key)) return false;
     if (!sink->rich_text) return true;
@@ -1243,20 +1252,15 @@ bool folio_weread_cache_has_chapter(const folio_weread_cache_writer_t* w, size_t
     return available;
 }
 folio_weread_cache_writer_t* folio_weread_cache_open_images(
-    const char* id, const char* const* uids, size_t count, char* error, size_t cap) {
+    const char* id, size_t* count, char* error, size_t cap) {
     clear_error(error, cap);
+    if (count) *count = 0;
     if (!folio_storage_lock(WAIT_MS)) { fail(error, cap, "TF 卡正忙。"); return NULL; }
     folio_weread_cache_writer_t* w = NULL;
-    if (writer_active || !uids || !id_valid(id) || !root_ready() || cancelled()) goto failed;
+    if (writer_active || !count || !id_valid(id) || !root_ready() || cancelled()) goto failed;
     w = allocate(sizeof(*w));
     if (!w || !load_published(id, &w->manifest, true)) goto failed;
-    // A changed TOC must never pair the wrong resource archive with the text.
-    for (size_t i = 0; i < w->manifest.count; ++i) {
-        const chapter_record_t* r = &w->manifest.records[i];
-        if (!r->key) continue;
-        if (i >= count || !uids[i] || strcmp(uids[i], r->chapter.uid)) goto failed;
-        w->check_images[i] = true;
-    }
+    *count = w->manifest.count;
     w->images_only = true;
     writer_active = true;
     folio_storage_unlock();
@@ -1266,6 +1270,10 @@ failed:
     folio_storage_unlock();
     fail(error, cap, "无法核对已下载的章节，请继续下载或重新下载该章。");
     return NULL;
+}
+const char* folio_weread_cache_image_uid(const folio_weread_cache_writer_t* w, size_t index) {
+    if (!w || !w->images_only || index >= w->manifest.count || !w->manifest.records[index].key) return NULL;
+    return w->manifest.records[index].chapter.uid;
 }
 bool folio_weread_cache_write_chapter(folio_weread_cache_writer_t* w, size_t index,
     const uint8_t* raw, size_t size, folio_weread_content_kind_t kind, char* error, size_t cap) {
@@ -1478,7 +1486,15 @@ bool folio_weread_cache_prepare(const char* path, folio_epub_t* result, char* er
         offset += r->text_size + 1; ++at;
     }
     okay = offset == m->body_size && object_path(result->text_path, m->book_id, 'b', m->body_hash);
-    if (okay) copy_text(result->title, sizeof(result->title), m->title);
+    if (okay) {
+        copy_text(result->title, sizeof(result->title), m->title);
+        // The export stamp stores manifest, file size and media fingerprint.
+        // Only layout depends on the last field, never saved text positions.
+        char path_stamp[PATH_CAP];
+        uint64_t stamp[3];
+        if (named_path(path_stamp, m->book_id, "export.stamp") && read_exact(path_stamp, stamp, sizeof(stamp)))
+            result->source_hash = stamp[2];
+    }
 done:
     manifest_free(m);
     if (!okay) { free(result->chapters); memset(result, 0, sizeof(*result)); if (error && cap && !*error) fail(error, cap, "缓存正文与目录不一致。"); }
@@ -1612,7 +1628,7 @@ bool folio_weread_cache_presence(const char* path, const char* const* uids, size
 bool folio_weread_cache_images(folio_weread_cache_writer_t* w,size_t index,folio_wr_image_visitor_t visit,void* ctx) {
     if(!w || index>=w->manifest.count || !folio_storage_lock(WAIT_MS))return false;
     const chapter_record_t* r=&w->manifest.records[index];
-    if((r->reserved & FOLIO_WEREAD_RECORD_IMAGES) && !w->check_images[index]){
+    if(!w->images_only && (r->reserved & FOLIO_WEREAD_RECORD_IMAGES) && !w->check_images[index]){
         folio_storage_unlock();return true;
     }
     bool okay=true;
@@ -1622,8 +1638,11 @@ bool folio_weread_cache_images(folio_weread_cache_writer_t* w,size_t index,folio
         if(okay){raw=allocate(h.source_size);okay=raw && memory_transfer(f,raw,h.source_size,false) && hash(raw,h.source_size)==h.source_hash;}
         if(f && fclose(f))okay=false;
         sink_t sink={.rich_text=true,.visit_image=visit,.image_context=ctx};
+        if (okay && w->images_only) sink.legacy_images = h.version < CHAPTER_IMAGE_SOURCES;
         if(okay)okay=convert(raw,h.source_size,h.kind,&sink);
-        if(okay && sink.has_markup && h.version < CHAPTER_IMAGE_SOURCES &&
+        if (okay && w->images_only && sink.has_markup)
+            okay = sink.output_size == h.text_size && sink.output_hash == h.text_hash;
+        if(okay && !w->images_only && sink.has_markup && h.version < CHAPTER_IMAGE_SOURCES &&
            (sink.output_size != h.text_size || sink.output_hash != h.text_hash))
             okay=folio_weread_cache_write_chapter(w,index,raw,h.source_size,FOLIO_WEREAD_XHTML,NULL,0);
         free(raw);
@@ -1664,6 +1683,42 @@ static image_type_t image_type(const char* file, const struct stat* st) {
     return IMAGE_BROKEN;
 }
 
+static uint32_t png_u32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+// An intact IHDR/IEND pair does not rule out lost data between them. Check
+// chunk CRCs on explicit repair and install only, never during pagination.
+static image_type_t verified_image_type(const char* file, const struct stat* st) {
+    image_type_t type = image_type(file, st);
+    if (type != IMAGE_PNG) return type;
+    int fd = open(file, O_RDONLY);
+    if (fd < 0) return IMAGE_IO_ERROR;
+    uint8_t header[8], data[1024];
+    size_t left = (size_t)st->st_size - 8;
+    bool pixels = false;
+    if (lseek(fd, 8, SEEK_SET) != 8) type = IMAGE_IO_ERROR;
+    while (type == IMAGE_PNG && left) {
+        if (left < 12) { type = IMAGE_BROKEN; break; }
+        if (cancelled() || !read_all(fd, header, 8)) { type = IMAGE_IO_ERROR; break; }
+        uint32_t size = png_u32(header);
+        if (size > left - 12) { type = IMAGE_BROKEN; break; }
+        if (!memcmp(header + 4, "IDAT", 4) && size) pixels = true;
+        uint32_t crc = wr_crc(0, header + 4, 4);
+        left -= size + 12;
+        while (size) {
+            size_t n = size > sizeof(data) ? sizeof(data) : size;
+            if (cancelled() || !read_all(fd, data, n)) { type = IMAGE_IO_ERROR; break; }
+            crc = wr_crc(crc, data, n);
+            size -= n;
+            cooperate();
+        }
+        if (type != IMAGE_PNG || !read_all(fd, data, 4)) { type = IMAGE_IO_ERROR; break; }
+        if (png_u32(data) != crc) type = IMAGE_BROKEN;
+    }
+    if (close(fd) || type == IMAGE_IO_ERROR) return IMAGE_IO_ERROR;
+    return pixels ? type : IMAGE_BROKEN;
+}
+
 static bool image_path(const char* id, const char* key, image_type_t type, char* file, size_t cap) {
     char dir[PATH_CAP];
     if (!key || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16 || !book_dir(dir, id)) return false;
@@ -1683,21 +1738,44 @@ bool folio_weread_image_file(const char* path, const char* key, char* file, size
     return false;
 }
 
+bool folio_weread_cache_image_ready(const folio_weread_cache_writer_t* w, const char* key) {
+    char file[PATH_CAP];
+    if (!w) return false;
+    const image_type_t types[] = {IMAGE_PNG, IMAGE_JPEG};
+    for (size_t i = 0; i < 2; ++i) {
+        struct stat st;
+        if (!image_path(w->manifest.book_id, key, types[i], file, sizeof(file)) || cache_lstat(file, &st)) continue;
+        if (image_type(file, &st) != types[i]) continue;
+        return !w->images_only || types[i] != IMAGE_PNG || verified_image_type(file, &st) == IMAGE_PNG;
+    }
+    return false;
+}
+
 bool folio_weread_install_image(folio_weread_cache_writer_t* w, const char* key) {
     char tmp[PATH_CAP], file[PATH_CAP];
     struct stat st;
     if (!w || !named_path(tmp, w->manifest.book_id, FOLIO_WEREAD_IMAGE_PART) ||
         !folio_storage_validate_parent(tmp, NULL, 0) || cache_lstat(tmp, &st)) return false;
-    image_type_t type = image_type(tmp, &st);
+    image_type_t type = verified_image_type(tmp, &st);
     if ((type != IMAGE_PNG && type != IMAGE_JPEG) ||
         !image_path(w->manifest.book_id, key, type, file, sizeof(file)) || cancelled()) return false;
     // FatFs cannot rename over an existing file. Remove only confirmed damage
     // after the replacement is complete, never a valid sibling or a link.
     if (!cache_lstat(file, &st)) {
-        if (image_type(file, &st) != IMAGE_BROKEN || unlink(file)) return false;
+        if (verified_image_type(file, &st) != IMAGE_BROKEN || cancelled() || unlink(file)) return false;
         w->media_counted = false;
     } else if (errno != ENOENT) return false;
-    return rename(tmp, file) == 0;
+    if (rename(tmp, file)) return false;
+    // A partial repair keeps the previous EPUB. Drop only its pagination
+    // checkpoints, never the two progress/bookmark slots or the export stamp.
+    if (!w->layout_invalidated && book_path(tmp, w->manifest.book_id)) {
+        int n = snprintf(file, sizeof(file), FOLIO_SD_ROOT "/.folio/progress/%016llx.l",
+                         (unsigned long long)folio_wr_path_hash(tmp));
+        if (n > 0 && n < (int)sizeof(file) && writable_path(file))
+            (void)unlink(file);
+        w->layout_invalidated = true;
+    }
+    return true;
 }
 static bool map_chapter(const manifest_t* m, const chapter_record_t* r, uint32_t target, bool reverse, uint32_t* result) {
     chapter_header_t h; FILE* f; if (!chapter_open(m, r, &f, &h)) return false;

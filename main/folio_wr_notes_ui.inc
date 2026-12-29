@@ -103,7 +103,7 @@ static EpdRect mark_sync_rect(void) {
     return (EpdRect){48,rows?252+144*(int)rows:628,588,96};
 }
 static void wr_note_submit(const char* text) {
-    wr_btn(done_rect(),"保存到本机",true,wr_ime_ready() && text[0]);
+    wr_btn(done_rect(),"保存到本机",wr_ime_ready() && text[0]);
 }
 static const char* mark_hint(const folio_wr_note_t* n) {
     if(n->state==FOLIO_WR_UNCERTAIN)return "上传结果待核对，请先下载本书笔记。";
@@ -195,7 +195,7 @@ static void mark_notebook(wr_annotation_view_t* v) {
         icon((EpdRect){607,r.y+66,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
         rule_at(48,r.y+131,588,RULE);
     }
-    wr_btn(mark_sync_rect(),"同步本书笔记",!v->count,true);
+    wr_btn(mark_sync_rect(),"同步本书笔记",true);
     wr_pager(v->page,v->count,WR_NOTE_PAGE);
 }
 static void mark_confirm(const folio_wr_note_t* n,bool drop) {
@@ -211,7 +211,7 @@ static void mark_confirm(const folio_wr_note_t* n,bool drop) {
         "本机这条记录将移除。重新下载本书笔记，可取回云端仍保留的版本。":
         local?"这条笔记尚未上传，删除后无法恢复。":
         "本次只在本机标记。要从微信读书删除，还需上传这条更改并再次确认。");
-    wr_btn((EpdRect){48,984,588,96},"取消",true,true);
+    wr_btn((EpdRect){48,984,588,96},"取消",true);
     wr_link(done_rect(),drop?"确认放弃本机更改":local?"确认删除":"标记为待删除",true);
 }
 static void draw_marks(void) {
@@ -234,8 +234,8 @@ static void draw_marks(void) {
     if(select){
         rule_at(48,top-20,588,RULE);
         label(48,top+52,636,26,MUTED,"笔记先保存在本机，上传时另行确认。");
-        wr_btn(wr_left(top+120),"划线",true,true);
-        wr_btn(wr_right(top+120),"写想法",false,true);
+        wr_btn(wr_left(top+120),"划线",true);
+        wr_btn(wr_right(top+120),"写想法",true);
         wr_link(done_rect(),"取消选择",true);return;
     }
     const char* hint=mark_hint(n);
@@ -248,8 +248,8 @@ static void draw_marks(void) {
     if(edit)wr_link(wr_right(top),thought?"修改想法":"写想法",true);
     if(mark_can_drop(n)||mark_writable(n))
         wr_link(wr_left(top+120),mark_can_drop(n)?"放弃本机更改":"删除",true);
-    if(pending)wr_btn(wr_right(top+120),n->op==FOLIO_WR_DELETE?"同步删除":"上传本条",true,true);
-    else if(n->state==FOLIO_WR_UNCERTAIN)wr_btn(wr_right(top+120),"核对云端",false,true);
+    if(pending)wr_btn(wr_right(top+120),n->op==FOLIO_WR_DELETE?"同步删除":"上传本条",true);
+    else if(n->state==FOLIO_WR_UNCERTAIN)wr_btn(wr_right(top+120),"核对云端",true);
     wr_link(done_rect(),"全部笔记",true);
 }
 static void marks_back(void) {

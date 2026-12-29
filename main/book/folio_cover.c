@@ -425,7 +425,9 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
     if (png) {
         if (!cover_png_header(bytes, size, &sw, &sh, &inflated, NULL)) return NULL;
         if (!cover_dimensions(sw, sh)) {
-            if (mode != COVER_ILLUSTRATION) return NULL;
+            // Large covers can use the same bounded row decoder as illustrations.
+            if (mode == COVER_DIRECT) return NULL;
+            nearest = true;
         } else if (mode == COVER_ILLUSTRATION && max_w <= 128 && max_h <= 128) {
             // Area sampling preserves thin strokes in inline character images.
             nearest = false;
@@ -435,7 +437,7 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
         int w = 0, h = 0, n = 0;
         if (!stbi_info_from_memory(bytes, (int)size, &w, &h, &n) || w <= 0 || h <= 0) return NULL;
         if (!cover_dimensions((unsigned)w,(unsigned)h)) {
-            if (mode != COVER_ILLUSTRATION && ((unsigned)w > COVER_DIM_MAX || (unsigned)h > COVER_DIM_MAX))
+            if (mode == COVER_DIRECT && ((unsigned)w > COVER_DIM_MAX || (unsigned)h > COVER_DIM_MAX))
                 return NULL;
             return folio_jpeg_fit(bytes,size,max_w,max_h,width,height);
         }
@@ -481,7 +483,7 @@ static uint8_t* cover_decode_target(const uint8_t* bytes, size_t size, unsigned*
 low_memory:
     // Retry only after releasing full-size JPEG planes. The streaming decoder
     // accepts baseline JPEG only and allocates a single display-sized plane.
-    if (!png && mode == COVER_ILLUSTRATION && !cover_cancelled())
+    if (!png && mode != COVER_DIRECT && !cover_cancelled())
         return folio_jpeg_fit(bytes, size, max_w, max_h, width, height);
     return NULL;
 }
@@ -650,7 +652,9 @@ bool folio_cover_prepare(const char* path) {
     if (!path || !*path || strlen(path)>=COVER_PATH || cover_cancelled()) return false;
     uint64_t stamp = cover_stamp(path);
     cover_book_t* book = cover_slot(path);
-    if (!book->used || strcmp(book->path,path) || book->stamp != stamp) {
+    // A prior read or decode failure must not survive an explicit rescan.
+    if (!book->used || strcmp(book->path,path) || book->stamp != stamp ||
+        (!book->image && !book->shelf_checked)) {
         cover_image_t* image = cover_load(path);
         if (!image && cover_cancelled()) return false;
         *book = (cover_book_t){.stamp = stamp, .image = image, .used = true};

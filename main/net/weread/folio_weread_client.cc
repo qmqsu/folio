@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <limits>
 #include <memory>
@@ -101,19 +102,35 @@ cJSON* field(cJSON* j, const char* k) { return cJSON_GetObjectItemCaseSensitive(
 // Normalize both book lists identically. This only preserves a hint; the
 // separate image client enforces the CDN allowlist and sends no credentials.
 std::string cover_hint(cJSON* book, size_t max_input) {
-    const char* raw = cJSON_GetStringValue(field(book, "cover"));
+    const auto artwork = [](cJSON* row) {
+        const char* value = cJSON_GetStringValue(field(row, "cover"));
+        return value && *value ? value : cJSON_GetStringValue(field(row, "coverUrl"));
+    };
+    const char* raw = artwork(book);
+    if (!raw || !*raw) {
+        cJSON* info = field(book, "bookInfo");
+        const char* id = cJSON_GetStringValue(field(book, "bookId"));
+        const char* other = cJSON_GetStringValue(field(info, "bookId"));
+        if (id && other && !strcmp(id, other)) raw = artwork(info);
+    }
     if (!raw || strnlen(raw, max_input + 1) > max_input) return {};
     std::string_view value(raw);
-    if (value.rfind("https://", 0) == 0) value.remove_prefix(8);
-    else if (value.rfind("http://", 0) == 0) value.remove_prefix(7);
+    for (unsigned char c : value) if (c <= 32 || c == 127 || c == '\\') return {};
+    const bool insecure = !strncasecmp(raw, "http://", 7);
+    if (!strncasecmp(raw, "https://", 8)) value.remove_prefix(8);
+    else if (insecure) value.remove_prefix(7);
     else if (value.rfind("//", 0) == 0) value.remove_prefix(2);
     else return {};
-    auto host = value.substr(0, value.find('/'));
+    const size_t slash = value.find('/');
+    if (slash == std::string_view::npos) return {};
+    auto host = value.substr(0, slash);
+    const std::string_view port = insecure ? ":80" : ":443";
+    if (host.size() > port.size() && host.substr(host.size() - port.size()) == port) host.remove_suffix(port.size());
     if (host.empty() || host.size() > 253 || host.find_first_of("@:#?") != std::string_view::npos)
         return {};
-    for (unsigned char c : value) if (c <= 32 || c == 127 || c == '\\') return {};
     std::string url("https://");
-    url.append(value.data(), value.size());
+    for (unsigned char c : host) url.push_back(static_cast<char>(std::tolower(c)));
+    url.append(value.data() + slash, value.size() - slash);
     return url;
 }
 bool json_shape(const std::string& s) {

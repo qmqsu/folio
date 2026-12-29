@@ -752,6 +752,146 @@ static void test_opening_decoration_and_media(void) {
     folio_reader_close(reader);
 }
 
+static bool mixed_info(const char* file, unsigned* w, unsigned* h, bool* transparent) {
+    *transparent = false;
+    bool chart = !strcmp(file, fixture_chart);
+    *w = chart ? 1500 : 900;
+    *h = chart ? 643 : 1200;
+    return true;
+}
+static void test_weread_picture_flow(void) {
+    const folio_weread_chapter_t toc[] = {{"a", "图文"}, {"b", "后记"}};
+    const char* raw[] = {
+        "<body><p>甲<img src='chart.png'/>乙</p><img src='photo.png'/><p>丙</p></body>",
+        "<body><p>丁</p><img src='photo.png'/><p>戊</p></body>"
+    };
+    char error[192], path[256];
+    folio_book_t book = {0};
+    folio_weread_cache_writer_t* writer = folio_weread_cache_begin("flow", "图文测试", "", toc, 2, error, sizeof(error));
+    assert(writer);
+    for (size_t i = 0; i < 2; ++i)
+        assert(folio_weread_cache_write_chapter(writer, i, (const uint8_t*)raw[i], strlen(raw[i]),
+                                               FOLIO_WEREAD_XHTML, error, sizeof(error)));
+    assert(folio_weread_cache_publish(writer, path, sizeof(path), error, sizeof(error)));
+    assert(folio_weread_cache_export(path, book.path, sizeof(book.path), error, sizeof(error)));
+    folio_reader_options_t options;
+    folio_reader_options_default(&options);
+    options.image_info = mixed_info;
+    options.underline = 1;
+    folio_reader_t* reader = folio_reader_open_with_options(&book, &font, &options);
+    assert(reader && reader->page->image_count == 2 && reader->page->placement_count == 3);
+    assert(reader->page->images[0].height == 96 && reader->page->images[1].height == 96);
+    uint64_t missing_layout = reader->layout_hash;
+    while (folio_reader_paginate_step(reader, 1)) {}
+    assert(folio_reader_page_total(reader, false) == 2);
+    uint32_t anchor = reader->page->placements[2].start;
+    assert(folio_reader_toggle_bookmark(reader) && folio_reader_seek_anchor(reader, anchor));
+    char key[17], tmp[256], layout[256];
+    strcpy(key, folio_reader_image_key(reader));
+    layout_path(reader, layout, sizeof(layout));
+    assert(!access(layout, F_OK));
+    folio_reader_close(reader);
+    // A partial repair installs just one image and keeps the original EPUB.
+    assert(write_fixture(book.path, "chart.png", key));
+    assert(folio_wr_aux(book.path, FOLIO_WEREAD_IMAGE_PART, tmp, sizeof(tmp)));
+    assert(!rename(fixture_chart, tmp) && folio_weread_install_image(writer, key));
+    assert(access(layout, F_OK) && errno == ENOENT);
+    reader = folio_reader_open_with_options(&book, &font, &options);
+    assert(reader && folio_reader_pagination_pending(reader) && folio_reader_is_bookmarked(reader));
+    assert(folio_reader_anchor(reader) == anchor && reader->page->image_count == 2);
+    assert(reader->page->images[0].height < 96 && reader->page->images[1].height == 96);
+    while (folio_reader_paginate_step(reader, 1)) {}
+    folio_reader_close(reader);
+    // An image-only repair regenerates the EPUB, not the progress identity.
+    assert(folio_weread_cache_images(writer, 0, write_fixture, book.path));
+    folio_weread_cache_close(writer);
+    char refreshed[256];
+    assert(folio_weread_cache_export(book.path, refreshed, sizeof(refreshed), error, sizeof(error)));
+    assert(!strcmp(refreshed, book.path));
+    reader = folio_reader_open_with_options(&book, &font, &options);
+    assert(reader && reader->layout_hash != missing_layout && folio_reader_pagination_pending(reader));
+    assert(folio_reader_anchor(reader) == anchor && folio_reader_is_bookmarked(reader));
+    const page_layout_t* page = reader->page;
+    assert(page->title_index == 1 && page->placement_count == 3 && page->line_count == 3);
+    const folio_reader_image_t* a = folio_reader_image_at(reader, 0);
+    const folio_reader_image_t* b = folio_reader_image_at(reader, 1);
+    assert(a && b && strcmp(a->key, b->key) && !folio_reader_image_at(reader, 2));
+    assert(a->height == a->width * 643 / 1500 && b->height > b->width);
+    for (unsigned i = 0; i < 3; ++i) {
+        const glyph_placement_t* g = &page->placements[i];
+        int top = g->baseline - page->ascent;
+        if (i) assert(top >= page->images[i-1].top + page->images[i-1].height);
+        if (i < 2) assert(top + page->font_height < page->images[i].top);
+        assert(top + page->font_height <= screen_height - BOTTOM_MARGIN);
+        uint32_t start, end;
+        assert(folio_reader_text_hit(reader, g->x, top + 1, &start, &end));
+        assert(start == g->start && end == g->end);
+        if (i < 2) assert(!folio_reader_text_hit(reader, screen_width/2, page->images[i].top + 1, &start, &end));
+    }
+    uint8_t frame = 0;
+    folio_reader_draw(reader, &frame);
+    assert(folio_reader_next(reader) && reader->page->image_count == 1 && reader->page->placement_count == 2);
+    assert(folio_reader_previous(reader) && reader->page->image_count == 2);
+    options.viewport_height = 330;
+    options.viewport_width = 480;
+    assert(folio_reader_set_options(reader, &options));
+    while (folio_reader_paginate_step(reader, 1)) {}
+    uint32_t total = folio_reader_page_total(reader, false);
+    assert(total > 2 && folio_reader_jump_chapter(reader, 0));
+    unsigned pages = 0, images = 0, glyphs = 0;
+    do {
+        page = reader->page;
+        assert(page->end > page->start && page->placement_count + page->image_count > 0);
+        ++pages;
+        images += page->image_count;
+        glyphs += page->placement_count;
+        for (unsigned i = 0; i < page->image_count; ++i)
+            assert(page->images[i].top + page->images[i].height <= options.viewport_height - BOTTOM_MARGIN);
+    } while (folio_reader_next(reader));
+    assert(total == pages && images == 3 && glyphs == 5 && !*folio_reader_error(reader));
+    while (folio_reader_previous(reader)) --pages;
+    assert(pages == 1 && folio_reader_is_bookmarked(reader));
+    folio_reader_close(reader);
+    puts("WeRead: mixed text, portrait and wide illustrations, repair reflow, hit tests and bookmarks passed");
+}
+
+static void test_weread_picture_edges(void) {
+    const folio_weread_chapter_t toc[] = {{"a", "第二章 图"}, {"b", "图注"}};
+    const char* raw[] = {
+        "<body><h1>第二章 图</h1><img src='photo.png'/><p>下</p></body>",
+        "<body><p>上<span data-wr-footernote='图注说明'/><img src='chart.png'/>下</p></body>"
+    };
+    char error[192];
+    folio_book_t book = {0};
+    folio_weread_cache_writer_t* writer = folio_weread_cache_begin("edges", "图注", "", toc, 2, error, sizeof(error));
+    assert(writer);
+    for (size_t i = 0; i < 2; ++i)
+        assert(folio_weread_cache_write_chapter(writer, i, (const uint8_t*)raw[i], strlen(raw[i]),
+                                               FOLIO_WEREAD_XHTML, error, sizeof(error)));
+    assert(folio_weread_cache_publish(writer, book.path, sizeof(book.path), error, sizeof(error)));
+    for (size_t i = 0; i < 2; ++i) assert(folio_weread_cache_images(writer, i, write_fixture, book.path));
+    folio_weread_cache_close(writer);
+    folio_reader_options_t options;
+    folio_reader_options_default(&options);
+    options.image_info = mixed_info;
+    options.viewport_height = 300;
+    folio_reader_t* reader = folio_reader_open_with_options(&book, &font, &options);
+    assert(reader && reader->page->title_index == 1 && reader->page->image_count == 1);
+    const folio_reader_image_t* image = folio_reader_image_at(reader, 0);
+    assert(image->top > TOP_MARGIN && image->height > image->width);
+    assert(reader->page->placement_count == 1 && reader->page->placements[0].codepoint == 0x4e0b);
+    assert(folio_reader_next(reader) && reader->page->image_count == 1);
+    image = folio_reader_image_at(reader, 0);
+    const glyph_placement_t* g = reader->page->placements;
+    assert(reader->page->placement_count == 3 && g[0].codepoint == 0x4e0a && g[2].codepoint == 0x4e0b);
+    assert(g[0].baseline < image->top && g[1].baseline > image->top + image->height);
+    const char* note = folio_reader_note_at(reader, g[1].x, g[1].baseline - 1);
+    char body[64];
+    assert(note && folio_reader_note_text(reader, note, body, sizeof(body)) && !strcmp(body, "图注说明"));
+    assert(!folio_reader_next(reader) && folio_reader_previous(reader) && reader->page->image_count == 1);
+    folio_reader_close(reader);
+}
+
 static void test_weread_annotations(void) {
     const folio_weread_chapter_t toc[] = {{"n1","Notes"}, {"n2","Other"}};
     const char* raw =
@@ -1089,6 +1229,8 @@ int main(void) {
     test_reflow_seek_epub();
     test_weread_reader();
     test_opening_decoration_and_media();
+    test_weread_picture_flow();
+    test_weread_picture_edges();
     test_weread_annotations();
     test_note_reflow();
     test_empty_frontmatter_boundary();

@@ -11,6 +11,7 @@ extern "C" {
 #include "folio_storage.h"
 #include "folio_catalog.h"
 #include "folio_weread_cache.h"
+#include "folio_zip.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
@@ -213,6 +214,7 @@ static void reset_store_search();
 // Worker only. Never expose download URLs to the UI or retain an offscreen queue.
 struct CoverJob {
     std::string id, url, path;
+    bool retry=false;
 };
 static std::vector<CoverJob> cover_jobs;
 static size_t cover_cursor;
@@ -493,7 +495,7 @@ static bool reader_owner_digest(uint8_t out[32]) {
 static bool transient_read_error(ErrorCode code){
     return code==ErrorCode::Transport||code==ErrorCode::Timeout||code==ErrorCode::NameResolution||code==ErrorCode::Connection;
 }
-static bool connected(bool downloading = false) {
+static bool connected(bool downloading = false, bool quiet = false) {
     folio_network_status_t net;folio_network_get_status(&net);
     if(!net.connected && net.connecting){
         work("正在连接 Wi-Fi");
@@ -504,6 +506,7 @@ static bool connected(bool downloading = false) {
     }
     if(cancelled(nullptr))return false;
     if (!net.connected || !net.clock_valid) {
+        if (quiet) return false;
         publish(downloading ? FOLIO_WR_DOWNLOAD_ERROR : FOLIO_WR_ERROR,
                 !net.connected ? "Wi-Fi 已断开，请重试或检查网络设置。" : "请先在日期与时间页面校准时间。");
         return false;
@@ -597,7 +600,7 @@ static void poll_login(const char* otp) {
         if(busy)publish(FOLIO_WR_LOGIN,"请继续在手机上确认登录。");
     }
 }
-static bool fetch_cover(const Book& book,bool* changed=nullptr);
+static bool fetch_cover(const Book& book,bool* changed=nullptr,bool online=true);
 static void choose_book(size_t index,bool sync_only=false) {
     StageTimer timing("choose-book");
     retry_task=RetryTask::Book;retry_book=index;retry_sync_only=sync_only;
@@ -646,81 +649,12 @@ static bool cover_host(const std::string& url) {
     for(const char* domain:domains){size_t n=strlen(domain);if(host==domain || (host.size()>n && host[host.size()-n-1]=='.' && host.compare(host.size()-n,n,domain)==0))return true;}
     return false;
 }
-static esp_err_t retry_after_header(esp_http_client_event_t* event) {
-    if(event->event_id==HTTP_EVENT_ON_HEADER && event->header_key && !strcasecmp(event->header_key,"Retry-After")){
-        auto* until=static_cast<uint32_t*>(event->user_data);
-        *until=std::max(*until,RetryAfterUtc(event->header_value,std::time(nullptr)));
-    }
-    return ESP_OK;
-}
-static bool fetch_cover(const Book& book,bool* changed) {
-    if(changed)*changed=false;
-    // Separate unauthenticated client: never send WeRead cookies to image CDN.
-    if(!book_path[0] || !cover_host(book.cover) || stopping)return false;
-    StorageLock lock;if(!lock.held)return false;
-    char temporary[288],target[288],other[288],error[80];
-    for(const char* suffix:{".png",".jpg"}){
-        char filename[24];snprintf(filename,sizeof(filename),"cover%s",suffix);
-        if(!folio_wr_aux(book_path,filename,target,sizeof(target)))return false;
-        if(folio_storage_validate_parent(target,error,sizeof(error))){
-            FILE* cached=fopen(target,"rb");
-            if(cached){unsigned char signature[8]{};size_t n=fread(signature,1,8,cached);fclose(cached);
-                if(n==8 && (!memcmp(signature,"\x89PNG\r\n\x1a\n",8) || (signature[0]==0xff && signature[1]==0xd8)))return true;}
-        }
-    }
-    if(!folio_wr_aux(book_path,"cover.tmp",temporary,sizeof(temporary)))return false;
-    if(!folio_storage_validate_parent(temporary,error,sizeof(error)))return false;
-    uint32_t until=0;
-    esp_http_client_config_t config{};config.event_handler=retry_after_header;config.user_data=&until;
-    config.url=book.cover.c_str();config.timeout_ms=5000;
-    config.crt_bundle_attach=esp_crt_bundle_attach;config.disable_auto_redirect=true;
-    config.buffer_size=2048;config.buffer_size_tx=1024;
-    esp_http_client_handle_t http=esp_http_client_init(&config);if(!http)return false;
-    int64_t deadline=esp_timer_get_time()+INT64_C(12000000);
-    FILE* file=nullptr;bool okay=esp_http_client_open(http,0)==ESP_OK && !cancelled(nullptr) && esp_timer_get_time()<deadline;
-    if(okay)okay=esp_http_client_set_timeout_ms(http,2000)==ESP_OK;
-    int64_t length=-1;
-    while(okay && !cancelled(nullptr) && esp_timer_get_time()<deadline){
-        length=esp_http_client_fetch_headers(http);
-        if(length==-ESP_ERR_HTTP_EAGAIN)continue;
-        break;
-    }
-    if(okay && esp_http_client_get_status_code(http)==429){
-        esp_http_client_close(http);esp_http_client_cleanup(http);
-        Error error;error.http_status=429;error.retry_after_utc=until;fail(error);return false;
-    }
-    okay=okay && esp_http_client_get_status_code(http)==200 && length>=0 && length<=2*1024*1024;
-    if(okay){file=fopen(temporary,"wb");okay=file!=nullptr;}
-    unsigned char buffer[2048],signature[8]{};size_t total=0;
-    while(okay && !cancelled(nullptr) && esp_timer_get_time()<deadline){
-        int n=esp_http_client_read(http,(char*)buffer,sizeof(buffer));
-        if(n==-ESP_ERR_HTTP_EAGAIN)continue;
-        if(n<0){okay=false;break;}if(!n){okay=esp_http_client_is_complete_data_received(http);break;}
-        for(int i=0;i<n && total+(size_t)i<sizeof(signature);++i)signature[total+i]=buffer[i];
-        total+=(size_t)n;if(total>2*1024*1024 || fwrite(buffer,1,(size_t)n,file)!=(size_t)n){okay=false;break;}
-    }
-    okay=okay && !cancelled(nullptr) && esp_timer_get_time()<deadline && total>8 && (length<=0 || (uint64_t)length==total);
-    bool png=!memcmp(signature,"\x89PNG\r\n\x1a\n",8),jpeg=signature[0]==0xff && signature[1]==0xd8;
-    okay=okay && (png || jpeg);
-    if(file){if(fflush(file) || fsync(fileno(file)))okay=false;if(fclose(file))okay=false;}
-    esp_http_client_close(http);esp_http_client_cleanup(http);
-    if(!folio_wr_aux(book_path,png?"cover.png":"cover.jpg",target,sizeof(target)))return false;
-    if(okay && folio_storage_validate_parent(target,error,sizeof(error)) && (unlink(target)==0 || errno==ENOENT) && rename(temporary,target)==0){
-        if(changed)*changed=true;
-        (void)folio_wr_aux(book_path,png?"cover.jpg":"cover.png",other,sizeof(other));
-        if(folio_storage_validate_parent(other,error,sizeof(error)))unlink(other);
-    }else {okay=false;unlink(temporary);}
-#ifdef ESP_PLATFORM
-    ESP_LOGI("folio_weread","Cover fetch: saved=%u bytes=%u",okay,(unsigned)total);
-#endif
-    return okay;
-}
 #include "folio_weread_images.inc"
 
 // One shared, bounded cache. A page preview never creates a download directory,
 // touches the shelf index, starts Wi-Fi or sends a session cookie.
 #define PREVIEW_DIR FOLIO_SD_ROOT "/.folio/weread/thumbs"
-constexpr size_t kPreviewBytes=256*1024, kPreviewFiles=64;
+constexpr size_t kPreviewBytes=2*1024*1024, kPreviewFiles=64, kPreviewBudget=16*1024*1024;
 static bool cover_interrupted() {
     if(cancelled(nullptr) || access_pause!=AccessPause::None)return true;
     portENTER_CRITICAL(&status_mux);
@@ -744,10 +678,10 @@ static void find_cover(CoverJob& job) {
     StorageLock lock;
     char identity[256],path[256];
     if(!lock.held || !folio_weread_cache_path(job.id.c_str(),identity,sizeof(identity)))return;
-    for(const char* name:{"cover.png","cover.jpg"}){
+    for(const char* name:{"cover.jpg","cover.png","cover.jpeg"}){
         if(cover_interrupted())return;
         if(folio_wr_aux(identity,name,path,sizeof(path)) && strlen(path)<sizeof(status.cover_path) &&
-           valid_cover(path,2*1024*1024)){job.path=path;return;}
+           valid_cover(path,kPreviewBytes)){job.path=path;return;}
     }
     const auto stem=preview_stem(job);
     if(stem.empty())return;
@@ -758,15 +692,14 @@ static void find_cover(CoverJob& job) {
         }
     }
 }
-// Evict only our own named files, never any path still displayed on this page.
-static bool preview_room(const char* target) {
-    struct stat st{};
-    if(!stat(target,&st))return S_ISREG(st.st_mode);
-    if(errno!=ENOENT)return false;
+// Count both files and bytes so a few large covers do not grow the TF cache.
+// Never evict a visible page, an unrecognized name or a non-regular file.
+static bool preview_room(const std::string& target,size_t bytes) {
     std::unique_ptr<DIR,decltype(&closedir)> dir(opendir(PREVIEW_DIR),closedir);
-    if(!dir)return false;
-    size_t files=0,visited=0;
-    char victim[sizeof(status.cover_path)]{};
+    if(!dir || bytes>kPreviewBytes)return false;
+    size_t files=1,visited=0;
+    struct Victim { std::string path; size_t size; };
+    std::vector<Victim> victims;
     while(true){
         errno=0;
         auto* entry=readdir(dir.get());
@@ -775,131 +708,261 @@ static bool preview_room(const char* target) {
         const char* name=entry->d_name;
         if(strlen(name)!=36 || strspn(name,"0123456789abcdef")!=32 ||
            (strcmp(name+32,".jpg") && strcmp(name+32,".png")))continue;
-        if(++files>kPreviewFiles)return false;
-        if(*victim)continue;
-        int size=snprintf(victim,sizeof(victim),PREVIEW_DIR "/%s",name);
-        if(size<=0 || (size_t)size>=sizeof(victim))return false;
-        for(const auto& visible:cover_jobs)if(visible.path==victim){victim[0]=0;break;}
+        std::string path=PREVIEW_DIR "/";
+        path+=name;
+        if(path==target)continue;
+        struct stat info{};
+        if(stat(path.c_str(),&info) || !S_ISREG(info.st_mode) || info.st_size<0 ||
+           (uint64_t)info.st_size>kPreviewBytes || ++files>kPreviewFiles+1)return false;
+        bytes+=(size_t)info.st_size;
+        bool visible=false;
+        for(const auto& job:cover_jobs)if(job.path==path){visible=true;break;}
+        if(!visible)victims.push_back({std::move(path),(size_t)info.st_size});
     }
     dir.reset();
-    return files<kPreviewFiles || (*victim && folio_storage_validate_parent(victim,nullptr,0) && unlink(victim)==0);
-}
-static bool save_preview(CoverJob& job,const uint8_t* data,size_t bytes) {
-    if(!data || bytes<9 || bytes>kPreviewBytes || cover_interrupted())return false;
-    bool png=!memcmp(data,"\x89PNG\r\n\x1a\n",8);
-    if(!png && (data[0]!=0xff || data[1]!=0xd8 || data[2]!=0xff))return false;
-    auto path=preview_stem(job);
-    if(path.empty())return false;
-    path+=png?".png":".jpg";
-    StorageLock lock;
-    constexpr const char* temp=PREVIEW_DIR "/incoming.tmp";
-    if(!lock.held || path.size()>=sizeof(status.cover_path) || cover_interrupted() ||
-       !folio_storage_validate_parent(PREVIEW_DIR,nullptr,0) ||
-       (mkdir(PREVIEW_DIR,0777) && errno!=EEXIST) ||
-       !folio_storage_validate_parent(temp,nullptr,0) ||
-       !folio_storage_validate_parent(path.c_str(),nullptr,0) ||
-       (unlink(temp) && errno!=ENOENT))return false;
-    int fd=open(temp,O_WRONLY|O_CREAT|O_EXCL,0600);
-    if(fd<0)return false;
-    bool okay=write(fd,data,bytes)==(ssize_t)bytes && !fsync(fd);
-    if(close(fd))okay=false;
-    if(!okay || cover_interrupted() || !folio_cover_validate_file(temp) || cover_interrupted() ||
-       !preview_room(path.c_str()) || (unlink(path.c_str()) && errno!=ENOENT) || rename(temp,path.c_str())){
-        unlink(temp);return false;
+    for(const auto& victim:victims){
+        if(files<=kPreviewFiles && bytes<=kPreviewBudget)break;
+        if(cover_interrupted() || !folio_storage_validate_parent(victim.path.c_str(),nullptr,0) ||
+           unlink(victim.path.c_str()))return false;
+        --files;
+        bytes-=victim.size;
     }
-    job.path=std::move(path);
-    return true;
+    return files<=kPreviewFiles && bytes<=kPreviewBudget;
 }
 
-struct PreviewHttp {
+struct CoverHttp {
     esp_http_client_handle_t handle;
-    ~PreviewHttp(){if(handle){esp_http_client_close(handle);esp_http_client_cleanup(handle);}}
+    void close(){
+        if(handle){esp_http_client_close(handle);esp_http_client_cleanup(handle);handle=nullptr;}
+    }
+    ~CoverHttp(){close();}
 };
-static void request_preview(CoverJob& job,std::string url,int64_t deadline,bool& denied) {
+struct CoverStaging {
+    char path[256]{};
+    int fd=-1;
+    bool owned=false;
+    ~CoverStaging(){
+        StorageLock lock;
+        if(fd>=0)close(fd);
+        if(owned && lock.held)unlink(path);
+    }
+    bool begin(bool preview) {
+        StorageLock lock;
+        if(!lock.held)return false;
+        if(preview){
+            if(!folio_storage_validate_parent(PREVIEW_DIR,nullptr,0) ||
+               (mkdir(PREVIEW_DIR,0777) && errno!=EEXIST))return false;
+            copy(path,PREVIEW_DIR "/incoming.tmp");
+        }else if(!folio_wr_aux(book_path,"cover.tmp",path,sizeof(path)))return false;
+        if(!folio_storage_validate_parent(path,nullptr,0) || (unlink(path) && errno!=ENOENT))return false;
+        fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0600);
+        owned=fd>=0;
+        return owned;
+    }
+    bool finish(CoverJob& job,bool preview,size_t bytes,bool png) {
+        StorageLock lock;
+        if(!lock.held || fsync(fd))return false;
+        int result=close(fd);
+        fd=-1;
+        if(result || !valid_cover(path,kPreviewBytes) || cancelled(nullptr))return false;
+        std::string target;
+        if(preview){
+            target=preview_stem(job);
+            if(target.empty() || cover_interrupted())return false;
+            target+=png?".png":".jpg";
+        }else{
+            char name[256];
+            if(!folio_wr_aux(book_path,png?"cover.png":"cover.jpg",name,sizeof(name)))return false;
+            target=name;
+        }
+        if(!folio_storage_validate_parent(target.c_str(),nullptr,0) ||
+           (preview && (target.size()>=sizeof(status.cover_path) || !preview_room(target,bytes) || cover_interrupted())) ||
+           (unlink(target.c_str()) && errno!=ENOENT) || rename(path,target.c_str()))return false;
+        owned=false;
+        if(!preview){
+            char other[256];
+            if(folio_wr_aux(book_path,png?"cover.jpg":"cover.png",other,sizeof(other)) &&
+               folio_storage_validate_parent(other,nullptr,0))unlink(other);
+        }
+        job.path=std::move(target);
+        return true;
+    }
+};
+enum class CoverResult { Saved, Missing, Transient, Denied };
+static bool cover_active(bool preview,int64_t deadline) {
+    return esp_timer_get_time()<deadline && !cancelled(nullptr) && access_pause==AccessPause::None &&
+        (!preview || !cover_interrupted());
+}
+// Stream into a private temporary file. No network wait holds the storage lock,
+// and the TLS handle is released before the shared image decoder is used.
+static CoverResult copy_cover(CoverJob& job,bool preview,CoverHttp& http,FILE* cached,
+                              size_t length,int64_t deadline) {
+    if(length>kPreviewBytes)return CoverResult::Missing;
+    CoverStaging staged;
+    if(!staged.begin(preview))return CoverResult::Missing;
+    constexpr size_t chunk=8192;
+    auto buffer=std::make_unique<uint8_t[]>(chunk);
+    size_t total=0,filled=0;
+    bool png=false;
+    while(cover_active(preview,deadline)){
+        int n=0;
+        if(cached){
+            StorageLock lock;
+            if(!lock.held)return CoverResult::Missing;
+            n=(int)fread(buffer.get()+filled,1,chunk-filled,cached);
+            if(!n && ferror(cached))return CoverResult::Missing;
+        }else{
+            n=esp_http_client_read(http.handle,(char*)buffer.get()+filled,(int)std::min<size_t>(2048,chunk-filled));
+            if(n==-ESP_ERR_HTTP_EAGAIN){vTaskDelay(1);continue;}
+            if(n<0 || (!n && !esp_http_client_is_complete_data_received(http.handle)))return CoverResult::Transient;
+        }
+        if((size_t)n>kPreviewBytes-total || (size_t)n>chunk-filled)return CoverResult::Missing;
+        filled+=(size_t)n;
+        total+=(size_t)n;
+        if(filled && (!n || filled==chunk)){
+            if(total==filled){
+                if(filled<9)return CoverResult::Missing;
+                png=!memcmp(buffer.get(),"\x89PNG\r\n\x1a\n",8);
+                if(!png && memcmp(buffer.get(),"\xff\xd8\xff",3))return CoverResult::Missing;
+            }
+            StorageLock lock;
+            if(!lock.held || write(staged.fd,buffer.get(),filled)!=(ssize_t)filled)return CoverResult::Missing;
+            filled=0;
+        }
+        if(!n){
+            http.close();
+            if(length && total!=length)return CoverResult::Transient;
+            return total>8 && cover_active(preview,deadline) && staged.finish(job,preview,total,png)
+                ? CoverResult::Saved : CoverResult::Missing;
+        }
+    }
+    return CoverResult::Transient;
+}
+static CoverResult request_cover(CoverJob& job,std::string url,int64_t deadline,bool preview) {
     auto headers=std::make_unique<ImageHeaders>();
-    auto active=[&](){return !cover_interrupted() && esp_timer_get_time()<deadline;};
-    for(unsigned hop=0;hop<3 && active() && !url.empty();++hop){
-        if(!cover_host(url))return;
+    auto active=[&](){return cover_active(preview,deadline);};
+    for(unsigned hop=0;hop<3 && active();++hop){
+        if(!cover_host(url))return CoverResult::Denied;
         headers->location[0]=0;headers->retry_after=0;
         esp_http_client_config_t cfg{};
-        cfg.url=url.c_str();cfg.timeout_ms=250;cfg.disable_auto_redirect=true;
+        cfg.url=url.c_str();cfg.timeout_ms=preview?250:5000;cfg.disable_auto_redirect=true;
 #ifdef ESP_PLATFORM
-        cfg.is_async=true; // Poll TLS in the existing worker so navigation can preempt it.
+        cfg.is_async=preview;
 #endif
         cfg.buffer_size=2048;cfg.buffer_size_tx=url.size()>1024?3072:1536;
         cfg.crt_bundle_attach=esp_crt_bundle_attach;
         cfg.event_handler=image_header;cfg.user_data=headers.get();
-        PreviewHttp http{esp_http_client_init(&cfg)};
+        CoverHttp http{esp_http_client_init(&cfg)};
         auto h=http.handle;
         if(!h || esp_http_client_set_header(h,"Accept","image/jpeg,image/png")!=ESP_OK ||
-           esp_http_client_set_header(h,"Accept-Encoding","identity")!=ESP_OK)return;
+           esp_http_client_set_header(h,"Accept-Encoding","identity")!=ESP_OK)return CoverResult::Transient;
         while(active()){
             auto rc=esp_http_client_open(h,0);
             if(rc==ESP_OK)break;
-            if(rc!=ESP_ERR_HTTP_EAGAIN)return;
+            if(rc!=ESP_ERR_HTTP_EAGAIN)return CoverResult::Transient;
             vTaskDelay(1);
         }
+        if(!active() || (!preview && esp_http_client_set_timeout_ms(h,2000)!=ESP_OK))return CoverResult::Transient;
         int64_t length=-1;
         while(active()){
             length=esp_http_client_fetch_headers(h);
             if(length!=-ESP_ERR_HTTP_EAGAIN)break;
             vTaskDelay(1);
         }
-        if(!active())return;
+        if(!active())return CoverResult::Transient;
         int code=esp_http_client_get_status_code(h);
         if(code==401 || code==403 || code==429){
-            denied=true;
             if(code==429){
+                http.close();
                 Error error;error.http_status=429;error.retry_after_utc=headers->retry_after;
                 fail(error,false);
             }
-            return;
+            return CoverResult::Denied;
         }
         if(code>=300 && code<400 && headers->location[0]){
             url=media_url(headers->location,url);continue;
         }
-        if(code!=200 || length<0 || (uint64_t)length>kPreviewBytes)return;
-        const size_t limit=length?(size_t)length:kPreviewBytes;
-#ifdef ESP_PLATFORM
-        auto raw=static_cast<uint8_t*>(heap_caps_malloc(limit+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-#else
-        auto raw=static_cast<uint8_t*>(malloc(limit+1));
-#endif
-        std::unique_ptr<uint8_t,decltype(&free)> bytes(raw,free);
-        if(!raw)return;
-        size_t total=0;
-        while(active()){
-            int n=esp_http_client_read(h,(char*)raw+total,(int)std::min<size_t>(2048,limit+1-total));
-            if(n==-ESP_ERR_HTTP_EAGAIN){vTaskDelay(1);continue;}
-            if(n<0 || (size_t)n>limit-total)return;
-            if(!n){
-                if(esp_http_client_is_complete_data_received(h) && (!length || total==limit) && active())
-                    save_preview(job,raw,total);
-                return;
-            }
-            total+=(size_t)n;
-        }
-        return;
+        if(code<=0 || code==408 || code>=500 || length<0)return CoverResult::Transient;
+        if(code!=200 || (uint64_t)length>kPreviewBytes)return CoverResult::Missing;
+        return copy_cover(job,preview,http,nullptr,(size_t)length,deadline);
     }
+    return active()?CoverResult::Missing:CoverResult::Transient;
 }
 static void fetch_preview(CoverJob& job) {
+    job.retry=false;
     if(preview_stem(job).empty())return;
     const auto original=media_url(job.url);
     const int64_t deadline=esp_timer_get_time()+INT64_C(6000000);
-    bool denied=false;
-    // Use the 250px variant only on known cover hosts. Never alter query values.
-    if(original.rfind("https://cdn.weread.qq.com/",0)==0 ||
-       original.rfind("https://wfqqreader-1252317822.image.myqcloud.com/cover/",0)==0){
-        size_t query=original.find('?');
-        const auto slash=original.rfind('/',query);
+    // A query may sign the entire path. Never rewrite an authenticated URL.
+    if(original.find('?')==std::string::npos && (original.rfind("https://cdn.weread.qq.com/",0)==0 ||
+       original.rfind("https://wfqqreader-1252317822.image.myqcloud.com/cover/",0)==0)){
+        const auto slash=original.rfind('/');
         if(slash!=std::string::npos && original.compare(slash,3,"/s_")==0){
             std::string larger=original;
             larger.replace(slash,3,"/t6_");
-            request_preview(job,std::move(larger),deadline,denied);
-            if(!job.path.empty() || denied || cover_interrupted())return;
+            const auto result=request_cover(job,std::move(larger),deadline,true);
+            if(result==CoverResult::Saved || result==CoverResult::Denied || cover_interrupted())return;
         }
     }
-    request_preview(job,original,deadline,denied);
+    job.retry=request_cover(job,original,deadline,true)==CoverResult::Transient;
+}
+// The exported EPUB may be the last valid copy after a damaged sidecar or
+// a restore from backup. Check only our own named member and verify its CRC.
+static bool embedded_cover(CoverJob& job) {
+    const char* suffix=strrchr(book_path,'.');
+    if(!suffix || strcasecmp(suffix,".epub") || !folio_storage_validate_parent(book_path,nullptr,0))return false;
+    folio_zip_t epub{};
+    if(!folio_zip_open_directory(book_path,&epub,nullptr,0))return false;
+    std::unique_ptr<folio_zip_t,decltype(&folio_zip_close)> cleanup(&epub,folio_zip_close);
+    auto save=[](void* context,const uint8_t* data,size_t n) {
+        int fd=static_cast<CoverStaging*>(context)->fd;
+        return !cancelled(nullptr) && write(fd,data,n)==(ssize_t)n;
+    };
+    for(const char* name:{"OEBPS/cover.jpg","OEBPS/cover.png","OEBPS/cover.jpeg"}){
+        const auto* member=folio_zip_find(&epub,name);
+        if(!member || member->size<=8 || member->size>kPreviewBytes)continue;
+        CoverStaging staged;
+        if(staged.begin(false) && folio_zip_stream(&epub,member,save,&staged) &&
+           staged.finish(job,false,member->size,strstr(name,".png")!=nullptr))return true;
+    }
+    return false;
+}
+static bool fetch_cover(const Book& book,bool* changed,bool online) {
+    if(changed)*changed=false;
+    if(!book_path[0] || cancelled(nullptr) || access_pause!=AccessPause::None)return false;
+    CoverJob job{book.id,book.cover,{}};
+    {
+        StorageLock lock;
+        char id[64],path[256];
+        if(!lock.held || !folio_wr_path_id(book_path,id,sizeof(id)) || book.id!=id)return false;
+        for(const char* name:{"cover.jpg","cover.png","cover.jpeg"}){
+            if(folio_wr_aux(book_path,name,path,sizeof(path)) && valid_cover(path,kPreviewBytes))return true;
+        }
+        if(embedded_cover(job)){
+            if(changed)*changed=true;
+            return true;
+        }
+        // Reuse a validated preview for this exact book and URL when exporting
+        // or repairing a previously downloaded book, even if its URL has expired.
+        const auto stem=preview_stem(job);
+        if(stem.empty())return false;
+        for(const char* suffix:{".png",".jpg"}){
+            const auto cached=stem+suffix;
+            if(!valid_cover(cached.c_str(),kPreviewBytes))continue;
+            auto file=open_file(cached.c_str(),"rb");
+            CoverHttp none{nullptr};
+            const auto deadline=esp_timer_get_time()+INT64_C(12000000);
+            if(file && copy_cover(job,false,none,file.get(),0,deadline)==CoverResult::Saved){
+                if(changed)*changed=true;
+                return true;
+            }
+        }
+    }
+    if(!online)return false;
+    const auto deadline=esp_timer_get_time()+INT64_C(12000000);
+    bool okay=request_cover(job,media_url(job.url),deadline,false)==CoverResult::Saved;
+    if(changed)*changed=okay;
+    return okay;
 }
 
 // Publish the offline pass together, outside the shared decoder lock. The UI
@@ -922,16 +985,16 @@ static void publish_covers() {
     portEXIT_CRITICAL(&status_mux);
 }
 // First pass is offline, so a slow CDN cannot hide covers already on the card.
-// In the second pass attempt at most one transfer per queue timeout.
+// Defer one retry on transport failures until all visible books had a turn.
 static void idle_covers() noexcept {
     const size_t count=cover_jobs.size();
-    if(cover_cursor>=2*count || cover_interrupted() || !client.LoggedIn())return;
+    if(cover_cursor>=3*count || cover_interrupted() || !client.LoggedIn())return;
     try {
-        while(cover_cursor<2*count && !cover_interrupted()){
+        while(cover_cursor<3*count && !cover_interrupted()){
             size_t index=cover_cursor%count;
             auto& job=cover_jobs[index];
             const bool remote=cover_cursor>=count;
-            if(remote && (job.url.empty() || !job.path.empty())){++cover_cursor;continue;}
+            if(remote && (job.url.empty() || !job.path.empty() || (cover_cursor>=2*count && !job.retry))){++cover_cursor;continue;}
             if(remote){
                 folio_network_status_t net{};folio_network_get_status(&net);
                 if(!net.connected || !net.clock_valid)return;
@@ -946,10 +1009,12 @@ static void idle_covers() noexcept {
                 return;
             }
         }
-    }catch(...){cover_cursor=2*count;} // A missing cover must not take down navigation.
+    }catch(...){cover_cursor=3*count;} // A missing cover must not take down navigation.
 }
 
-static bool check_illustrations(folio_weread_cache_writer_t* writer, size_t first, size_t end) {
+static const Chapter* find_chapter(const char* uid);
+static bool check_illustrations(folio_weread_cache_writer_t* writer, size_t first, size_t end,
+                                ImageRepair* repair = nullptr) {
     // Image requests have their own HTTPS client. Release the text connection
     // before allocating another TLS session on the device.
     client.Disconnect();
@@ -961,8 +1026,19 @@ static bool check_illustrations(folio_weread_cache_writer_t* writer, size_t firs
     bool complete = true;
     for (size_t i = first; i < end; ++i) {
         if (cancelled(nullptr) || access_pause != AccessPause::None) return false;
-        if (folio_weread_cache_has_chapter(writer, i) && !download_images(writer, i))
-            complete = false;
+        if (folio_weread_cache_has_chapter(writer, i)) {
+            // A revised TOC may move chapters or remove one. Never pair the
+            // cached text with an unrelated chapter's resource archive.
+            const Chapter* source = nullptr;
+            if (!repair) source = &chapters[i];
+            else if (const char* uid = folio_weread_cache_image_uid(writer, i)) {
+                source = i < chapters.size() && chapters[i].uid == uid ? &chapters[i] : find_chapter(uid);
+            }
+            if (!download_images(writer, i, source, repair)) {
+                complete = false;
+                if (repair && !repair->first_failure) repair->first_failure = i + 1;
+            }
+        }
         portENTER_CRITICAL(&status_mux);
         status.completed = (uint32_t)(i - first + 1);
         ++status.revision;
@@ -977,17 +1053,21 @@ static void repair_images(size_t first) {
     if (selected == SIZE_MAX || chapters.empty()) return;
     download_first = first;
     download_action = FOLIO_WR_REPAIR_IMAGES;
-    if (!connected(true)) return;
+    ImageRepair repair;
+    repair.online = connected(true, true);
+    if (cancelled(nullptr)) return;
     publish(FOLIO_WR_WORK, "正在核对已下载的章节", true);
     char error[192]{}, exported[256];
-    std::vector<const char*> uids;
-    uids.reserve(chapters.size());
-    for (const auto& chapter : chapters) uids.push_back(chapter.uid.c_str());
     std::unique_ptr<folio_weread_cache_writer_t, WriterCloser> writer(
-        folio_weread_cache_open_images(active_book.id.c_str(), uids.data(), uids.size(), error, sizeof(error)));
+        folio_weread_cache_open_images(active_book.id.c_str(), &repair.count, error, sizeof(error)));
     if (!writer) { publish(FOLIO_WR_DOWNLOAD_ERROR, error); return; }
-    bool complete = check_illustrations(writer.get(), 0, chapters.size());
+    bool complete = check_illustrations(writer.get(), 0, repair.count, &repair);
+    // FatFs cannot rename an open file. Release the old archive before export.
+    folio_zip_close(&repair.epub);
     writer.reset();
+    if (cancelled(nullptr) || access_pause != AccessPause::None) return;
+    bool restored_cover = false;
+    (void)fetch_cover(active_book, &restored_cover, repair.online);
     if (cancelled(nullptr) || access_pause != AccessPause::None) return;
     // Never replace an existing portable copy with missing-image placeholders.
     if (complete) {
@@ -998,7 +1078,21 @@ static void repair_images(size_t first) {
         }
         copy(book_path, exported);
     }
-    book_page(first / FOLIO_WR_PAGE_SIZE, complete ? "已检查并保存可用插图。" : "部分插图未取得，可重试或重新下载对应章节。");
+    char result[150];
+    const char* cover = restored_cover ? "已补封面。" : "";
+    if (!complete && !repair.online) {
+        snprintf(result, sizeof(result), "%s已补 %u 张插图。请连接 Wi-Fi 并校准时间后重试。", cover, (unsigned)repair.restored);
+        publish(FOLIO_WR_DOWNLOAD_ERROR, result);
+        return;
+    }
+    if (!complete && repair.missing)
+        snprintf(result, sizeof(result), "%s已补 %u 张，缺 %u 张。可重试补图。", cover, (unsigned)repair.restored, (unsigned)repair.missing);
+    else if (!complete)
+        snprintf(result, sizeof(result), "%s已补 %u 张。请重新下载原第 %u 章。", cover, (unsigned)repair.restored, (unsigned)repair.first_failure);
+    else if (repair.restored)
+        snprintf(result, sizeof(result), "%s已补 %u 张插图，已更新 EPUB。", cover, (unsigned)repair.restored);
+    else copy(result, restored_cover ? "已补封面，插图完整。" : "已检查，未发现缺失插图。");
+    book_page(first / FOLIO_WR_PAGE_SIZE, result);
 }
 
 // Only an interrupted whole-book read can use this one recovery attempt.
@@ -1739,7 +1833,10 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
         folio_network_get_status(&net);
         if (!net.connected && !net.connecting) {
             char message[192];
-            if (!folio_network_start_station(message,sizeof(message))) {
+            bool local_repair = action == FOLIO_WR_REPAIR_IMAGES ||
+                (action == FOLIO_WR_RETRY_DOWNLOAD && download_action == FOLIO_WR_REPAIR_IMAGES);
+            bool started = folio_network_start_station(message,sizeof(message));
+            if (!started && !local_repair) {
                 portENTER_CRITICAL(&status_mux);
                 if (downloading && action != FOLIO_WR_RETRY_DOWNLOAD) {
                     download_action = action;
@@ -1749,7 +1846,7 @@ extern "C" bool folio_weread_command(folio_weread_action_t action,size_t index,c
                 portEXIT_CRITICAL(&status_mux);
                 return false;
             }
-            command.restarted_station=true;
+            command.restarted_station=started;
         }
     }
     portENTER_CRITICAL(&status_mux);status.busy=true;

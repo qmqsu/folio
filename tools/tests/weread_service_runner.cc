@@ -61,7 +61,9 @@ static int shard_failures,shard_calls[3];
 static std::vector<std::string> raw;
 static std::string cover_data;static size_t cover_at;static int cover_requests,cover_header_waits,cover_body_waits;static bool cover_test;
 static bool preview_request, preview_abort, preview_wait, preview_shelf;
-static int preview_large_status=200;
+static int preview_large_status=200,preview_status=200;
+static std::string cover_location;
+static bool cover_redirect;
 static std::vector<std::string> preview_seen;
 static std::string load(const std::string& p){std::ifstream f(p,std::ios::binary);assert(f);return {std::istreambuf_iterator<char>(f),{}};}
 // A 1.0.16 record with a valid bookmark and unresolved duration submissions.
@@ -552,13 +554,14 @@ int esp_crt_bundle_attach(void*){return 0;}
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* config){
  using namespace fixture;std::string url=config->url;
  preview_request=config->timeout_ms==250;
+ cover_redirect=false;
  if(preview_request){
      assert(config->disable_auto_redirect && !config->skip_cert_common_name_check &&
             config->crt_bundle_attach==esp_crt_bundle_attach);
      preview_seen.push_back(url);media_request=false;cover_at=0;sent_cookie=false;
      return reinterpret_cast<esp_http_client_handle_t>(1);
  }
- media_request=url!="https://img.qpic.cn/cover.png";
+ media_request=url!="https://img.qpic.cn/cover.png" && url!="https://fixture.myqcloud.com/export.png";
  if(media_request){
      ++media_requests;
      media_cfg=config;cover_at=0;sent_cookie=false;
@@ -572,11 +575,13 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* co
      return reinterpret_cast<esp_http_client_handle_t>(1);
  }
  assert(fixture::cover_test && config->timeout_ms==5000 && config->disable_auto_redirect && config->crt_bundle_attach==esp_crt_bundle_attach);
- assert(std::string(config->url)=="https://img.qpic.cn/cover.png");++fixture::cover_requests;fixture::cover_at=0;return reinterpret_cast<esp_http_client_handle_t>(1);
+ media_cfg=config;sent_cookie=false;
+ cover_redirect=!cover_location.empty() && url=="https://img.qpic.cn/cover.png";
+ ++fixture::cover_requests;fixture::cover_at=0;return reinterpret_cast<esp_http_client_handle_t>(1);
 }
 int esp_http_client_set_header(esp_http_client_handle_t,const char* key,const char* value){
  using namespace fixture;
- if(preview_request)assert(!strcmp(key,"Accept") || !strcmp(key,"Accept-Encoding"));
+ if(preview_request || !media_request)assert(!strcmp(key,"Accept") || !strcmp(key,"Accept-Encoding"));
  if(!strcmp(key,"Cookie")){assert(media_redirect && strstr(value,"wr_vid=accountA"));sent_cookie=true;}
  else if(!strcmp(key,"Accept"))assert(strstr(value,"image/png") && strstr(value,"image/jpeg"));
  else if(!strcmp(key,"Accept-Encoding"))assert(!strcmp(value,"identity"));
@@ -593,9 +598,17 @@ int esp_http_client_open(esp_http_client_handle_t,int){
 }
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t){using namespace fixture;
  if(media_request){if(media_redirect){assert(sent_cookie);esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,media_cfg->user_data,"Location","//fixture.myqcloud.com/image.tar"};assert(media_cfg->event_handler(&event)==ESP_OK);}else assert(!sent_cookie);return media_data.size();}
- if(cover_header_waits-->0)return -ESP_ERR_HTTP_EAGAIN;return cover_data.size();}
+ if(cover_header_waits-->0)return -ESP_ERR_HTTP_EAGAIN;
+ assert(!sent_cookie);
+ if(cover_redirect){
+     esp_http_client_event_t event{HTTP_EVENT_ON_HEADER,media_cfg->user_data,"Location",cover_location.c_str()};
+     assert(media_cfg->event_handler(&event)==ESP_OK);
+ }
+ return cover_data.size();}
 int esp_http_client_get_status_code(esp_http_client_handle_t){
  if(fixture::preview_request && fixture::preview_seen.back().find("/t6_")!=std::string::npos)return fixture::preview_large_status;
+ if(fixture::preview_request)return fixture::preview_status;
+ if(fixture::cover_redirect)return 302;
  return fixture::media_request && fixture::media_redirect?(fixture::media_status?fixture::media_status:302):200;
 }
 int esp_http_client_read(esp_http_client_handle_t,char* out,int size){
@@ -736,6 +749,28 @@ static void test_partial_image_repair() {
     const std::string png = load(image);
     assert(unlink(image) == 0);
     int before = media_requests;
+    // Local repair works even if starting Wi-Fi fails. The existing portable
+    // copy has the exact member, so a network fetch would be unnecessary.
+    const auto original_revision = folio_weread_cache_revision(book_path);
+    commands = xQueueCreate(1, sizeof(Command));
+    station = false; worker_alive = true; status.running = true; reject_station = true;
+    Command retry{};
+    assert(folio_weread_command(FOLIO_WR_REPAIR_IMAGES, 0, nullptr) && xQueueReceive(commands, &retry, 0));
+    execute(retry);
+    assert(status.state == FOLIO_WR_BOOK && !status.busy && media_requests == before && !station);
+    assert(load(image) == png && folio_weread_cache_revision(book_path) == original_revision);
+    assert(strstr(status.message, "已补 1 张"));
+    // Keep IHDR, file length and IEND intact. A damaged IDAT must still be repaired.
+    std::string damaged = png;
+    size_t data = damaged.find("IDAT");
+    assert(data != std::string::npos && data + 4 < damaged.size() - 12);
+    damaged[data + 4] ^= 1;
+    std::ofstream(image, std::ios::binary) << damaged;
+    assert(folio_weread_image_file(book_path, key.c_str(), image, sizeof(image)));
+    execute({FOLIO_WR_REPAIR_IMAGES, 0, {}});
+    assert(load(image) == png && media_requests == before && strstr(status.message, "已补 1 张"));
+    assert(unlink(image) == 0);
+    reject_station = false; station = true;
     shard_failures = 2;
     download(0, true);
     assert(status.state == FOLIO_WR_DOWNLOAD_ERROR && media_requests == before);
@@ -743,19 +778,34 @@ static void test_partial_image_repair() {
     execute({FOLIO_WR_RETURN_TOC, 0, {}});
     const uint64_t revision = folio_weread_cache_revision(book_path);
     const int reads = network_calls;
-    commands = xQueueCreate(1, sizeof(Command));
-    station = false; worker_alive = true; status.running = true; reject_station = true;
-    assert(!folio_weread_command(FOLIO_WR_REPAIR_IMAGES, 0, nullptr));
-    assert(status.state == FOLIO_WR_DOWNLOAD_ERROR && !status.busy);
+    station = false; reject_station = true;
+    assert(folio_weread_command(FOLIO_WR_REPAIR_IMAGES, 0, nullptr) && xQueueReceive(commands, &retry, 0));
+    execute(retry);
+    assert(status.state == FOLIO_WR_DOWNLOAD_ERROR && !status.busy && media_requests == before);
     reject_station = false;
-    Command retry{};
+    // Rearranged cloud TOC must use the archive for the saved chapter UID.
+    std::swap(chapters[0], chapters[3]);
     assert(folio_weread_command(FOLIO_WR_RETRY_DOWNLOAD, 0, nullptr) && xQueueReceive(commands, &retry, 0));
     execute(retry);
     assert(station && status.state == FOLIO_WR_BOOK && status.partial && status.downloaded == 1);
     assert(status.completed == status.total && network_calls == reads && media_requests == before + 2);
     assert(load(image) == png && load(book_path).find("插图暂不可用") == std::string::npos);
     assert(revision == folio_weread_cache_revision(book_path) && read_posts == 0);
-    std::puts("Partial download: reconnected and repaired images without requesting missing chapters or changing progress");
+    assert(strstr(status.message, "已补 1 张"));
+    execute({FOLIO_WR_REPAIR_IMAGES, 0, {}});
+    assert(media_requests == before + 2 && network_calls == reads && read_posts == 0);
+    assert(strstr(status.message, "未发现缺失插图"));
+    // Only a cover was missing. Report that change, even when offline.
+    station = false;
+    active_book.cover = "https://img.qpic.cn/cover.png";
+    assert(!mkdir(PREVIEW_DIR, 0700) || errno == EEXIST);
+    const auto cached = preview_stem(CoverJob{active_book.id, active_book.cover, {}}) + ".png";
+    std::ofstream(cached, std::ios::binary) << png;
+    execute({FOLIO_WR_REPAIR_IMAGES, 0, {}});
+    assert(status.state == FOLIO_WR_BOOK && strstr(status.message, "已补封面"));
+    assert(media_requests == before + 2 && network_calls == reads && read_posts == 0);
+    assert(revision == folio_weread_cache_revision(book_path));
+    std::puts("Partial download: local EPUB repair, PNG CRC, offline cover, retry, reordered TOC and unchanged progress");
 }
 static void test_shelf_previews() {
     using namespace fixture;
@@ -804,17 +854,59 @@ static void test_shelf_previews() {
     CoverJob cos{"cos","https://wfqqreader-1252317822.image.myqcloud.com/cover/1/s_42.jpg",{}};
     fetch_preview(cos);
     assert(!cos.path.empty() && preview_seen.back()=="https://wfqqreader-1252317822.image.myqcloud.com/cover/1/t6_42.jpg");
+    // Signed paths are immutable. Larger JPEGs stream into a bounded temp file.
+    CoverJob signed_url{"signed","https://cdn.weread.qq.com/s_1.jpg?sign=/s_keep",{}};
+    cover_data=jpeg.substr(0,2);
+    for(int i=0;i<5;++i){
+        cover_data.append("\xff\xef\xff\xff",4);
+        cover_data.append(65533,'x');
+    }
+    cover_data+=jpeg.substr(2);
+    assert(cover_data.size()>256*1024);
+    fetch_preview(signed_url);
+    assert(!signed_url.path.empty() && preview_seen.back()==signed_url.url && load(signed_url.path)==cover_data);
+    cover_data=jpeg;
+    // One failed request does not starve the following covers or retry forever.
+    auto jobs=cover_jobs;
+    auto old=status;
+    start_covers();status.item_count=2;
+    cover_jobs={{"slow","https://img.qpic.cn/slow.jpg",{}},{"other","https://img.qpic.cn/ok.jpg",{}}};
+    size_t requests=preview_seen.size();
+    idle_covers();preview_status=503;idle_covers();preview_status=200;idle_covers();idle_covers();idle_covers();
+    assert(preview_seen.size()==requests+3 && preview_seen[requests+1]==cover_jobs[1].url &&
+           preview_seen.back()==cover_jobs[0].url && !cover_jobs[0].path.empty() && !cover_jobs[1].path.empty());
+    start_covers();cover_jobs={{"never","https://img.qpic.cn/never.jpg",{}}};
+    preview_status=403;idle_covers();idle_covers();idle_covers();preview_status=200;
+    assert(preview_seen.size()==requests+4 && cover_jobs[0].path.empty());
+    start_covers();cover_jobs=jobs;status=old;
+    // A handful of large files can reach the byte budget before the count limit.
+    for(size_t i=0;i<kPreviewBudget/kPreviewBytes;++i){
+        CoverJob budget{"budget"+std::to_string(i),"https://img.qpic.cn/big.jpg",{}};
+        std::ofstream(preview_stem(budget)+".jpg",std::ios::binary).seekp(kPreviewBytes-1).put('x');
+    }
+    CoverJob fresh{"new","https://img.qpic.cn/new.jpg",{}};
+    fetch_preview(fresh);
+    assert(!fresh.path.empty() && load(fresh.path)==jpeg && load(path)==jpeg);
+    DIR* budget_dir=opendir(PREVIEW_DIR);assert(budget_dir);
+    size_t stored=0;
+    while(auto* entry=readdir(budget_dir)){
+        if(!strstr(entry->d_name,".jpg"))continue;
+        struct stat info{};
+        const std::string name=std::string(PREVIEW_DIR "/")+entry->d_name;
+        assert(!stat(name.c_str(),&info));stored+=(size_t)info.st_size;
+    }
+    assert(!closedir(budget_dir) && stored<=kPreviewBudget);
     // Fill past the cap and prove the current page and unrelated files survive eviction.
     std::ofstream(PREVIEW_DIR "/keep.txt")<<"keep";
     for(size_t i=0;i<kPreviewFiles;++i){
         CoverJob more{"x"+std::to_string(i),"https://img.qpic.cn/extra.jpg",{}};
-        assert(save_preview(more,(const uint8_t*)jpeg.data(),jpeg.size()));
+        fetch_preview(more);assert(!more.path.empty());
     }
     DIR* dir=opendir(PREVIEW_DIR);assert(dir);
     size_t files=0;
     while(auto* entry=readdir(dir))if(strstr(entry->d_name,".jpg"))++files;
     assert(!closedir(dir) && files==kPreviewFiles && load(path)==jpeg && load(PREVIEW_DIR "/keep.txt")=="keep");
-    std::puts("Visible shelf covers: offline reuse, cancellation, bounded cache, validation and safe fallback passed");
+    std::puts("Visible shelf covers: signed paths, large JPEG, offline reuse, cancellation, deferred retry, byte and count caps passed");
 }
 static void test_store_search() {
     using namespace fixture;
@@ -836,7 +928,7 @@ static void test_store_search() {
     cover_data=load("tools/tests/fixtures/ui-cover-light.png");
     assert(!status.items[0].cover_path[0]);
     idle_covers();idle_covers();
-    assert(preview_seen.size()==previews+1 && preview_seen.back()=="https://cdn.weread.qq.com/weread/cover/1/t6_book?ref=/s_keep");
+    assert(preview_seen.size()==previews+1 && preview_seen.back()=="https://cdn.weread.qq.com/weread/cover/1/s_book?ref=/s_keep");
     const std::string cover=status.items[0].cover_path;
     assert(!cover.empty() && load(cover)==cover_data);
     execute({FOLIO_WR_SELECT_BOOK,6,{}});
@@ -1036,11 +1128,37 @@ int main(int argc,char** argv){
  int cover_before=cover_requests;bool changed=false;assert(fetch_cover(cover_book,&changed)&&changed&&cover_requests==cover_before+1);
  assert(fetch_cover(cover_book,&changed)&&!changed&&cover_requests==cover_before+1);
  char hidden_cover[256];assert(folio_wr_aux(path.c_str(),"cover.png",hidden_cover,sizeof(hidden_cover)));std::string cover_path=hidden_cover;assert(load(cover_path)==cover_data);
+ assert(unlink(cover_path.c_str())==0);
+ cover_book.cover="https://evil.example/cover.png";assert(!fetch_cover(cover_book)&&cover_requests==cover_before+1);
+ cover_book.cover="https://img.qpic.cn/cover.png";
+ // A recognizable file header alone is not enough to reuse a broken image.
+ std::ofstream(cover_path,std::ios::binary)<<cover_data.substr(0,24);
+ cover_location="//evil.example/no.png";
+ assert(!fetch_cover(cover_book,&changed) && !changed && cover_requests==cover_before+2);
+ assert(load(cover_path)==cover_data.substr(0,24));
+ cover_location="//fixture.myqcloud.com/export.png";
+ assert(fetch_cover(cover_book,&changed) && changed && cover_requests==cover_before+4);
+ assert(load(cover_path)==cover_data);
+ cover_location.clear();
+ assert(unlink(cover_path.c_str())==0);
+ // A previously cached preview can repair a downloaded book without another request.
+ CoverJob cached{cover_book.id,cover_book.cover,{}};
+ const auto cache=preview_stem(cached)+".png";
+ std::ofstream(cache,std::ios::binary)<<cover_data;
+ assert(fetch_cover(cover_book,&changed,false) && changed && cover_requests==cover_before+4);
+ assert(load(cover_path)==cover_data && unlink(cache.c_str())==0);
  char exported[256],export_error[192];assert(folio_weread_cache_export(path.c_str(),exported,sizeof(exported),export_error,sizeof(export_error)));
  {std::ifstream in(exported,std::ios::binary);std::ofstream out(directory+"/with-cover.epub",std::ios::binary);out<<in.rdbuf();}
  folio_epub_t epub{};if(!folio_epub_prepare(exported,&epub,export_error,sizeof(export_error))){fprintf(stderr,"EPUB prepare: %s\n",export_error);assert(false);}assert(epub.chapter_count>=1);folio_epub_free(&epub);
  assert(unlink(cover_path.c_str())==0);
- cover_book.cover="https://evil.example/cover.png";assert(!fetch_cover(cover_book)&&cover_requests==cover_before+1);cover_test=false;
+ // Keep the only surviving embedded cover when repairing an offline book.
+ const std::string prior_path=book_path;
+ copy(book_path,exported);
+ cover_book.cover.clear();
+ assert(fetch_cover(cover_book,&changed,false) && changed && cover_requests==cover_before+4);
+ assert(load(cover_path)==cover_data && unlink(cover_path.c_str())==0);
+ copy(book_path,prior_path.c_str());
+ cover_test=false;
  // Logout and a different account preserve local position, while the bookmark remains bound to its original account.
  execute({FOLIO_WR_LOGOUT,0,{}});forget_record();folio_weread_record(path.c_str(),6,2);assert(folio_weread_flush());
  folio_weread_record_time(path.c_str(),25);assert(folio_weread_flush());

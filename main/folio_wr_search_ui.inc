@@ -21,7 +21,7 @@ static bool wr_search_enabled(void) {
 }
 static void wr_search_submit(void) {
     const char* name = wr_search_all() ? "显示全部" : s_wr_scope ? "联网搜索" : "搜索书架";
-    wr_btn(done_rect(), name, true, wr_search_enabled());
+    wr_btn(done_rect(), name, wr_search_enabled());
 }
 static void wr_ime_field(const char* text, bool note) {
     EpdRect box = note ? (EpdRect){48,244,588,184} : (EpdRect){48,338,588,90};

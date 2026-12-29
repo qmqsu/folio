@@ -359,6 +359,17 @@ int main(int argc, char** argv) {
         if(book.id=="b1")assert(book.cover=="https://cdn.weread.qq.com/weread/cover/01/title/s_title.jpg?v=2");
         else assert(book.cover.empty());
     }
+    m.reset({{"shelf/sync",R"({"books":[
+        {"bookId":"b1","coverUrl":"HTTPS://IMG.QPIC.CN:443/Title.jpg?token=KeepCase"},
+        {"bookId":"b2","bookInfo":{"bookId":"b2","cover":"http://img.qpic.cn:80/2.jpg"}},
+        {"bookId":"b3","bookInfo":{"bookId":"wrong","cover":"//img.qpic.cn/bad.jpg"}},
+        {"bookId":"b4","cover":"https://img.qpic.cn:444/4.jpg"}]})"}});
+    assert(fetch_shelf(c,&shelf,&e) && shelf.size()==4);
+    for(const auto& book:shelf){
+        if(book.id=="b1")assert(book.cover=="https://img.qpic.cn/Title.jpg?token=KeepCase");
+        else if(book.id=="b2")assert(book.cover=="https://img.qpic.cn/2.jpg");
+        else assert(book.cover.empty());
+    }
     m.reset({{"shelf/sync",load(dir+"/shelf128.json")}}); assert(fetch_shelf(c,&shelf,&e)&&shelf.size()==128);
     m.reset({{"shelf/sync",load(dir+"/shelf129.json")}}); assert(fetch_shelf(c,&shelf,&e)&&shelf.size()==129);
     m.reset({{"shelf/sync",load(dir+"/shelf1024.json")}}); assert(fetch_shelf(c,&shelf,&e)&&shelf.size()==1024&&shelf.back().id=="b1023");

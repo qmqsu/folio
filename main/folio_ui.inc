@@ -307,13 +307,19 @@ static void page_header(const char* back,const char* title,const char* subtitle)
     label(48,152,636,52,INK,title);
     if(subtitle) label(48,200,636,26,MUTED,subtitle);
 }
+static void draw_page_bar(size_t page,size_t pages,bool above_nav,bool jump) {
+    // The root shelf has an extra navigation row. Keep each icon on its touch target.
+    EpdRect bar=above_nav?(EpdRect){48,1016,588,72}:(EpdRect){48,1096,588,96};
+    int center=bar.y+bar.height/2, inset=above_nav?48:64;
+    panel(bar);
+    icon((EpdRect){bar.x+inset-16,center-16,32,32},FOLIO_ICON_CHEVRON_LEFT,page?INK:RULE);
+    icon((EpdRect){bar.x+bar.width-inset-16,center-16,32,32},FOLIO_ICON_CHEVRON_RIGHT,page+1<pages?INK:RULE);
+    char value[40];
+    snprintf(value,sizeof(value),"%u / %u%s",(unsigned)page+1,(unsigned)pages,jump?"   跳页":"");
+    centered_in((EpdRect){208,bar.y,268,bar.height},26,MUTED,value);
+}
 static void pager(size_t page,size_t count,size_t per_page) {
-    size_t pages=(count+per_page-1)/per_page; if(!pages)pages=1;
-    panel((EpdRect){48,1096,588,96});
-    icon((EpdRect){96,1128,32,32},FOLIO_ICON_CHEVRON_LEFT,page?INK:RULE);
-    icon((EpdRect){556,1128,32,32},FOLIO_ICON_CHEVRON_RIGHT,page+1<pages?INK:RULE);
-    char value[40]; snprintf(value,sizeof(value),"%u / %u",(unsigned)page+1,(unsigned)pages);
-    centered_in((EpdRect){208,1096,268,96},26,MUTED,value);
+    draw_page_bar(page,count?1+(count-1)/per_page:1,false,false);
 }
 static unsigned s_partial_updates;
 static unsigned s_ripple_attempts, s_ripple_successes, s_ripple_cleanups;
@@ -575,12 +581,7 @@ static void draw_library(bool defer_covers) {
         centered(342,638,588,26,MUTED,s_book_count?"试试更短的书名、拼音或首字母":"将 TXT、EPUB、MOBI 或 PDF 放进 books 目录");
         text_action((EpdRect){174,704,336,96},s_book_count?"修改筛选条件":"重新扫描书架");
     }
-    size_t pages=library_pages();
-    panel((EpdRect){48,1016,588,72});
-    icon((EpdRect){80,1036,32,32},FOLIO_ICON_CHEVRON_LEFT,s_shelf_page?INK:RULE);
-    icon((EpdRect){572,1036,32,32},FOLIO_ICON_CHEVRON_RIGHT,s_shelf_page+1<pages?INK:RULE);
-    char page[32]; snprintf(page,sizeof(page),"%u / %u",(unsigned)s_shelf_page+1,(unsigned)pages);
-    centered_in((EpdRect){208,1016,268,72},26,MUTED,page);
+    draw_page_bar(s_shelf_page,library_pages(),true,false);
     draw_root_nav(VIEW_LIBRARY);
 }
 static const char* root_cover_path(unsigned row) {
@@ -696,18 +697,25 @@ static void draw_reader_footer(void) {
     right_label(width()-32,height()-18,22,MUTED,page);
 }
 static void draw_reader_body(folio_reader_t* reader,const char* book) {
-    char path[FOLIO_BOOK_PATH_CAP];
-    const char* key=folio_reader_image_key(reader);
-    if(!key){folio_reader_draw(reader,fb());return;}
-    int w = width() - 2 * s_settings.margin, h = height() - 120;
-    bool mixed = folio_reader_image_size(reader, &w, &h);
-    EpdRect area = {(width() - w) / 2, 48, w, h};
-    bool drawn = folio_weread_image_file(book, key, path, sizeof(path)) &&
-                 folio_cover_draw_image_fit(path, fb(), area);
-    if (!drawn) drawn = folio_cover_draw_illustration(book, key, fb(), area);
-    if(!drawn)centered_in(area,28,MUTED,folio_wr_path_id(book,path,sizeof(path))?
-        "插图暂不可用，可在微信读书目录补插图":"插图暂不可用");
-    if (mixed) folio_reader_draw(reader, fb());
+    const folio_reader_image_t* image = folio_reader_image_at(reader, 0);
+    if (!image || image->height) folio_reader_draw(reader, fb());
+    for (size_t i = 0; image; image = folio_reader_image_at(reader, ++i)) {
+        int w = image->height ? image->width : width() - 2 * s_settings.margin;
+        int h = image->height ? image->height : height() - 120;
+        EpdRect area = {(width() - w) / 2, image->top, w, h};
+        char path[FOLIO_BOOK_PATH_CAP];
+        bool drawn = folio_weread_image_file(book, image->key, path, sizeof(path)) &&
+                     folio_cover_draw_image_fit(path, fb(), area);
+        if (!drawn) drawn = folio_cover_draw_illustration(book, image->key, fb(), area);
+        if (!drawn && h >= 32) {
+            int size = folio_font_pixel_height(s_font);
+            area.x = s_settings.margin;
+            area.width = width() - 2 * s_settings.margin;
+            centered_in(area, 24, MUTED, folio_wr_path_id(book, path, sizeof(path)) ?
+                "插图暂不可用，可在微信读书目录补插图" : "插图暂不可用");
+            (void)folio_font_set_size(s_font, size);
+        }
+    }
 }
 /* Inline annotation popup. The page stays visible around a paper panel; the
  * note body is paginated by measured lines, taps on either half flip pages and

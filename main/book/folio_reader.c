@@ -38,6 +38,7 @@
 #define PROGRESS_DIR STATE_DIR "/progress"
 #define PAGE_GLYPHS 1400
 #define PAGE_LINES 64
+#define PAGE_IMAGES 12
 #define PAGE_BYTES 65536
 #define CHECKPOINT_INTERVAL 64
 #define CHECKPOINT_COUNT 1024
@@ -61,8 +62,7 @@ typedef struct {
 } line_layout_t;
 typedef struct {
     uint32_t start, end, number;
-    char image_key[17];
-    uint16_t image_width, image_height;
+    uint16_t image_count;
     uint16_t title_index; // One-based TOC index for an opening title absent from the text.
     bool paragraph_start, next_paragraph;
     uint16_t placement_count, line_count, rule_count;
@@ -71,6 +71,7 @@ typedef struct {
     char hit_key[17];
     // Counted arrays below are initialized on append, including on page reuse.
     int16_t rule_baselines[PAGE_LINES];
+    folio_reader_image_t images[PAGE_IMAGES];
     glyph_placement_t placements[PAGE_GLYPHS];
     line_layout_t lines[PAGE_LINES];
 } page_layout_t;
@@ -826,6 +827,45 @@ static bool inspect_picture(folio_reader_t* reader, text_cursor_t* cursor, uint3
     }
     return true;
 }
+// Reserve the natural size up to the column width. Move to the next page
+// rather than reducing a diagram to a thumbnail in a narrow remaining strip.
+static bool fit_picture(const reader_picture_t* pic, int width, int top, int bottom,
+                        int reserve, bool occupied, folio_reader_image_t* image) {
+    int room = bottom - top - reserve;
+    if (room <= 0) return false;
+    int limit = bottom - TOP_MARGIN - reserve;
+    if (pic->width && pic->height) {
+        if (pic->width < (unsigned)width) width = (int)pic->width;
+        uint64_t scaled = (uint64_t)width * pic->height / pic->width;
+        if (scaled < (unsigned)limit) limit = scaled ? (int)scaled : 1;
+    } else {
+        // A missing image should leave a hint, not an otherwise empty page.
+        if (limit > 96) limit = 96;
+    }
+    if (occupied && room * 3 < limit * 2) return false;
+    if (room > limit) room = limit;
+    if (pic->width && (uint64_t)width * pic->height / pic->width > (unsigned)room) {
+        width = (int)((uint64_t)room * pic->width / pic->height);
+        if (!width) width = 1;
+    }
+    image->top = (uint16_t)top;
+    image->width = (uint16_t)width;
+    image->height = (uint16_t)room;
+    return true;
+}
+static bool skip_picture_breaks(text_cursor_t* cursor, uint32_t end, size_t note_index) {
+    const folio_epub_t* epub = &cursor->reader->epub;
+    uint32_t start = cursor->offset;
+    while (cursor->offset < end) {
+        const text_token_t* next = cursor_peek(cursor, 0);
+        if (!next || next->cp != '\n') break;
+        while (note_index < epub->note_count && epub->notes[note_index].start < cursor->offset &&
+               epub->notes[note_index].end <= cursor->offset) ++note_index;
+        if (note_index < epub->note_count && epub->notes[note_index].start == cursor->offset) break;
+        cursor_consume(cursor);
+    }
+    return cursor->offset != start;
+}
 static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_start,
                        uint32_t number, page_layout_t* page) {
     memset(page, 0, offsetof(page_layout_t, rule_baselines));
@@ -865,7 +905,7 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
         // Start directory sections on a fresh page. This also ensures a jump
         // and its chapter header describe the same visible section.
         if (before >= chapter_end && before < reader->file_size) {
-            if (page->placement_count || page->title_index || page->image_key[0]) break;
+            if (page->placement_count || page->title_index || page->image_count) break;
             // Empty cover/frontmatter and chapter separators must not lend
             // their boundary/title to the following chapter's first glyph.
             chapter_end = next_chapter_boundary(reader, before);
@@ -932,7 +972,43 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
                 inline_picture = true;
                 picture_key = strtoull(pic.key, NULL, 16);
             } else {
-                if ((!pic.transparent || image_note) && (page->placement_count || page->title_index || page->image_key[0])) break;
+                bool pending = page->placement_count > line_first;
+                bool occupied = page->placement_count || page->title_index || page->image_count;
+                int gap = reader->options.paragraph_gap;
+                if (gap < 8) gap = 8;
+                folio_reader_image_t image = {.top = TOP_MARGIN};
+                if (!pic.transparent) {
+                    if (page->image_count >= PAGE_IMAGES) break;
+                    if (reader->is_weread && reader->options.image_info) {
+                        int top = baseline - ascent;
+                        if (pending) {
+                            if (page->rule_count >= PAGE_LINES) break;
+                            top += line_height + gap + (heading ? font_height / 2 : 0);
+                        } else if (page->placement_count) {
+                            int minimum = page->placements[line_first - 1].baseline - ascent + font_height + gap;
+                            if (top < minimum) top = minimum;
+                        }
+                        // Keep room for the next line, including a note marker at
+                        // the image offset. A final plate can use the whole page.
+                        unsigned look = 17;
+                        const text_token_t* after;
+                        while ((after = cursor_peek(&cursor, look)) && after->start < chapter_end && after->cp == '\n') ++look;
+                        int reserve = image_note || (after && after->start < chapter_end && after->cp != 0x1e)
+                            ? font_height + gap : 0;
+                        // Never strand a heading alone above a tall illustration.
+                        bool body = page->image_count || (pending && !heading);
+                        for (unsigned i = 0; !body && i < page->line_count; ++i)
+                            body = !page->lines[i].heading;
+                        if (!body && bottom - top <= reserve && !image_note) reserve = 0;
+                        if (!fit_picture(&pic, right - left, top, bottom, reserve, body, &image)) break;
+                    } else if (occupied) {
+                        break;
+                    } else if (image_note) {
+                        image.width = (uint16_t)(right - left);
+                        if (bottom > TOP_MARGIN + font_height + gap)
+                            image.height = (uint16_t)(bottom - TOP_MARGIN - font_height - gap);
+                    }
+                }
                 if (span) {
                     while (cursor.offset < span->end) {
                         const text_token_t* next = cursor_peek(&cursor, 0);
@@ -941,29 +1017,23 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
                     }
                 } else for (unsigned i = 0; i < 17; ++i) cursor_consume(&cursor);
                 if (pic.transparent && !image_note) continue;
-                while (cursor.offset < chapter_end) {
-                    const text_token_t* next = cursor_peek(&cursor, 0);
-                    if (!next || next->cp != '\n' ||
-                        (note_index < reader->epub.note_count && reader->epub.notes[note_index].start == cursor.offset)) break;
-                    cursor_consume(&cursor);
-                }
-                paragraph_start = check_heading = true;
+                bool new_paragraph = skip_picture_breaks(&cursor, chapter_end, note_index);
                 if (!pic.transparent) {
-                    memcpy(page->image_key, pic.key, sizeof(pic.key));
-                    // Keep wide illustrations with the text below. Tall or unknown
-                    // images retain the original full page, including EPUB fallback.
-                    int box_w = right - left;
-                    int box_h = bottom - TOP_MARGIN - line_height - reader->options.paragraph_gap;
-                    if (pic.width && pic.width >= pic.height) {
-                        if (pic.width < (unsigned)box_w) box_w = (int)pic.width;
-                        int scaled = (int)((uint64_t)box_w * pic.height / pic.width);
-                        if (scaled < box_h) box_h = scaled > 0 ? scaled : 1;
-                    } else if (!image_note) break;
-                    if (box_h <= 0) break;
-                    page->image_width = (uint16_t)box_w;
-                    page->image_height = (uint16_t)box_h;
-                    baseline = TOP_MARGIN + box_h + reader->options.paragraph_gap + ascent;
-                    page->rule_baselines[0] = (int16_t)baseline;
+                    memcpy(image.key, pic.key, sizeof(pic.key));
+                    page->images[page->image_count++] = image;
+                    if (pending) {
+                        if (!close_line(page, line_first, line_x, x, false, heading)) return false;
+                        line_first = page->placement_count;
+                        ++page->rule_count;
+                    }
+                    paragraph_start = check_heading = new_paragraph || !pending;
+                    heading = false;
+                    line_x = x = left + (paragraph_start ? indent : 0);
+                    previous = 0;
+                    if (!image.height) break;
+                    baseline = image.top + image.height + gap + ascent;
+                    page->rule_baselines[page->rule_count - 1] = (int16_t)baseline;
+                    if (baseline + font_height - ascent > bottom) break;
                 }
                 if (!image_note) continue;
                 cp = 0x6ce8; // A zero-length reference shares the picture's source offset.
@@ -998,7 +1068,12 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
             baseline += line_height + reader->options.paragraph_gap + (heading?font_height/2:0);
             check_heading=true;heading=false;
             line_x = left + indent; x = line_x; previous = 0;
-            if (baseline + font_height - ascent > bottom || page->rule_count >= PAGE_LINES) break;
+            if (baseline + font_height - ascent > bottom || page->rule_count >= PAGE_LINES) {
+                // The native chapter separator follows the last paragraph break.
+                // A caption on the last row must not create an empty next page.
+                if (reader->is_weread && page->image_count) skip_picture_breaks(&cursor, chapter_end, note_index);
+                break;
+            }
             page->rule_baselines[page->rule_count++]=(int16_t)baseline;
             continue;
         }
@@ -1175,9 +1250,12 @@ static void capture_layout_key(folio_reader_t* reader) {
     values[n++] = folio_font_ascent(reader->font); values[n++] = reader->is_weread;
     values[n++] = (int32_t)reader->epub.chapter_count;
     if (reader->is_weread && reader->options.image_info) {
+        values[n++] = 2; // Flow illustrations with text. Old checkpoints assumed page breaks.
         values[n++] = reader->options.draw_inline != NULL;
         values[n++] = (int32_t)reader->source_hash;
         values[n++] = (int32_t)(reader->source_hash >> 32);
+        values[n++] = (int32_t)reader->epub.source_hash;
+        values[n++] = (int32_t)(reader->epub.source_hash >> 32);
     }
     for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) values[n++] = folio_font_advance(reader->font, samples[i], 0);
     uint64_t key = hash_update(UINT64_C(14695981039346656037), (const uint8_t*)values, n * sizeof(values[0]));
@@ -1712,13 +1790,18 @@ bool folio_reader_note_text(const folio_reader_t* reader, const char* key, char*
     }
     return folio_epub_note_text(reader->epub.text_path, key, out, cap);
 }
+const folio_reader_image_t* folio_reader_image_at(const folio_reader_t* reader, size_t index) {
+    return reader && reader->ready && index < reader->page->image_count ? &reader->page->images[index] : NULL;
+}
 const char* folio_reader_image_key(const folio_reader_t* reader) {
-    return reader && reader->ready && reader->page->image_key[0]?reader->page->image_key:NULL;
+    const folio_reader_image_t* image = folio_reader_image_at(reader, 0);
+    return image ? image->key : NULL;
 }
 bool folio_reader_image_size(const folio_reader_t* reader, int* width, int* height) {
-    if (!folio_reader_image_key(reader) || !reader->page->image_height || !width || !height) return false;
-    *width = reader->page->image_width;
-    *height = reader->page->image_height;
+    const folio_reader_image_t* image = folio_reader_image_at(reader, 0);
+    if (!image || !image->height || !width || !height) return false;
+    *width = image->width;
+    *height = image->height;
     return true;
 }
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
@@ -1733,7 +1816,7 @@ void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
         return;
     }
     const page_layout_t* page = reader->page;
-    if(page->title_index && !page->image_key[0])chapter_heading(reader,reader->epub.chapters[page->title_index-1].title,
+    if(page->title_index)chapter_heading(reader,reader->epub.chapters[page->title_index-1].title,
         page_width(reader)-2*reader->options.margin-2,framebuffer);
     if(reader->options.underline && page->rule_count) {
         int start=reader->options.margin,end=page_width(reader)-reader->options.margin;

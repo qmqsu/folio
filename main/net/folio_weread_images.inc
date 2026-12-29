@@ -3,10 +3,9 @@
 struct Illustration { std::string url,key; bool saved; };
 static bool remember_image(void* context,const char* url,const char* key) {
     auto& images=*static_cast<std::vector<Illustration>*>(context);
-    for(const auto& image:images)if(image.key==key)return true;
+    for(const auto& image:images)if(image.key==key)return image.url==url;
     if(images.size()>=512)return false;
-    char path[256];
-    try { images.push_back({url,key,folio_weread_image_file(book_path,key,path,sizeof(path))}); }
+    try { images.push_back({url,key,false}); }
     catch(const std::bad_alloc&){return false;}
     return true;
 }
@@ -229,21 +228,99 @@ static void unpack_illustrations(folio_weread_cache_writer_t* writer, const char
         else unlink(tmp);
     }
 }
-static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
+// Keep the archive open only while repairing this book. Use the same member
+// names as our exporter and verify each member's CRC before installing it.
+struct ImageRepair {
+    size_t count = 0, restored = 0, missing = 0, first_failure = 0;
+    bool online = false, opened = false, indexed = false, valid_index = false;
+    folio_zip_t epub{};
+    std::vector<std::pair<uint64_t,uint64_t>> aliases;
+    ~ImageRepair() { folio_zip_close(&epub); }
+
+    static bool write_part(void* file, const uint8_t* bytes, size_t length) {
+        return !cancelled(nullptr) && fwrite(bytes, 1, length, static_cast<FILE*>(file)) == length;
+    }
+    void restore(folio_weread_cache_writer_t* writer, Illustration& image, const char* tmp, size_t& room) {
+        if (!opened) {
+            opened = true;
+            char id[FOLIO_WEREAD_ID_CAP];
+            const char* suffix = strrchr(book_path, '.');
+            if (!suffix || strcasecmp(suffix, ".epub") ||
+                !folio_wr_path_id(book_path, id, sizeof(id)) || active_book.id != id ||
+                !folio_zip_open_directory(book_path, &epub, nullptr, 0)) return;
+        }
+        if (!epub.file) return;
+        for (auto ext : {"png", "jpg"}) {
+            char name[48];
+            snprintf(name, sizeof(name), "OEBPS/img-%s.%s", image.key.c_str(), ext);
+            const auto* member = folio_zip_find(&epub, name);
+            if (!member || member->size > room || member->size > 2u * 1024 * 1024) continue;
+            FILE* file = fopen(tmp, "wb");
+            if (!file) return;
+            bool valid = folio_zip_stream(&epub, member, write_part, file) && !fflush(file) && !fsync(fileno(file));
+            if (fclose(file)) valid = false;
+            if (valid && install_illustration(writer, image)) {
+                room -= member->size;
+                return;
+            }
+            unlink(tmp);
+        }
+    }
+    // Some old chapters used the hash of a placeholder src for every
+    // data-src. Never put a single illustration under an ambiguous key.
+    static bool index_url(void* context, const char* url, const char* key) {
+        auto& pairs = static_cast<ImageRepair*>(context)->aliases;
+        if (pairs.size() >= 8192) return false;
+        try { pairs.emplace_back(strtoull(key, nullptr, 16), folio_wr_path_hash(url)); }
+        catch (const std::bad_alloc&) { return false; }
+        return true;
+    }
+    bool unambiguous(folio_weread_cache_writer_t* writer, const Illustration& image) {
+        uint64_t key = strtoull(image.key.c_str(), nullptr, 16);
+        uint64_t wanted = folio_wr_path_hash(image.url.c_str());
+        if (wanted == key) return true;
+        if (!indexed) {
+            indexed = true;
+            for (size_t i = 0; i < count; ++i) {
+                if (cancelled(nullptr)) return false;
+                if (folio_weread_cache_image_uid(writer, i) &&
+                    !folio_weread_cache_images(writer, i, index_url, this)) return false;
+            }
+            valid_index = true;
+        }
+        return valid_index && std::none_of(aliases.begin(), aliases.end(), [=](const auto& pair) {
+            return pair.first == key && pair.second != wanted;
+        });
+    }
+};
+static bool download_images(folio_weread_cache_writer_t* writer, size_t index, const Chapter* source, ImageRepair* repair) {
     std::vector<Illustration> images;
     if(!folio_weread_cache_images(writer,index,remember_image,&images))return false;
+    if (repair) {
+        for (const auto& image : images)
+            if (!repair->unambiguous(writer, image)) return false;
+    }
+    StorageLock lock;if(!lock.held)return false;
+    for (auto& image : images) image.saved = folio_weread_cache_image_ready(writer, image.key.c_str());
     if(std::all_of(images.begin(),images.end(),[](const Illustration& i){return i.saved;})){
         return folio_weread_cache_mark_images(writer,index);
     }
-    StorageLock lock;if(!lock.held)return false;
     char tmp[256],tar[256];if(!media_path(FOLIO_WEREAD_IMAGE_PART,tmp) || !media_path("images.tar.part",tar))return false;
     unlink(tmp);unlink(tar);
-    const Chapter& chapter=chapters[index];
     /* The cache reserves space for any unpublished text. */
     const size_t initial_room=folio_weread_cache_media_room(writer);
     size_t room=initial_room;
-    if(!chapter.resource_tar.empty() &&
-       fetch_media(chapter.resource_tar,chapter,tar,std::min<size_t>(room,16u*1024*1024))){
+    size_t needed = 0;
+    if (repair) {
+        for (auto& image : images) if (!image.saved && !cancelled(nullptr)) {
+            ++needed;
+            repair->restore(writer, image, tmp, room);
+        }
+    }
+    const bool online = source && (!repair || repair->online);
+    if(online && !source->resource_tar.empty() &&
+       std::any_of(images.begin(),images.end(),[](const Illustration& i){return !i.saved;}) &&
+       fetch_media(source->resource_tar,*source,tar,std::min<size_t>(room,16u*1024*1024))){
         // If the match table cannot fit, still try the individual resources.
         try { unpack_illustrations(writer,tar,tmp,images,room); }
         catch (const std::bad_alloc&) {}
@@ -252,11 +329,16 @@ static bool download_images(folio_weread_cache_writer_t* writer,size_t index) {
     bool okay=true;
     for(auto& image:images){
         if(image.saved)continue;
-        if(access_pause!=AccessPause::None || cancelled(nullptr)){okay=false;break;}
+        if(!online || access_pause!=AccessPause::None || cancelled(nullptr)){okay=false;break;}
         size_t size=0;
-        if(!fetch_media(media_url(image.url),chapter,tmp,std::min<size_t>(room,2u*1024*1024),&size) ||
+        if(!fetch_media(media_url(image.url),*source,tmp,std::min<size_t>(room,2u*1024*1024),&size) ||
            !install_illustration(writer,image)){unlink(tmp);okay=false;continue;}
         room-=size;
+    }
+    if (repair) {
+        size_t missing = std::count_if(images.begin(), images.end(), [](const Illustration& i){return !i.saved;});
+        repair->restored += needed >= missing ? needed - missing : 0;
+        repair->missing += missing;
     }
     folio_weread_cache_media_added(writer,initial_room-room);
     if(okay)okay=folio_weread_cache_mark_images(writer,index);

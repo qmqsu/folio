@@ -46,8 +46,8 @@ static void wr_sync_draw(void) {
     rule_at(48,678,588,RULE);
     const char* message=s_wr_status.sync_notice==FOLIO_WR_NOTICE_POSITION?s_wr_status.message:"";
     wr_paragraph(48,731,636,25,36,2,MUTED,*message?message:"上传前可再次核对。使用云端位置会在本机打开对应章节。");
-    wr_btn(wr_left(804),"上传本机进度",false,s_wr_status.sync_local && !s_wr_status.busy);
-    wr_btn(wr_right(804),"从云端继续读",false,s_wr_status.sync_cloud && !s_wr_status.busy);
+    wr_btn(wr_left(804),"上传本机进度",s_wr_status.sync_local && !s_wr_status.busy);
+    wr_btn(wr_right(804),"从云端继续读",s_wr_status.sync_cloud && !s_wr_status.busy);
     if(wr_has_sync_tools()){
         char clock[24],summary[52];
         wr_clock_text(clock,s_wr_status.pending_seconds);
@@ -106,9 +106,9 @@ static void wr_time_draw(void) {
     wr_paragraph(48,744,636,28,43,3,INK,message);
     label(48,902,636,24,MUTED,s_wr_status.uncertain_seconds?"重新核对只查询云端，不会重传待核对时长。":
         "时长按时、分、秒显示。只有确认后才会上传。");
-    wr_btn(wr_left(964),s_wr_status.time_enabled?"关闭记录":"开启记录",false,s_wr_status.time_available);
-    wr_btn(wr_right(964),"上传时长",true,wr_time_sendable());
-    if(s_wr_status.time_recheck)wr_btn(done_rect(),"重新核对",true,true);
+    wr_btn(wr_left(964),s_wr_status.time_enabled?"关闭记录":"开启记录",s_wr_status.time_available);
+    wr_btn(wr_right(964),"上传时长",wr_time_sendable());
+    if(s_wr_status.time_recheck)wr_btn(done_rect(),"重新核对",true);
     else wr_link(done_rect(),"重新核对",true);
 }
 
@@ -127,8 +127,8 @@ static void wr_notes_draw(void) {
     wr_paragraph(48,802,636,27,42,3,MUTED,pending?
         "只处理刚才选择的这一条。请在下一步核对操作，再决定是否继续。":
         "回到阅读菜单，打开「我的笔记」，选中要同步的划线或想法。每条都需单独确认。");
-    if(pending)wr_btn(wr_note_review_rect(),s_wr_remove_note?"核对删除操作":"核对上传内容",true,true);
-    wr_btn(done_rect(),"下载我的笔记",!pending,true);
+    if(pending)wr_btn(wr_note_review_rect(),s_wr_remove_note?"核对删除操作":"核对上传内容",true);
+    wr_btn(done_rect(),"下载我的笔记",true);
 }
 static void wr_aux_draw(void) {
     if(s_wr_aux==1)wr_time_draw();
@@ -198,9 +198,9 @@ static void wr_confirm_extra(void) {
     }
     wr_link((EpdRect){48,984,588,96},"取消",true);
     if(op==9 && wr_time_multiple()){
-        wr_btn(wr_left(1096),"只传 30 秒",false,true);
-        wr_btn(wr_right(1096),"分段上传",true,true);
-    }else wr_btn(done_rect(),submit,true,true);
+        wr_btn(wr_left(1096),"只传 30 秒",true);
+        wr_btn(wr_right(1096),"分段上传",true);
+    }else wr_btn(done_rect(),submit,true);
 }
 static void wr_submit_extra(unsigned confirmation,bool multiple) {
     if(s_wr_status.state!=FOLIO_WR_SYNC || s_wr_status.busy)return;

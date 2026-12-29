@@ -2306,13 +2306,22 @@ static uint32_t fixture_weread_book(const char* directory) {
     folio_book_t book={0};snprintf(book.path,sizeof(book.path),"%s",mock_wr_path);
     folio_reader_options_t options=reader_options();
     folio_reader_t* reader=folio_reader_open_with_options(&book,s_font,&options);assert(reader);
-    assert(folio_reader_jump_chapter(reader,1));epd_hl_set_all_white(&s_hw.hl);
+    assert(folio_reader_jump_chapter(reader,0));epd_hl_set_all_white(&s_hw.hl);
     draw_reader_body(reader,book.path);save_pgm(directory,"chapter-heading");
-    assert(folio_reader_next(reader) && folio_reader_image_key(reader));
+    assert(folio_reader_jump_chapter(reader,1));
+    const folio_reader_image_t* image = folio_reader_image_at(reader,0);
+    assert(image && image->top>48 && image->height && image->top+image->height<height()-64);
     epd_hl_set_all_white(&s_hw.hl);draw_reader_body(reader,book.path);save_pgm(directory,"weread-illustration");
-    unsigned dark=0;for(size_t i=0;i<sizeof(screen);++i)if(screen[i]<128)++dark;
-    assert(dark>12000 && folio_reader_next(reader) && !folio_reader_image_key(reader));
-    assert(folio_reader_previous(reader) && folio_reader_image_key(reader));
+    assert(mock_rotation==EPD_ROT_INVERTED_PORTRAIT);
+    unsigned before=0,inside=0,after=0;
+    for(int y=0;y<height();++y)for(int x=0;x<width();++x)if(screen[y*SCREEN_W+x]<128){
+        if(y<image->top)++before;
+        else if(y<image->top+image->height)++inside;
+        else ++after;
+    }
+    assert(before>1000 && inside>12000 && after>200 && !folio_reader_next(reader));
+    assert(folio_reader_previous(reader) && !folio_reader_image_key(reader));
+    assert(folio_reader_next(reader) && folio_reader_image_key(reader));
     assert(folio_reader_seek(reader,0) && folio_reader_next(reader));uint32_t position=folio_reader_position(reader);assert(position>0);
     assert(folio_reader_seek(reader,0) && folio_reader_save(reader));folio_reader_close(reader);
     folio_weread_position_t cloud;uint32_t restored;
@@ -2534,7 +2543,9 @@ static void test_weread(const char* directory,const char* font_path) {
     for(unsigned i=0;i<3;++i){tap_rect(wr_digit(i));tap_rect(done_rect());assert(wr_commands==commands && strlen(s_wr_otp)==i+1 && screen[1096*SCREEN_W+342]==(RULE|(RULE>>4)));}
     save_pgm(directory,"126-weread-otp-three");
     unsigned otp_regions=region_frames;tap_rect(wr_digit(3));
-    assert(full_frames==otp_full && region_frames==otp_regions+2 && screen[1096*SCREEN_W+342]==0 && last_region.y==1096);
+    assert(full_frames==otp_full && region_frames==otp_regions+2 && last_region.y==1096);
+    assert(screen[1096*SCREEN_W+342]==(UI_BORDER|(UI_BORDER>>4)));
+    assert(screen[1110*SCREEN_W+342]==255);
     tap_rect(wr_digit(4));tap_rect(wr_digit(10));assert(!strcmp(s_wr_otp,"1234"));
     save_pgm(directory,"58-weread-otp");
     tap_rect(wr_digit(11));assert(!strcmp(s_wr_otp,"123") && screen[1096*SCREEN_W+342]==(RULE|(RULE>>4)) && full_frames==otp_full);
@@ -2558,6 +2569,16 @@ static void test_weread(const char* directory,const char* font_path) {
     }
     wr_state(FOLIO_WR_SHELF,"上次同步的书架 · 可点刷新获取最新内容");
     save_pgm(directory,"extra-offline");assert(wr_can_relogin() && !wr_list_view());
+    // A disappeared file gets exactly one local retry, never an endless refresh.
+    strcpy(mock_wr.items[0].cover_path,"gone-cover.jpg");
+    ++mock_wr.revision;wr_refresh();
+    assert(s_wr_cover_retry==1 && s_wr_cover_decode_failed==1);
+    wr_refresh();assert(!s_wr_cover_retry);
+    unsigned settled=region_frames;
+    wr_refresh();assert(settled==region_frames);
+    mock_wr.items[0].cover_path[0]=0;
+    ++mock_wr.revision;wr_refresh();
+    assert(!s_wr_cover_retry && !s_wr_cover_decode_failed);
     if(covers)for(unsigned i=0;i<6;i++){
         snprintf(mock_wr.items[i].cover_path,sizeof(mock_wr.items[i].cover_path),"%s/%u.jpg",covers,i);
         assert(folio_cover_validate_file(mock_wr.items[i].cover_path));
@@ -2570,7 +2591,15 @@ static void test_weread(const char* directory,const char* font_path) {
         assert(last_region.y>=300 && last_region.y+last_region.height<=900);
     }
     wr_state(FOLIO_WR_SHELF,"最近阅读优先 · 选书后可下载");
+    for(unsigned i=0;i<2;++i){
+        EpdRect button=wr_search_target(i==0);
+        int center=button.x+button.width/2;
+        assert(screen[button.y*SCREEN_W+center]==(UI_BORDER|(UI_BORDER>>4)));
+        assert(screen[(button.y+12)*SCREEN_W+center]==255);
+    }
     save_pgm(directory,"extra-grid");
+    assert(screen[1096*SCREEN_W+342]==(UI_BORDER|(UI_BORDER>>4)));
+    assert(screen[1108*SCREEN_W+342]==255 && screen[1191*SCREEN_W+342]==(UI_BORDER|(UI_BORDER>>4)));
     for(unsigned i=0;i<6;++i){
         EpdRect cover=wr_cover_area(i);
         commands=wr_commands;handle_tap(cover.x+12,cover.y+20);
@@ -2684,6 +2713,8 @@ static void test_weread(const char* directory,const char* font_path) {
     for(unsigned i=0;i<6;i++)snprintf(mock_wr.items[i].title,sizeof(mock_wr.items[i].title),"第 %u 章    %s",i+1,names[i]);
     show_view(VIEW_WEREAD,false);
     save_pgm(directory,"extra-chapters");
+    assert(screen[1096*SCREEN_W+342]==(UI_BORDER|(UI_BORDER>>4)));
+    assert(screen[1108*SCREEN_W+342]==255);
     handle_tap(180,180);assert(s_wr_details);save_pgm(directory,"wr-book-detail");
     tap_rect(wr_row(0));weread_page(1);assert(wr_commands==commands);
     tap_rect(done_rect());assert(!s_wr_details);

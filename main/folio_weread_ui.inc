@@ -35,27 +35,17 @@ static void wr_head(const char* title,const char* subtitle){
     label(48,148,636,48,INK,title);
     if(subtitle && *subtitle)label(48,199,636,26,MUTED,subtitle);
 }
-static void wr_btn(EpdRect r,const char* text,bool primary,bool enabled){
+static void wr_btn(EpdRect r,const char* text,bool enabled){
     EpdRect content={r.x+10,r.y,r.width-20,r.height};
-    if(primary && enabled){
-        folio_gfx_fill_round_rect(fb(),r,UI_RADIUS,INK);
-        centered_on(content,30,PAPER,INK,text);
-    }else{
-        folio_gfx_round_rect(fb(),r,UI_RADIUS,enabled?UI_BORDER:RULE,2);
-        centered_in(content,30,enabled?INK:RULE,text);
-    }
+    folio_gfx_fill_round_rect(fb(),r,UI_RADIUS,PAPER);
+    folio_gfx_round_rect(fb(),r,UI_RADIUS,enabled?UI_BORDER:RULE,2);
+    centered_in(content,30,enabled?INK:RULE,text);
 }
 static void wr_link(EpdRect r,const char* text,bool enabled){
     centered_in(r,28,enabled?INK:RULE,text);
 }
 static void wr_pager(size_t page,size_t count,size_t per){
-    size_t pages=(count+per-1)/per;
-    if(pages<=1)return;
-    rule_at(48,1090,588,RULE);
-    icon((EpdRect){92,1124,40,40},FOLIO_ICON_CHEVRON_LEFT,page?INK:RULE);
-    icon((EpdRect){552,1124,40,40},FOLIO_ICON_CHEVRON_RIGHT,page+1<pages?INK:RULE);
-    char value[40];snprintf(value,sizeof(value),s_view==VIEW_WEREAD?"%u / %u   跳页":"%u  /  %u",(unsigned)page+1,(unsigned)pages);
-    centered_in((EpdRect){208,1096,268,96},28,INK,value);
+    if(count>per)draw_page_bar(page,1+(count-1)/per,false,s_view==VIEW_WEREAD);
 }
 // A full status includes six titles and paths. Keep just one scratch copy on
 // the UI task, off the stack, including for debug status and privacy checks.
@@ -90,7 +80,7 @@ static void wr_jump_draw(void){
     char range[88];
     snprintf(range,sizeof(range),"当前第 %u 页    共 %u 页",(unsigned)s_wr_status.page+1,wr_pages());
     wr_head("跳转到指定页",range);
-    wr_number_pad();wr_jump_field();wr_jump_warning();wr_btn(done_rect(),"跳转",true,wr_number_valid());
+    wr_number_pad();wr_jump_field();wr_jump_warning();wr_btn(done_rect(),"跳转",wr_number_valid());
 }
 static void wr_jump_tap(int x,int y){
     if(hit(done_rect(),x,y)){
@@ -111,7 +101,7 @@ static void wr_jump_tap(int x,int y){
         if(overflow!=(s_wr_number>wr_pages())){wr_jump_warning();present_region((EpdRect){48,932,588,96});}
         if(valid!=wr_number_valid()){
             folio_gfx_fill_rect(fb(),done_rect(),PAPER);
-            wr_btn(done_rect(),"跳转",true,wr_number_valid());present_region(done_rect());
+            wr_btn(done_rect(),"跳转",wr_number_valid());present_region(done_rect());
         }
         return;
     }
@@ -138,19 +128,25 @@ static EpdRect wr_cover_area(unsigned i){
     EpdRect r=wr_row(i);
     return wr_list_view()?(EpdRect){r.x,r.y+11,66,90}:(EpdRect){r.x+6,r.y,164,212};
 }
-static unsigned s_wr_cover_retry;
+static unsigned s_wr_cover_retry, s_wr_cover_decode_failed;
 static void wr_cover(EpdRect r,const char* path,unsigned slot){
-    s_wr_cover_retry&=~(1u<<slot);
+    const unsigned bit=1u<<slot;
+    s_wr_cover_retry&=~bit;
     folio_gfx_fill_rect(fb(),r,PAPER);
     if(path && *path && folio_storage_lock(60)){
         bool drawn=folio_cover_draw_image_fit(path,fb(),r);
         folio_storage_unlock();
         if(drawn){
+            s_wr_cover_decode_failed&=~bit;
             folio_gfx_round_rect(fb(),r,1,RULE,1);
             return;
         }
+        // A validated thumbnail may still fail while TLS owns the heap.
+        // Retry the local file once on the next UI tick, without a new request.
+        if(!(s_wr_cover_decode_failed&bit))s_wr_cover_retry|=bit;
+        s_wr_cover_decode_failed|=bit;
     }
-    else if(path && *path)s_wr_cover_retry|=1u<<slot;
+    else if(path && *path)s_wr_cover_retry|=bit;
     // A neutral spine marks missing artwork. The title is always real text.
     int spine=r.width/12,size=r.width*2/5;
     folio_gfx_fill_rect(fb(),r,0xE0);
@@ -200,8 +196,8 @@ static void wr_draw_shelf(void){
         label(72,253,448,32,INK,s_wr_status.query);
         right_label(610,252,26,MUTED,"修改搜索");
     }else{
-        wr_btn(wr_search_target(true),"全站搜书",true,true);
-        wr_btn(wr_search_target(false),"搜书架",false,true);
+        wr_btn(wr_search_target(true),"全站搜书",true);
+        wr_btn(wr_search_target(false),"搜书架",true);
     }
     for(unsigned i=0;i<s_wr_status.item_count;i++){
         const folio_weread_item_t* item=&s_wr_status.items[i];
@@ -233,7 +229,7 @@ static void wr_draw_shelf(void){
         label(48,1021,410,26,INK,count);label(48,1063,410,23,MUTED,note);
     }else label(48,1042,410,26,MUTED,count);
     if(!filter)icon_label(wr_more(),FOLIO_ICON_REFRESH,32,27,INK,"刷新书架");
-    else if(s_wr_status.search_more)wr_btn(wr_more(),"加载更多",false,true);
+    else if(s_wr_status.search_more)wr_btn(wr_more(),"加载更多",true);
     wr_pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);
 }
 static void wr_draw_account(void){
@@ -247,7 +243,7 @@ static void wr_draw_account(void){
         rule_at(48,r.y+157,588,RULE);
     }
     label(48,692,636,26,MUTED,"已下载的书籍和阅读记录会保留。");
-    wr_btn(done_rect(),"返回书架",false,true);
+    wr_btn(done_rect(),"返回书架",true);
 }
 static EpdRect wr_book_cover(void){
     return s_wr_details?(EpdRect){48,216,190,254}:(EpdRect){48,104,102,136};
@@ -263,7 +259,7 @@ static void wr_show_details(void){
     rule_at(48,516,588,RULE);
     label(48,582,636,32,INK,"内容简介");
     wr_paragraph(48,648,636,28,44,10,INK,s_wr_status.book_intro[0]?s_wr_status.book_intro:"暂无简介");
-    wr_btn(done_rect(),"返回目录",true,true);
+    wr_btn(done_rect(),"返回目录",true);
 }
 static void wr_draw_toc(void){
     epd_hl_set_all_white(&s_hw.hl);rail("返回");
@@ -294,10 +290,10 @@ static void wr_draw_toc(void){
     const char* download=s_wr_status.partial?"继续下载":
         (s_wr_status.downloaded && s_wr_status.downloaded==s_wr_status.count?"重新下载":"下载整书");
     if(s_wr_status.can_read){
-        wr_btn((EpdRect){48,984,188,96},"继续阅读",true,true);
-        wr_btn((EpdRect){248,984,188,96},"同步进度",false,true);
-        wr_btn((EpdRect){448,984,188,96},download,false,true);
-    }else wr_btn((EpdRect){48,984,588,96},download,true,s_wr_status.count!=0);
+        wr_btn((EpdRect){48,984,188,96},"继续阅读",true);
+        wr_btn((EpdRect){248,984,188,96},"同步进度",true);
+        wr_btn((EpdRect){448,984,188,96},download,true);
+    }else wr_btn((EpdRect){48,984,588,96},download,s_wr_status.count!=0);
     wr_pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);
 }
 static void wr_code(void){
@@ -313,7 +309,7 @@ static void wr_code(void){
     }
 }
 static void draw_weread(void) {
-    s_wr_cover_retry=0;
+    s_wr_cover_retry=s_wr_cover_decode_failed=0;
     folio_weread_get_status(&s_wr_status);
     folio_weread_state_t state=s_wr_status.state;
     if(s_wr_leaving){
@@ -335,8 +331,8 @@ static void draw_weread(void) {
             "请先在微信读书官方客户端确认账号可用，并遵守平台提示的等待时间。":s_wr_status.message);
         rule_at(48,688,588,RULE);
         wr_paragraph(48,760,636,27,44,2,MUTED,"已下载的书籍可在本地书架继续阅读。");
-        if(confirming)wr_btn((EpdRect){48,984,588,96},s_wr_status.login_required?"确认并重新登录":"确认并重新连接",true,true);
-        wr_btn(done_rect(),confirming?"取消":"核查后恢复",!confirming,true);
+        if(confirming)wr_btn((EpdRect){48,984,588,96},s_wr_status.login_required?"确认并重新登录":"确认并重新连接",true);
+        wr_btn(done_rect(),confirming?"取消":"核查后恢复",true);
         return;
     }
     if(state==FOLIO_WR_SYNC && !s_wr_status.busy){
@@ -354,7 +350,7 @@ static void draw_weread(void) {
         rule_at(48,646,588,RULE);
         wr_paragraph(48,722,636,28,44,3,MUTED,"已下载的书籍和阅读记录会保留。");
         wr_link((EpdRect){48,984,588,96},"取消",true);
-        wr_btn(done_rect(),logout?"确认退出登录":"重新扫码",true,true);return;
+        wr_btn(done_rect(),logout?"确认退出登录":"重新扫码",true);return;
     }
     s_wr_confirm=0;
     if(state==FOLIO_WR_LOGIN){
@@ -362,22 +358,22 @@ static void draw_weread(void) {
         draw_transfer_qr(s_wr_status.qr_url,(EpdRect){122,290,440,440});
         rule_at(48,822,588,RULE);
         wr_paragraph(48,890,636,27,44,4,MUTED,"本机使用非官方接入，账号可能受限。扫码后，登录信息会保存在设备上。");
-        wr_btn(done_rect(),"重新获取二维码",false,true);return;
+        wr_btn(done_rect(),"重新获取二维码",true);return;
     }
     if(state==FOLIO_WR_OTP){
         wr_head("输入验证码",NULL);
         wr_paragraph(48,232,636,27,42,2,MUTED,s_wr_status.message);
         wr_code();
         wr_number_pad();
-        wr_btn(done_rect(),"提交验证码",true,!s_wr_status.busy && strlen(s_wr_otp)==4);return;
+        wr_btn(done_rect(),"提交验证码",!s_wr_status.busy && strlen(s_wr_otp)==4);return;
     }
     if(state==FOLIO_WR_DOWNLOAD_ERROR && !s_wr_status.busy){
         wr_head("下载未完成",s_wr_status.title);
         wr_paragraph(48,350,636,31,48,8,INK,s_wr_status.message);
         rule_at(48,814,588,RULE);
         label(48,884,636,27,MUTED,"已保存的章节仍可离线阅读。");
-        wr_btn(wr_left(1096),"返回目录",false,true);
-        wr_btn(wr_right(1096),s_wr_status.partial?"继续下载":"重试下载",true,true);return;
+        wr_btn(wr_left(1096),"返回目录",true);
+        wr_btn(wr_right(1096),s_wr_status.partial?"继续下载":"重试下载",true);return;
     }
     if(s_wr_status.busy || state==FOLIO_WR_WORK || state==FOLIO_WR_CONNECTING){
         wr_head(s_wr_status.title[0]?s_wr_status.title:"微信读书",NULL);
@@ -387,7 +383,7 @@ static void draw_weread(void) {
             char progress[64];snprintf(progress,sizeof(progress),"%u / %u 章",(unsigned)s_wr_status.completed,(unsigned)s_wr_status.total);
             label(48,788,636,34,INK,progress);wr_progress(836,s_wr_status.completed,s_wr_status.total);
         }
-        wr_btn(done_rect(),"取消并返回",false,true);return;
+        wr_btn(done_rect(),"取消并返回",true);return;
     }
     if(state==FOLIO_WR_SHELF){
         if(s_wr_account_open)wr_draw_account();else wr_draw_shelf();
@@ -400,7 +396,7 @@ static void draw_weread(void) {
     rule_at(48,806,588,RULE);
     wr_paragraph(48,876,636,27,44,3,MUTED,s_wr_status.login_required?
         "已下载的书籍和阅读记录会保留，重新扫码后即可继续。":"如需更换 Wi-Fi，请返回设置。");
-    wr_btn(done_rect(),wr_can_relogin()?"重新登录":"重试",true,true);
+    wr_btn(done_rect(),wr_can_relogin()?"重新登录":"重试",true);
 }
 static void enter_weread(void) {
     if(!s_card_ready || !s_font){show_error("请先准备可用的 TF 卡与字体。",VIEW_DEVICE);return;}
@@ -486,7 +482,8 @@ static bool wr_update_covers(const folio_weread_status_t* current){
         for(unsigned i=0;i<(toc?1:current->item_count);i++){
             const char* path=toc?current->cover_path:current->items[i].cover_path;
             const char* old=toc?s_wr_status.cover_path:s_wr_status.items[i].cover_path;
-            if(!strcmp(path,old) && !(s_wr_cover_retry&(1u<<i)))continue;
+            if(strcmp(path,old))s_wr_cover_decode_failed&=~(1u<<i);
+            else if(!(s_wr_cover_retry&(1u<<i)))continue;
             EpdRect area=toc?wr_book_cover():wr_cover_area(i);
             wr_cover(area,path,i);
             if(s_wr_cover_retry&(1u<<i))continue;
@@ -601,7 +598,7 @@ static void weread_tap(int x,int y) {
             present_region((EpdRect){48,328,588,88});
             if((n==4)!=(strlen(s_wr_otp)==4)){
                 folio_gfx_fill_rect(fb(), done_rect(), PAPER);
-                wr_btn(done_rect(),"提交验证码",true,strlen(s_wr_otp)==4);
+                wr_btn(done_rect(),"提交验证码",strlen(s_wr_otp)==4);
                 present_region(done_rect());
             }
             return;
