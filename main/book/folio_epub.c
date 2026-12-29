@@ -55,7 +55,9 @@ typedef struct string_block {
 #define FOLIO_NOTE_TEXT_CAP 4096u
 #define FOLIO_NOTE_LIMIT 4096u
 #define NOTE_BYTES_LIMIT (1024u * 1024u)
-#define CONTENTS_MAGIC 0x35434f54u
+#define CONTENTS_MAGIC_V5 0x35434f54u
+#define CONTENTS_MAGIC 0x36434f54u
+#define PICTURE_LIMIT 8192u
 #define NOTE_MAGIC 0x544F4E46u /* "FNOT" */
 typedef struct note_node_t {
     struct note_node_t* next;
@@ -88,6 +90,8 @@ typedef struct {
     note_node_t* notes;
     size_t note_count, note_bytes, ref_count, ref_capacity;
     folio_note_span_t* refs;
+    size_t picture_count, picture_capacity;
+    folio_picture_span_t* pictures;
     char* note_buffer;
 } epub_context_t;
 
@@ -758,6 +762,22 @@ static bool emit_image(epub_context_t* book, const folio_zip_entry_t* entry) {
     return newline(book);
 }
 
+// Preserve both the text hash and every bookmark offset. Previous firmware
+// wrote an ordinary placeholder (and optional alt text) for images over 2 MiB.
+static void index_picture(epub_context_t* book, uint32_t start, const char* member) {
+    if (book->picture_count == PICTURE_LIMIT) return;
+    if (book->picture_count == book->picture_capacity) {
+        size_t count = book->picture_capacity ? book->picture_capacity * 2 : 8;
+        folio_picture_span_t* spans = folio_epub_alloc(count * sizeof(*spans));
+        if (!spans) return; // Keep the readable placeholder under memory pressure.
+        if (book->picture_count) memcpy(spans, book->pictures, book->picture_count * sizeof(*spans));
+        free(book->pictures);
+        book->pictures = spans;
+        book->picture_capacity = count;
+    }
+    book->pictures[book->picture_count++] = (folio_picture_span_t){start, book->written, image_key(member)};
+}
+
 static bool body_token(void* userdata, const folio_xml_token_t* token) {
     body_context_t* parser = userdata;
     epub_context_t* book = parser->book;
@@ -812,19 +832,25 @@ static bool body_token(void* userdata, const folio_xml_token_t* token) {
             }
             /* Every other EPUB keeps the original src relative to its chapter. */
             char full_src[256];
+            const char* large_member = NULL;
             if(folio_xml_attr(token,"src",full_src,sizeof(full_src))){
                 char member[512];
                 if(resolve_path(parser->item->path,full_src,member,NULL)){
                     const folio_zip_entry_t* entry=image_entry(&book->zip,member);
                     if(entry && entry->size>8 && entry->size<=EPUB_COVER_LIMIT)return emit_image(book,entry);
+                    if (entry && entry->size > EPUB_COVER_LIMIT && entry->size <= FOLIO_ILLUSTRATION_LIMIT &&
+                        image_suffix(entry->name)) large_member = entry->name;
                 }
             }
-            if (!newline(book) || !write_bytes(book, "[图片]", strlen("[图片]"))) return false;
+            if (!newline(book)) return false;
+            uint32_t start = book->written;
+            if (!write_bytes(book, "[图片]", strlen("[图片]"))) return false;
             book->line_start = false; book->last_newline = false;
             char alt[256];
             if (folio_xml_attr(token, "alt", alt, sizeof(alt)) && alt[0]) {
                 if (!write_bytes(book, " ", 1) || !folio_xml_emit((folio_xml_span_t){alt, strlen(alt)}, true, text_codepoint, book)) return false;
             }
+            if (large_member) index_picture(book, start, large_member);
             return newline(book);
         }
     } else if (token->kind == FOLIO_XML_TEXT) {
@@ -909,12 +935,24 @@ static bool cache_size_matches(const char* path, uint32_t length) {
     return stat(path, &info) == 0 && (uint64_t)info.st_size == length;
 }
 
+static bool valid_contents_version(const folio_zip_t* zip, uint32_t magic) {
+    if (magic == CONTENTS_MAGIC) return true;
+    if (magic != CONTENTS_MAGIC_V5) return false;
+    // Older indexes remain valid unless the archive can contain a new picture.
+    for (size_t i = 0; i < zip->count; ++i) {
+        const folio_zip_entry_t* entry = &zip->entries[i];
+        if (entry->size > EPUB_COVER_LIMIT && entry->size <= FOLIO_ILLUSTRATION_LIMIT &&
+            image_suffix(entry->name)) return false;
+    }
+    return true;
+}
+
 static bool load_contents(const char* index_path, const folio_zip_t* zip, folio_epub_t* result, bool trusted) {
     FILE* index = fopen(index_path, "rb");
     if (!index) return false;
     contents_header_t h;
     uint32_t expected_crc;
-    bool okay = fread(&h, sizeof(h), 1, index) == 1 && h.magic == CONTENTS_MAGIC &&
+    bool okay = fread(&h, sizeof(h), 1, index) == 1 && valid_contents_version(zip, h.magic) &&
         h.source_crc == zip->source_crc && h.source_size == zip->source_size &&
         h.note_count <= FOLIO_NOTE_LIMIT && h.note_bytes <= NOTE_BYTES_LIMIT + 12u * FOLIO_NOTE_LIMIT + 8 &&
         h.count <= EPUB_TOC_LIMIT && h.text_size > 0 && h.text_size <= EPUB_TEXT_LIMIT &&
@@ -935,10 +973,24 @@ static bool load_contents(const char* index_path, const folio_zip_t* zip, folio_
             okay = notes[i].start <= notes[i].end && notes[i].end <= h.text_size &&
                 (!i || notes[i].start >= notes[i-1].end);
     }
+    uint32_t picture_count = 0;
+    folio_picture_span_t* pictures = NULL;
+    if (okay && h.magic == CONTENTS_MAGIC) {
+        okay = fread(&picture_count, sizeof(picture_count), 1, index) == 1 && picture_count <= PICTURE_LIMIT;
+        if (okay && picture_count) {
+            pictures = folio_epub_alloc(picture_count * sizeof(*pictures));
+            okay = pictures && fread(pictures, sizeof(*pictures), picture_count, index) == picture_count;
+            for (size_t i = 0; okay && i < picture_count; ++i)
+                okay = pictures[i].start < pictures[i].end && pictures[i].end <= h.text_size &&
+                    pictures[i].end - pictures[i].start <= 512 && (!i || pictures[i].start >= pictures[i-1].end);
+        }
+    }
     if (okay) {
         uint32_t crc = folio_epub_crc32(0, &h, sizeof(h));
         crc = folio_epub_crc32(crc, chapters, h.count * sizeof(*chapters));
         if (h.note_count) crc = folio_epub_crc32(crc, notes, h.note_count * sizeof(*notes));
+        if (h.magic == CONTENTS_MAGIC) crc = folio_epub_crc32(crc, &picture_count, sizeof(picture_count));
+        if (picture_count) crc = folio_epub_crc32(crc, pictures, picture_count * sizeof(*pictures));
         okay = fread(&expected_crc, sizeof(expected_crc), 1, index) == 1 &&
             expected_crc == crc && fgetc(index) == EOF && !ferror(index);
     }
@@ -949,9 +1001,11 @@ static bool load_contents(const char* index_path, const folio_zip_t* zip, folio_
     }
     if (!okay || !(trusted ? cache_size_matches(result->text_path, h.text_size) :
                    existing_cache_matches(result->text_path, h.text_size, h.text_crc))) {
-        free(chapters); free(notes);
+        free(chapters); free(notes); free(pictures);
         return false;
     }
+    result->pictures = pictures;
+    result->picture_count = picture_count;
     result->notes = notes;
     result->note_count = h.note_count;
     result->chapters = chapters;
@@ -969,12 +1023,17 @@ static void save_contents(const char* path, const epub_context_t* book, const fo
     uint32_t crc = folio_epub_crc32(0, &h, sizeof(h));
     crc = folio_epub_crc32(crc, result->chapters, h.count * sizeof(*result->chapters));
     if (h.note_count) crc = folio_epub_crc32(crc, result->notes, h.note_count * sizeof(*result->notes));
+    uint32_t pictures = (uint32_t)result->picture_count;
+    crc = folio_epub_crc32(crc, &pictures, sizeof(pictures));
+    if (pictures) crc = folio_epub_crc32(crc, result->pictures, pictures * sizeof(*result->pictures));
     // A torn index will fail its checksum and be regenerated from the EPUB.
     FILE* index = fopen(path, "wb");
     if (!index) return;
     bool okay = fwrite(&h, sizeof(h), 1, index) == 1 &&
         fwrite(result->chapters, sizeof(*result->chapters), h.count, index) == h.count &&
         (!h.note_count || fwrite(result->notes, sizeof(*result->notes), h.note_count, index) == h.note_count) &&
+        fwrite(&pictures, sizeof(pictures), 1, index) == 1 &&
+        (!pictures || fwrite(result->pictures, sizeof(*result->pictures), pictures, index) == pictures) &&
         fwrite(&crc, sizeof(crc), 1, index) == 1;
     if (fclose(index) || !okay) (void)remove(path);
 }
@@ -987,7 +1046,7 @@ static int chapter_compare(const void* left, const void* right) {
 
 void folio_epub_free(folio_epub_t* epub) {
     if (epub == NULL) return;
-    free(epub->notes); free(epub->chapters); memset(epub, 0, sizeof(*epub));
+    free(epub->notes); free(epub->chapters); free(epub->pictures); memset(epub, 0, sizeof(*epub));
 }
 
 typedef struct {
@@ -1319,31 +1378,51 @@ cleanup:
     return okay;
 }
 
-uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size) {
-    if(!size)return NULL;
-    *size=0;
-    if(!path || !key || strlen(key)!=16 || strspn(key,"0123456789abcdef")!=16)return NULL;
-    folio_zip_t zip={0};char error[96];
-    if(!folio_zip_open_directory(path,&zip,error,sizeof(error)))return NULL;
-    uint8_t* data=NULL;const char* types[]={"png","jpg"};
-    for(size_t i=0;i<2 && !data;++i){
-        char name[48];snprintf(name,sizeof(name),"OEBPS/img-%s.%s",key,types[i]);
-        const folio_zip_entry_t* entry=folio_zip_find(&zip,name);
-        if(entry && entry->compressed<=EPUB_COVER_LIMIT && entry->size<=EPUB_COVER_LIMIT)
-            data=folio_zip_read(&zip,entry,EPUB_COVER_LIMIT,size,error,sizeof(error));
+static bool read_illustration(folio_zip_t* zip, const folio_zip_entry_t* entry,
+                              folio_image_source_t* source, bool allow_stream) {
+    if (!entry || !entry->size || entry->size > FOLIO_ILLUSTRATION_LIMIT || folio_epub_cancelled()) return false;
+    if (entry->size <= EPUB_COVER_LIMIT && entry->compressed <= EPUB_COVER_LIMIT) {
+        source->bytes = folio_zip_read(zip, entry, EPUB_COVER_LIMIT, &source->size, NULL, 0);
+        if (source->bytes) return true;
     }
-    /* A generic EPUB names its images itself; the key is a hash of the member. */
-    for(size_t i=0;i<zip.count && !data;++i){
-        const folio_zip_entry_t* entry=&zip.entries[i];
-        if(!image_suffix(entry->name))continue;
-        char candidate[17];
-        snprintf(candidate,sizeof(candidate),"%016llx",(unsigned long long)image_key(entry->name));
-        if(strcmp(candidate,key))continue;
-        if(entry->compressed<=EPUB_COVER_LIMIT && entry->size<=EPUB_COVER_LIMIT)
-            data=folio_zip_read(&zip,entry,EPUB_COVER_LIMIT,size,error,sizeof(error));
+    return allow_stream && folio_zip_image_source(zip, entry, source);
+}
+
+static bool open_illustration(const char* path, const char* key, folio_image_source_t* source, bool allow_stream) {
+    if (!source) return false;
+    *source = (folio_image_source_t){0};
+    if (!path || !key || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16) return false;
+    folio_zip_t zip = {0};
+    if (!folio_zip_open_directory(path, &zip, NULL, 0)) return false;
+    bool found = false;
+    const char* types[] = {"png", "jpg"};
+    for (size_t i = 0; i < 2 && !found; ++i) {
+        char name[48];
+        snprintf(name, sizeof(name), "OEBPS/img-%s.%s", key, types[i]);
+        found = read_illustration(&zip, folio_zip_find(&zip, name), source, allow_stream);
+    }
+    // Ordinary EPUBs identify images by the hash of the member path.
+    uint64_t wanted = strtoull(key, NULL, 16);
+    for (size_t i = 0; i < zip.count && !found; ++i) {
+        const folio_zip_entry_t* entry = &zip.entries[i];
+        if (!image_suffix(entry->name) || image_key(entry->name) != wanted) continue;
+        found = read_illustration(&zip, entry, source, allow_stream);
         break;
     }
-    folio_zip_close(&zip);return data;
+    folio_zip_close(&zip);
+    return found;
+}
+
+bool folio_epub_image_source(const char* path, const char* key, folio_image_source_t* source) {
+    return open_illustration(path, key, source, true);
+}
+
+uint8_t* folio_epub_illustration(const char* path, const char* key, size_t* size) {
+    if (!size) return NULL;
+    folio_image_source_t source;
+    bool okay = open_illustration(path, key, &source, false);
+    *size = okay ? source.size : 0;
+    return okay ? source.bytes : NULL;
 }
 /* Sidecar layout: magic+count, then key/length/text records. It lives beside
  * the text cache, so a source change (new text cache name) discards it. */
@@ -1504,6 +1583,9 @@ bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, siz
     int close_status = fclose(book->output); book->output = NULL;
     if (close_status != 0) { failure(book, "Cannot save EPUB text cache"); goto cleanup; }
     if (book->written == 0) { failure(book, "EPUB contains no readable text"); goto cleanup; }
+    result->picture_count = book->picture_count;
+    result->pictures = book->pictures;
+    book->pictures = NULL;
     resolve_notes(book, result);
     result->chapters = folio_epub_alloc(book->nav_count * sizeof(*result->chapters));
     if (result->chapters == NULL) { failure(book, "Not enough memory for EPUB contents"); goto cleanup; }
@@ -1542,7 +1624,7 @@ cleanup:
     if (temporary[0]) (void)remove(temporary);
     folio_zip_close(&book->zip);
     while (book->notes) { note_node_t* next = book->notes->next; free(book->notes); book->notes = next; }
-    free(book->refs); free(book->note_buffer);
+    free(book->refs); free(book->note_buffer); free(book->pictures);
     free_index(book); free(book->spine);
     if (!okay) {
         folio_epub_free(result);

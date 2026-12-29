@@ -370,6 +370,7 @@ static const char* pinyin(uint32_t cp) {
     unsigned pair = catalog_pinyin_ids[byte] | ((unsigned)catalog_pinyin_ids[byte + 1] << 8);
     return catalog_pinyin_syllables[(pair >> (index & 7u)) & 511u];
 }
+const char* folio_catalog_pinyin(uint32_t cp) { return pinyin(cp); }
 static char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c; }
 static bool raw_contains(const char* text, const char* query) {
     for (const char* start = text; *start; ++start) {

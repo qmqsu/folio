@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "folio_weread_bookmark.h"
+#include "folio_weread_duration.h"
 #include "folio_storage.h"
 #include <assert.h>
 #include <errno.h>
@@ -125,9 +126,178 @@ static void test_paths(const char* outside) {
     f=fopen(target,"wb");assert(f&&fwrite(bytes,1,sizeof(bytes),f)==sizeof(bytes)&&fclose(f)==0);
     assert(!folio_weread_bookmark_load(other,&loaded));
 }
+static void test_duration(void) {
+    const char* path=FOLIO_SD_ROOT "/books/wr-41.wrb";
+    const char* folder=FOLIO_SD_ROOT "/.folio/weread/41";
+    assert(mkdir(FOLIO_SD_ROOT "/.folio",0700)==0);
+    assert(mkdir(FOLIO_SD_ROOT "/.folio/weread",0700)==0);
+    assert(mkdir(folder,0700)==0);
+    write_text(FOLIO_SD_ROOT "/.folio/weread/41/time.a","legacy");
+    folio_weread_duration_t t,r;
+    assert(!folio_weread_duration_load(FOLIO_SD_ROOT "/books/regular.epub",&t));
+    assert(folio_weread_duration_load(path,&t) && !t.enabled && !t.pending && !t.uncertain);
+    assert(!folio_weread_duration_save(path,&t));
+    assert(folio_weread_duration_bind(&t,owner_a) && !folio_weread_duration_bind(&t,owner_b));
+    folio_weread_duration_add(&t,12);
+    assert(!t.pending && !folio_weread_duration_begin(path,&t));
+    t.enabled=true;
+    folio_weread_duration_add(&t,65);
+    assert(folio_weread_duration_save(path,&t));
+    r=t;
+    fail_publish=true;
+    assert(!folio_weread_duration_begin(path,&t) && t.pending==65);
+    assert(folio_weread_duration_begin(path,&t) && t.pending==35 && t.inflight==30);
+    assert(!folio_weread_duration_save(path,&r) && !folio_weread_duration_begin(path,&t));
+    assert(folio_weread_duration_finish(path,&t,FOLIO_WR_TIME_ACCEPTED) && t.confirmed==30);
+    assert(folio_weread_duration_begin(path,&t) && t.inflight==30 && t.pending==5);
+    assert(folio_weread_duration_finish(path,&t,FOLIO_WR_TIME_REJECTED) && t.pending==35);
+    assert(folio_weread_duration_begin(path,&t) && t.inflight==30 && t.pending==5);
+    fail_publish=true;
+    assert(!folio_weread_duration_finish(path,&t,FOLIO_WR_TIME_ACCEPTED));
+    assert(folio_weread_duration_load(path,&r) && r.pending==5 && r.uncertain==30 && !r.inflight);
+    assert(folio_weread_duration_begin(path,&r) && r.inflight==5);
+    // Loss of the newest slot after the POST must not resurrect those 5s.
+    char slot[288];snprintf(slot,sizeof(slot),"%s/duration.%c",folder,(r.generation&1)?'a':'b');
+    assert(unlink(slot)==0);
+    assert(folio_weread_duration_load(path,&t) && !t.pending && t.uncertain==35 && t.confirmed==30);
+    assert(!folio_weread_duration_begin(path,&t));
+    assert(folio_weread_duration_save(path,&t));
+    memcpy(t.owner,owner_b,32);
+    assert(!folio_weread_duration_save(path,&t));
+    corrupt_byte(slot);
+    assert(!folio_weread_duration_load(path,&t));
+    puts("WeRead duration: opt-in, crash quarantine, isolated legacy data and generation guards passed");
+}
+static void test_duration_batches(void) {
+    const char* path = FOLIO_SD_ROOT "/books/wr-43.wrb";
+    assert(mkdir(FOLIO_SD_ROOT "/.folio/weread/43", 0700) == 0);
+    folio_weread_duration_t t;
+    assert(folio_weread_duration_load(path, &t) && folio_weread_duration_bind(&t, owner_a));
+    t.enabled = true;
+    t.uncertain = 71; // A previous submission was acknowledged but never verified.
+    assert(folio_weread_duration_save(path, &t));
+    assert(folio_weread_duration_load(path, &t) && !folio_weread_duration_begin(path, &t));
+
+    // Only newly accrued seconds can be submitted, even if the totals coincide.
+    folio_weread_duration_add(&t, 71);
+    const uint32_t batches[] = {30, 30, 11};
+    uint32_t accepted = 0;
+    for (size_t i = 0; i < sizeof(batches) / sizeof(batches[0]); ++i) {
+        assert(folio_weread_duration_begin(path, &t));
+        assert(t.inflight == batches[i] && t.uncertain == 71 && t.confirmed == accepted);
+        accepted += batches[i];
+        assert(t.pending == 71 - accepted);
+        assert(folio_weread_duration_finish(path, &t, FOLIO_WR_TIME_ACCEPTED));
+        assert(folio_weread_duration_load(path, &t));
+        assert(!t.inflight && t.pending == 71 - accepted && t.confirmed == accepted && t.uncertain == 71);
+    }
+    assert(accepted == 71 && !folio_weread_duration_begin(path, &t));
+    puts("WeRead duration: new 71s credited as 30 + 30 + 11, prior 71s still isolated");
+}
+static void test_legacy_inflight(void) {
+    const char* path = FOLIO_SD_ROOT "/books/wr-44.wrb";
+    assert(mkdir(FOLIO_SD_ROOT "/.folio/weread/44", 0700) == 0);
+    // Construct a v1 slot independently of the current writer's batch limit.
+    uint8_t bytes[96] = {0};
+    memcpy(bytes, "FOLIODT1", 8);
+    store32(bytes + 8, 1);
+    store32(bytes + 12, 1);
+    store32(bytes + 16, 35);
+    store32(bytes + 40, 300);
+    store32(bytes + 44, 1);
+    memcpy(bytes + 48, owner_a, 32);
+    store32(bytes + 88, checksum(path, strlen(path)));
+    store32(bytes + 92, checksum(bytes, 92));
+    FILE* file = fopen(FOLIO_SD_ROOT "/.folio/weread/44/duration.a", "wb");
+    assert(file && fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && !fclose(file));
+
+    folio_weread_duration_t t;
+    assert(folio_weread_duration_load(path, &t));
+    assert(t.enabled && !t.inflight && t.uncertain == 300 && t.pending == 35);
+    assert(folio_weread_duration_begin(path, &t) && t.inflight == 30 && t.pending == 5);
+    assert(folio_weread_duration_finish(path, &t, FOLIO_WR_TIME_ACCEPTED));
+    assert(folio_weread_duration_load(path, &t) && t.confirmed == 30 && t.pending == 5 && t.uncertain == 300);
+    assert(folio_weread_duration_begin(path, &t) && t.inflight == 5);
+    assert(folio_weread_duration_finish(path, &t, FOLIO_WR_TIME_ACCEPTED));
+    assert(folio_weread_duration_load(path, &t) && t.confirmed == 35 && t.uncertain == 300);
+    assert(!t.pending && !t.inflight && !folio_weread_duration_begin(path, &t));
+    puts("WeRead duration: legacy 300s inflight quarantined, pending 35s credited as 30 + 5");
+}
+static void test_time_receipt(void) {
+    const char* path = FOLIO_SD_ROOT "/books/wr-42.wrb";
+    const int64_t start = INT64_C(4567000000), deadline = start + INT64_C(120000000);
+    assert(mkdir(FOLIO_SD_ROOT "/.folio/weread/42", 0700) == 0);
+    folio_weread_duration_t t, loaded;
+    assert(folio_weread_duration_load(path, &t) && folio_weread_duration_bind(&t, owner_a));
+    t.enabled = true;
+    t.pending = 47;
+    t.confirmed = 20;
+    t.uncertain = 6; // A prior, unrelated loss must stay quarantined.
+    assert(folio_weread_duration_begin(path, &t) && t.inflight == 30);
+    assert(folio_weread_duration_finish(path, &t, FOLIO_WR_TIME_UNKNOWN));
+    assert(t.uncertain == 36 && t.pending == 17 && !t.inflight);
+    folio_wr_time_receipt_t receipt, copy;
+    folio_weread_duration_hold(&receipt, &t, start, 100, 30, false, true);
+    assert(!folio_weread_duration_can_check(&receipt, start));
+    assert(!folio_weread_duration_reconcile(path, "B", &t, &receipt, start, true, 130));
+    folio_weread_duration_hold(&receipt, &t, start, 100, 30, true, false);
+    assert(!folio_weread_duration_can_check(&receipt, start));
+    folio_weread_duration_hold(&receipt, &t, start, UINT32_MAX - 29, 30, true, true);
+    assert(!folio_weread_duration_can_check(&receipt, start));
+
+    folio_weread_duration_hold(&receipt, &t, start, 100, 30, true, true);
+    assert(folio_weread_duration_can_check(&receipt, start));
+    assert(folio_weread_duration_can_check(&receipt, deadline));
+    assert(!folio_weread_duration_can_check(&receipt, start - 1));
+    assert(!folio_weread_duration_can_check(&receipt, deadline + 1));
+    const uint32_t generation = t.generation;
+    for (unsigned i = 0; i < 11; i++) {
+        loaded = t;
+        copy = receipt;
+        const char* book = "B";
+        int64_t now = start + 5;
+        bool same_context = true;
+        uint32_t total = 130;
+        switch (i) {
+            case 0: now = deadline + 1; break;
+            case 1: now = start - 1; break;
+            case 2: same_context = false; break; // Position or counter source changed.
+            case 3: total = 129; break;
+            case 4: total = 131; break;
+            case 5: total = 99; break;
+            case 6: book = "A"; break;
+            case 7: memcpy(loaded.owner, owner_b, 32); break;
+            case 8: loaded.generation--; break;
+            case 9: loaded.uncertain++; break;
+            case 10: loaded.confirmed++; break;
+        }
+        assert(!folio_weread_duration_reconcile(path, book, &loaded, &copy, now, same_context, total));
+        assert(!folio_weread_duration_can_check(&copy, deadline));
+        assert(!folio_weread_duration_reconcile(path, "B", &t, &copy, deadline, true, 130));
+        assert(t.generation == generation && t.confirmed == 20 && t.uncertain == 36);
+    }
+    assert(!folio_weread_duration_reconcile(path, "B", &t, &receipt, start + 3, true, 100));
+    assert(t.generation == generation && folio_weread_duration_can_check(&receipt, deadline));
+    // Save new local activity while the read-only check is outstanding.
+    folio_weread_duration_add(&t, 25);
+    t.enabled = false;
+    assert(folio_weread_duration_save(path, &t));
+    fail_publish = true;
+    assert(!folio_weread_duration_reconcile(path, "B", &t, &receipt, deadline - 1, true, 130));
+    assert(!fail_publish && t.pending == 42 && t.confirmed == 20 && t.uncertain == 36);
+    assert(folio_weread_duration_load(path, &loaded) && loaded.uncertain == 36);
+    copy = receipt;
+    assert(folio_weread_duration_reconcile(path, "B", &loaded, &receipt, deadline, true, 130) == 30);
+    assert(!folio_weread_duration_reconcile(path, "B", &loaded, &receipt, deadline, true, 130));
+    assert(!folio_weread_duration_reconcile(path, "B", &loaded, &copy, deadline, true, 130));
+    assert(folio_weread_duration_load(path, &t) && t.confirmed == 50 && t.uncertain == 6);
+    assert(t.pending == 42 && !t.inflight && !t.enabled);
+    puts("WeRead delayed time: explicit ACK, owner, exact delta, deadline, conflict and durable single credit passed");
+}
 int main(int argc,char** argv) {
     assert(argc==2);assert(mkdir(FOLIO_SD_ROOT,0700)==0);assert(mkdir(FOLIO_SD_ROOT "/books",0700)==0);
     assert(folio_storage_lock(100));
+    test_duration();test_duration_batches();test_legacy_inflight();test_time_receipt();
     test_owner_position();test_migration();test_corrupt_slots();test_paths(argv[1]);
     folio_storage_unlock();puts("WeRead bookmark: legacy migration, ownership, atomic publication and path validation passed");return 0;
 }

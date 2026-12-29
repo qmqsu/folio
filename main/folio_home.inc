@@ -96,12 +96,17 @@ static void home_bars(int32_t today) {
     }
 }
 
-static void home_continue(bool available) {
+static EpdRect home_thumbnail_rect(unsigned index, bool large) {
+    if (large) return (EpdRect){72,176,168,240};
+    EpdRect card = home_recent_rect(index);
+    return (EpdRect){card.x,card.y+6,56,84};
+}
+static void home_continue(bool available, bool defer_covers) {
     panel(home_continue_rect());
     const folio_recent_book_t* book=folio_activity_recent(s_activity,0);
     if(book) {
-        EpdRect thumb = {72,176,168,240};
-        if (!available || !folio_cover_draw(book->path,fb(),thumb))
+        EpdRect thumb = home_thumbnail_rect(0, true);
+        if (!available || !root_cover(book->path, thumb, 0, defer_covers))
             cover_placeholder(thumb,book->title,book_format(book->path),true);
         icon((EpdRect){264,182,30,30},FOLIO_ICON_BOOK,MUTED);
         label(306,206,560,26,MUTED,available ? "继续阅读" : "上次阅读");
@@ -141,7 +146,7 @@ static const char* home_recent_byline(const char* path, const char* format) {
     return format;
 }
 
-static void home_recents(bool first_available) {
+static void home_recents(bool first_available, bool defer_covers) {
     size_t count=folio_activity_recent_count(s_activity);
     if(count>FOLIO_RECENT_LIMIT) count=FOLIO_RECENT_LIMIT;
     panel((EpdRect){48,732,588,372});
@@ -151,11 +156,8 @@ static void home_recents(bool first_available) {
         if(!book) break;
         EpdRect card=home_recent_rect(i);
         bool available = i == 0 ? first_available : home_book_available(book);
-        EpdRect thumb = {card.x,card.y+6,56,84};
-        // The first cover was just checked in home_continue().
-        bool drawn = available && (i == 0
-            ? folio_cover_draw_cached(book->path,fb(),thumb) == FOLIO_COVER_DRAWN
-            : folio_cover_draw(book->path,fb(),thumb));
+        EpdRect thumb = home_thumbnail_rect(i, false);
+        bool drawn = available && root_cover(book->path, thumb, i, defer_covers);
         const char* format = book_format(book->path);
         if (!drawn) cover_placeholder(thumb,book->title,format,true);
         label(152,baseline_for_center_y(32,book->title,card.y+30),520,32,available?INK:MUTED,book->title);
@@ -219,14 +221,15 @@ static bool draw_home_header(uint32_t utc) {
     return dated;
 }
 
-static void draw_home(void) {
+static void draw_home(bool defer_covers) {
+    s_shelf_pending_covers = s_shelf_loaded_covers = 0;
     epd_hl_set_all_white(&s_hw.hl);
     uint32_t utc = folio_power_unix_time();
     bool dated = draw_home_header(utc);
     s_home_day = dated ? home_epoch_day(utc) : INT32_MIN;
     s_home_save_warning = s_activity_save_failed;
     bool first_available = home_book_available(folio_activity_recent(s_activity,0));
-    home_continue(first_available);
+    home_continue(first_available, defer_covers);
     panel((EpdRect){48,460,588,252});
     label(72,500,352,30,INK,"阅读时长");
     right_label(612,500,22,MUTED,s_settings.home_chart?"近7天 · 分钟":"近28天");
@@ -251,7 +254,7 @@ static void draw_home(void) {
         centered(342,690,540,24,MUTED,"校准日期后，可按天查看阅读统计");
     } else if(s_settings.home_chart) home_bars(home_epoch_day(utc));
     else home_heatmap(home_epoch_day(utc));
-    home_recents(first_available); draw_root_nav(VIEW_HOME);
+    home_recents(first_available, defer_covers); draw_root_nav(VIEW_HOME);
 }
 
 // Same-day ticks must not read covers or rebuild the history and charts.

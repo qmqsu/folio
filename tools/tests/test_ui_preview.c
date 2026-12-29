@@ -34,6 +34,21 @@ static bool preview_reader_seek(folio_reader_t* reader, uint32_t anchor);
 #include "../../main/book/folio_wallpaper.h"
 #include "../../main/book/folio_cover.h"
 #include "../../main/folio_storage.h"
+#include "../../main/book/folio_catalog.h"
+static unsigned selections, cover_reads;
+static size_t preview_select(const folio_catalog_t* catalog,const folio_book_t* books,size_t count,
+                             const folio_catalog_options_t* options,size_t* indexes,size_t capacity) {
+    ++selections;
+    return folio_catalog_select(catalog,books,count,options,indexes,capacity);
+}
+static bool preview_uncached_draw(const char* path,uint8_t* frame,EpdRect r) {
+    ++cover_reads;
+    return folio_cover_draw(path,frame,r);
+}
+static bool preview_cover_prepare(const char* path) {
+    ++cover_reads;
+    return folio_cover_prepare(path);
+}
 static bool preview_wallpaper_decode(const char* path, unsigned width, unsigned height,
     folio_wallpaper_image_t* image, char* error, size_t cap);
 static bool preview_wallpaper_cache_load(uint8_t** pixels, unsigned* width, unsigned* height);
@@ -55,6 +70,9 @@ int32_t folio_power_rtc_rate(uint32_t* span) { *span=0;return 0; }
 #define folio_reader_open_with_options preview_reader_open
 #define folio_reader_save preview_reader_save
 #define folio_library_scan preview_library_scan
+#define folio_catalog_select preview_select
+#define folio_cover_draw preview_uncached_draw
+#define folio_cover_prepare preview_cover_prepare
 #define folio_reader_seek preview_reader_seek
 #define folio_wallpaper_decode_cropped preview_wallpaper_decode
 #define folio_storage_wallpaper_cache_load preview_wallpaper_cache_load
@@ -68,6 +86,9 @@ int32_t folio_power_rtc_rate(uint32_t* span) { *span=0;return 0; }
 #undef folio_reader_seek
 #undef folio_reader_save
 #undef folio_library_scan
+#undef folio_catalog_select
+#undef folio_cover_draw
+#undef folio_cover_prepare
 #undef folio_reader_open_with_options
 #undef folio_font_open_first_on_card
 #undef folio_font_open_builtin
@@ -211,7 +232,7 @@ static bool fail_weread_stop, mock_wr_handoff;
 static unsigned wr_starts, wr_stops, wr_commands, transfer_starts;
 static folio_weread_action_t wr_last_action;
 static size_t wr_last_index;
-static char wr_last_value[16], mock_wr_path[256];
+static char wr_last_value[192], mock_wr_path[256];
 static uint32_t mock_wr_position;
 static uint32_t mock_wr_saved_position;
 static bool mock_wr_saved;
@@ -265,6 +286,12 @@ void folio_weread_record(const char* path,uint32_t position,uint32_t percent){
     if(mock_wr_path[0] && !strcmp(path,mock_wr_path)){mock_wr_saved_position=position;mock_wr_saved=true;}
 }
 static unsigned wr_flush_calls;
+void folio_weread_record_time(const char* path,uint64_t seconds){(void)path;(void)seconds;}
+static bool mock_note_owner;
+bool folio_weread_note_owner(uint8_t owner[32]) {
+    if(!mock_note_owner)return false;
+    memset(owner,0x72,32);return true;
+}
 bool folio_weread_flush(void){++wr_flush_calls;return true;}
 void folio_weread_forget_card(void){mock_wr_handoff=false;mock_wr_saved=false;}
 bool folio_weread_io_cancelled(void){return mock_wr_cancelled;}
@@ -628,6 +655,11 @@ bool folio_epub_note_text(const char* path, const char* key, char* out, size_t c
     return false;
 }
 uint8_t* folio_epub_illustration(const char* book,const char* key,size_t* size){(void)book;(void)key;*size=0;return NULL;}
+bool folio_epub_image_source(const char* path, const char* key, folio_image_source_t* src) {
+    *src = (folio_image_source_t){0};
+    src->bytes = folio_epub_illustration(path, key, &src->size);
+    return src->bytes != NULL;
+}
 bool folio_epub_cover(const char* path, uint8_t** data, size_t* size, char* error, size_t capacity) {
     *data = NULL; *size = 0;
     if (capacity) error[0] = '\0';
@@ -818,7 +850,7 @@ static void test_clock_layouts(const char* directory) {
             save_pgm(directory,"129-lock-noon-12h");
         }
         if(hours[i]==0 || hours[i]==12){
-            draw_home();save_pgm(directory,hours[i]?"131-home-noon-12h":"130-home-midnight-12h");
+            draw_home(false);save_pgm(directory,hours[i]?"131-home-noon-12h":"130-home-midnight-12h");
             enter_time();save_pgm(directory,hours[i]?"133-time-noon-12h":"132-time-midnight-12h");
             draw_reader();save_pgm(directory,hours[i]?"135-reading-noon-12h":"134-reading-midnight-12h");
         }
@@ -826,7 +858,7 @@ static void test_clock_layouts(const char* directory) {
             char name[64];unsigned group=(unsigned)hours[i]/6;
             const char* slug[]={"dawn","morning","afternoon","evening"};
             draw_lock(false);snprintf(name,sizeof(name),"%u-lock-%s",137+group*4,slug[group]);save_pgm(directory,name);
-            draw_home();snprintf(name,sizeof(name),"%u-home-%s",138+group*4,slug[group]);save_pgm(directory,name);
+            draw_home(false);snprintf(name,sizeof(name),"%u-home-%s",138+group*4,slug[group]);save_pgm(directory,name);
             enter_time();snprintf(name,sizeof(name),"%u-time-%s",139+group*4,slug[group]);save_pgm(directory,name);
             draw_reader();snprintf(name,sizeof(name),"%u-reading-%s",140+group*4,slug[group]);save_pgm(directory,name);
         }
@@ -1167,10 +1199,10 @@ static void test_heatmap_calendar(const char* directory) {
             }
         }
         // Render complete previews without changing the presentation/idle state.
-        draw_home(); save_pgm(directory, names[test]);
+        draw_home(false); save_pgm(directory, names[test]);
     }
     mock_utc = saved_utc;
-    draw_home();
+    draw_home(false);
 }
 static void test_lock_personalization(const char* directory) {
     folio_settings_t saved = s_settings;
@@ -1813,7 +1845,9 @@ static void test_idle_and_card_recovery(const char* font_path) {
     unsigned syncs=card_sync_calls, flushes=wr_flush_calls;
     fail_weread_stop=mock_wr.running=mock_wr_handoff=mock_media_lost=true;
     s_wr_open_pending=true;
+    s_wr_aux=2;s_wr_confirm=10;strcpy(s_wr_upload,"previous-card");
     assert(!handle_card_lost() && s_card_detaching && !s_card_ready && s_reader && card_sync_calls==syncs);
+    assert(!s_marks && !s_wr_aux && !s_wr_confirm && !s_wr_upload[0]);
     remounts=card_remount_calls;refresh_card_probe();assert(remounts==card_remount_calls);
     fail_weread_stop=false;fail_transfer_stop=true;
     assert(!handle_card_lost() && s_reader && card_sync_calls==syncs);
@@ -1893,14 +1927,14 @@ static void test_recent_authors(const char* directory) {
     EpdRect row = home_recent_rect(0);
     EpdRect detail = {152, row.y + 50, 370, 32};
     EpdRect percent = {536, row.y + 24, 76, 48};
-    draw_home();
+    draw_home(false);
     uint32_t fallback = screen_hash(detail), progress = screen_hash(percent);
     assert(!strcmp(home_recent_byline(path, book_format(path)), "EPUB"));
     const char* authors[] = {" \t　", "　页间", "一位名字很长很长的作者和一位名字也很长的合著者"};
     for (unsigned i = 0; i < 3; ++i) {
         mock_epub_author = authors[i];
         assert(folio_catalog_sync(s_catalog, s_books, s_book_count, mock_utc, true));
-        draw_home();
+        draw_home(false);
         assert((screen_hash(detail) == fallback) == (i == 0));
         assert(screen_hash(percent) == progress);
         if (i == 1) {
@@ -1913,6 +1947,36 @@ static void test_recent_authors(const char* directory) {
     assert(folio_catalog_sync(s_catalog, s_books, s_book_count, mock_utc, true));
 }
 
+static void test_root_navigation(void) {
+    assert(s_view==VIEW_HOME && s_library_fresh && s_catalog);
+    const unsigned scans=library_scans;
+    for(unsigned target=0;target<2;++target) {
+        tap_nav(2);
+        assert(s_view==VIEW_SYSTEM);
+        folio_cover_clear_cache();
+        unsigned reads=cover_reads, filters=selections, before=frames;
+        tap_nav(target);
+        assert(s_view==(target?VIEW_LIBRARY:VIEW_HOME) && frames==before+1);
+        printf("Root %s cold: scans=%u selections=%u synchronous covers=%u\n",
+               target?"shelf":"home",library_scans-scans,selections-filters,cover_reads-reads);
+        assert(scans==library_scans && selections==filters && reads==cover_reads);
+        assert(s_shelf_pending_covers);
+        mock_us+=250000;
+        int64_t activity=s_last_activity;
+        for(unsigned step=0;step<7;++step)refresh_library_covers();
+        assert(!s_shelf_pending_covers && s_last_activity==activity && frames==before+2);
+        uint32_t hash=screen_hash((EpdRect){0,0,SCREEN_W,SCREEN_H});
+        tap_nav(2);
+        reads=cover_reads;filters=selections;before=frames;
+        tap_nav(target);
+        printf("Root %s warm: scans=%u selections=%u synchronous covers=%u\n",
+               target?"shelf":"home",library_scans-scans,selections-filters,cover_reads-reads);
+        assert(scans==library_scans && selections==filters && reads==cover_reads);
+        assert(!s_shelf_pending_covers && frames==before+1);
+        assert(hash==screen_hash((EpdRect){0,0,SCREEN_W,SCREEN_H}));
+    }
+    tap_nav(0);
+}
 static void test_home(const char* directory, const char* font_path) {
     snprintf(s_settings.font_path, sizeof(s_settings.font_path), "%s", font_path);
     load_card(false, true);
@@ -1941,6 +2005,7 @@ static void test_home(const char* directory, const char* font_path) {
     save_pgm(directory, "38-home-migrated-session");
 
     fixture_activity();
+    test_root_navigation();
     test_recent_authors(directory);
     test_heatmap_calendar(directory);
     assert(folio_cover_draw(s_books[0].path, screen, (EpdRect){48,176,196,280}));
@@ -1960,7 +2025,7 @@ static void test_home(const char* directory, const char* font_path) {
     assert(region_frames == regions + 1 && last_region.height <= 152 && last_region.width == SCREEN_W);
     assert(screen_hash((EpdRect){0,152,684,1064}) == home_content);
     assert(folio_font_pixel_height(s_font) == s_settings.font_size);
-    draw_home();
+    draw_home(false);
     assert(!memcmp(displayed,screen,sizeof(screen)));
     (void)folio_font_set_size(s_font,s_settings.font_size);
     refresh_home_clock(); assert(frames == before + 1);
@@ -2111,7 +2176,17 @@ static void test_management(const char* directory,const char* font_path) {
     tap_rect(done_rect());assert(s_view==VIEW_LIBRARY && s_shelf_count==1);
     size_t selected=s_shelf_indexes[0];tap_rect(library_item(0));
     assert(s_reader && !strcmp(s_current_book,s_books[selected].path));
-    show_root(VIEW_LIBRARY);s_search[0]='\0';s_catalog_options.filter=FOLIO_CATALOG_UNREAD;catalog_select();
+    unsigned reads_before = library_scans, selections_before = selections;
+    show_root(VIEW_HOME);
+    assert(library_scans == reads_before && selections == selections_before);
+    show_root(VIEW_LIBRARY);
+    assert(!catalog_selection_changed() && library_scans == reads_before);
+    assert(s_shelf_count == 1 && s_shelf_indexes[0] == selected);
+    assert(folio_catalog_metadata(s_catalog, s_books[selected].path)->read);
+    s_search[0]='\0';s_catalog_options.filter=FOLIO_CATALOG_UNREAD;
+    selections_before = selections;
+    show_root(VIEW_LIBRARY);
+    assert(selections == selections_before + 1 && library_scans == reads_before);
     for(size_t i=0;i<s_shelf_count;++i)assert(!folio_catalog_metadata(s_catalog,s_books[s_shelf_indexes[i]].path)->read);
     s_catalog_options.filter=FOLIO_CATALOG_ALL;catalog_select();
     show_root(VIEW_SYSTEM);tap_rect(system_row(1));
@@ -2248,6 +2323,123 @@ static uint32_t fixture_weread_book(const char* directory) {
     assert(folio_weread_cache_cloud_to_local(mock_wr_path,&cloud,&restored,error,sizeof(error)) && restored==position);
     return position;
 }
+static void preview_personal_notes(const char* directory) {
+    assert(s_view==VIEW_READING && s_reader && !s_marks);
+    mock_note_owner=true;
+    marks_open();assert(s_marks && !s_marks->spans && !s_marks->selecting);
+    marks_list(0);save_pgm(directory,"extra-empty");
+    s_reader_cover=false;show_view(VIEW_READING,true);
+    const unsigned before=wr_commands;
+    int x0=-1,y0=0,x1=0,y1=0;
+    uint32_t lo=0,hi=0;
+    for(int y=60;y<height()-90 && !x1;y+=9) {
+        for(int x=48;x<width()-48;x+=7) {
+            uint32_t a,b;
+            if(!folio_reader_text_hit(s_reader,x,y,&a,&b))continue;
+            if(x0<0 && !lo){lo=b;continue;}
+            if(x0<0){if(a<lo)continue;x0=x;y0=y;lo=a;}
+            if(b>=lo+strlen("喜欢的文字时，我们可以慢一点，再慢一点。")){x1=x;y1=y;hi=b;break;}
+        }
+    }
+    assert(x0>0 && x1 && hi>lo);
+    handle_screen_press(x0,y0,true);assert(marks_selecting());
+    save_pgm(directory,"extra-select-start");
+    handle_key(1,false);assert(s_view==VIEW_READING && !marks_selecting());
+    handle_screen_press(x0,y0,true);assert(marks_selecting());
+    handle_tap(x1,y1);
+    assert(s_view==VIEW_WR_NOTES && s_marks->mode==WR_SELECTION &&
+        s_marks->current.local_start==lo && s_marks->current.local_end==hi);
+    assert(!strcmp(s_marks->current.quote,"喜欢的文字时，我们可以慢一点，再慢一点。"));
+    save_pgm(directory,"wr-selection");
+    tap_rect(wr_left(mark_action_top()+120));
+    assert(s_marks && s_marks->mode==WR_DETAIL && s_marks->spans==1);
+    save_pgm(directory,"extra-highlight");
+    uint64_t initial_key=s_marks->current.key;
+    tap_rect(wr_right(mark_action_top()));tap_rect(back_rect());
+    assert(s_marks->mode==WR_DETAIL && s_marks->current.key==initial_key);
+    assert(s_marks->current.op==FOLIO_WR_CREATE && s_marks->current.kind==FOLIO_WR_HIGHLIGHT);
+    uint64_t key=s_marks->current.key;
+    tap_rect(wr_left(mark_action_top()));
+    assert(s_view==VIEW_READING && folio_reader_anchor(s_reader)==lo);
+    save_pgm(directory,"wr-underline");
+    handle_tap(x0,y0);assert(s_view==VIEW_WR_NOTES && s_marks->current.key==key);
+    tap_rect(wr_right(mark_action_top()));assert(s_marks->mode==WR_COMPOSE);
+    tap_rect(catalog_key(11));tap_rect(catalog_key(10));tap_rect(catalog_key(24));
+    save_pgm(directory,"extra-thought-pinyin");
+    tap_rect(wr_ime_option(1));tap_rect(catalog_key(4));tap_rect(catalog_key(7));tap_rect(wr_ime_option(1));
+    assert(!strcmp(s_marks->draft,"三体"));
+    snprintf(s_marks->draft,sizeof(s_marks->draft),"读第二遍时，才发现前面还有一句呼应");
+    tap_rect(wr_ime_option(2));
+    save_pgm(directory,"wr-private-draft");
+    tap_rect(done_rect());
+    assert(s_marks->mode==WR_DETAIL && s_marks->current.kind==FOLIO_WR_THOUGHT &&
+        s_marks->current.is_private && !strcmp(s_marks->current.content,"读第二遍时，才发现前面还有一句呼应。"));
+    tap_rect(wr_right(mark_action_top()));tap_rect(catalog_key(27));
+     save_pgm(directory,"extra-thought-edit");tap_rect(wr_ime_option(3));tap_rect(done_rect());
+    assert(!strcmp(s_marks->current.content,"读第二遍时，才发现前面还有一句呼应！"));
+    save_pgm(directory,"wr-note-detail");
+    {
+        folio_wr_note_t original = s_marks->current;
+        s_marks->current.op=FOLIO_WR_NONE;s_marks->current.state=FOLIO_WR_SYNCED;
+        marks_show(WR_DETAIL);save_pgm(directory,"extra-synced");
+        marks_show(WR_REMOVE);save_pgm(directory,"extra-remove");
+        s_marks->current.op=FOLIO_WR_EDIT;s_marks->current.state=FOLIO_WR_CONFLICT;
+        marks_show(WR_DETAIL);save_pgm(directory,"extra-conflict");
+        marks_show(WR_DROP);save_pgm(directory,"extra-drop");
+        s_marks->current.state=FOLIO_WR_UNCERTAIN;
+        marks_show(WR_DETAIL);save_pgm(directory,"extra-uncertain");
+        s_marks->current.op=FOLIO_WR_DELETE;s_marks->current.state=FOLIO_WR_PENDING;
+        marks_show(WR_DETAIL);save_pgm(directory,"extra-mark-delete");
+        s_marks->current=original;marks_show(WR_DETAIL);
+    }
+    const uint64_t note_key=s_marks->current.key;
+    tap_rect(wr_left(mark_action_top()));handle_tap(x0,y0);
+    assert(s_view==VIEW_WR_NOTES && s_marks->current.key==note_key);
+    tap_rect(wr_right(mark_action_top()));strcpy(s_marks->draft,"   ");tap_rect(done_rect());
+    save_pgm(directory,"extra-validation");
+    assert(s_view==VIEW_ERROR);tap_rect(done_rect());assert(s_marks->mode==WR_COMPOSE);
+    tap_rect(back_rect());assert(s_marks->current.key==note_key &&
+        !strcmp(s_marks->current.content,"读第二遍时，才发现前面还有一句呼应！"));
+    tap_rect(done_rect());assert(s_marks->count==2);
+    save_pgm(directory,"wr-notebook");
+    tap_rect(back_rect());assert(s_view==VIEW_READING);
+    handle_key(1,false);assert(s_view==VIEW_TOOLS);
+    save_pgm(directory,"wr-menu");
+    tap_rect(mark_menu_rect());assert(s_view==VIEW_WR_NOTES);
+    tap_rect(mark_row(0));tap_rect(wr_left(mark_action_top()+120));
+    save_pgm(directory,"extra-local-delete");tap_rect(back_rect());
+    assert(s_marks->mode==WR_DETAIL);
+    tap_rect(wr_left(mark_action_top()+120));tap_rect(done_rect());assert(s_marks->count==1);
+    assert(wr_commands==before);
+    tap_rect(mark_row(0));assert(s_marks->current.kind==FOLIO_WR_THOUGHT);
+    tap_rect(wr_right(mark_action_top()+120));assert(s_view==VIEW_WEREAD && !s_reader && !s_marks && s_wr_upload[0]);
+    wr_state(FOLIO_WR_SYNC,"请核对两端位置");assert(s_wr_aux==2);
+    save_pgm(directory,"extra-thought-sync");
+    tap_rect((EpdRect){48,956,588,96});assert(s_wr_confirm==10);
+    save_pgm(directory,"wr-note-confirm");
+    s_wr_private_note=false;show_view(VIEW_WEREAD,false);save_pgm(directory,"extra-highlight-confirm");
+    s_wr_remove_note=true;show_view(VIEW_WEREAD,false);save_pgm(directory,"extra-delete-confirm");
+    s_wr_remove_note=false;s_wr_private_note=true;show_view(VIEW_WEREAD,false);
+    tap_rect(back_rect());assert(!s_wr_confirm && wr_commands==before);
+    tap_rect((EpdRect){48,956,588,96});tap_rect(done_rect());
+    wr_command_is(FOLIO_WR_PUSH_NOTE,before,0);
+    assert(strstr(wr_last_value,"/ui-preview") && !s_wr_upload[0] && !strstr(wr_last_value,"读第二遍"));
+    tap_rect(done_rect());wr_command_is(FOLIO_WR_PULL_NOTES,before+1,0);
+    {
+        folio_weread_status_t old=mock_wr;
+        show_view(VIEW_WEREAD,false);save_pgm(directory,"extra-note-sync");
+        mock_wr.sync_notice=FOLIO_WR_NOTICE_NOTES;
+        wr_state(FOLIO_WR_SYNC,"未返回划线列表，保留本机划线。想法已更新。");save_pgm(directory,"extra-note-missing");
+        mock_wr=old;show_view(VIEW_WEREAD,false);
+    }
+    tap_rect(back_rect());assert(!s_wr_aux);tap_rect(back_rect());
+    assert(s_reader && s_marks && s_marks->spans==1);
+    mock_note_owner=false;
+    handle_key(1,false);tap_rect(mark_menu_rect());
+    assert(s_view==VIEW_ERROR && !s_marks);
+    tap_rect(done_rect());assert(s_view==VIEW_READING);
+    puts("WeRead notes UI: select, underline, write, edit, deletion, sync confirmation, redacted command and account isolation passed");
+}
 static void test_note_panels(const char* directory) {
     unsigned original = s_settings.read_orientation;
     const unsigned modes[] = {FOLIO_READ_UPRIGHT, FOLIO_READ_LEFT};
@@ -2355,25 +2547,117 @@ static void test_weread(const char* directory,const char* font_path) {
     tap_rect(back_rect());wr_command_is(FOLIO_WR_NEW_QR,commands,0);assert(!*s_wr_otp && s_view==VIEW_WEREAD && mock_wr.running);
 
     mock_wr.logged_in=true;mock_wr.count=13;mock_wr.item_count=6;mock_wr.page=0;
-    const char* titles[]={"云上阅读笔记","沿着河岸慢慢走直到晚风吹过城市的另一端","一页微光","南方来信","山间日记","慢行笔记"};
-    for(unsigned i=0;i<6;++i){snprintf(mock_wr.items[i].title,sizeof(mock_wr.items[i].title),"%s",titles[i]);
-        snprintf(mock_wr.items[i].subtitle,sizeof(mock_wr.items[i].subtitle),"%s · %s",i%2?"林舟":"许安",i==0?"已有离线章节":"可下载阅读");mock_wr.items[i].cached=i==0;}
-    wr_state(FOLIO_WR_SHELF,"选择书籍后查看章节，下载完成后可离线阅读。");assert(wr_can_relogin());save_pgm(directory,"59-weread-cloud-shelf");
-    tap_rect(wr_right(876));assert(s_wr_searching);
+    const char* covers=getenv("FOLIO_PREVIEW_COVERS");
+    const char* titles[]={"三体全集（全三册）","三体前传：球状闪电","三体X·观想之宙（科幻世界出品 中国科幻基石丛书）",
+        "写给地球人的《三体》说明书","《三体》中的物理学","三体：史上最称职的面壁者"};
+    const char* authors[]={"刘慈欣","刘慈欣","宝树","齐锐","李淼","火炀"};
+    for(unsigned i=0;i<6;i++){
+        snprintf(mock_wr.items[i].title,sizeof(mock_wr.items[i].title),"%s",titles[i]);
+        snprintf(mock_wr.items[i].subtitle,sizeof(mock_wr.items[i].subtitle),"%s",authors[i]);
+        mock_wr.items[i].cached=false;
+    }
+    wr_state(FOLIO_WR_SHELF,"上次同步的书架 · 可点刷新获取最新内容");
+    save_pgm(directory,"extra-offline");assert(wr_can_relogin() && !wr_list_view());
+    if(covers)for(unsigned i=0;i<6;i++){
+        snprintf(mock_wr.items[i].cover_path,sizeof(mock_wr.items[i].cover_path),"%s/%u.jpg",covers,i);
+        assert(folio_cover_validate_file(mock_wr.items[i].cover_path));
+    }
+    if(covers){
+        unsigned before_regions=region_frames,before_full=full_frames;
+        int64_t last=s_last_activity;
+        ++mock_wr.revision;wr_refresh();
+        assert(region_frames==before_regions+1 && full_frames==before_full && last==s_last_activity);
+        assert(last_region.y>=300 && last_region.y+last_region.height<=900);
+    }
+    wr_state(FOLIO_WR_SHELF,"最近阅读优先 · 选书后可下载");
+    save_pgm(directory,"extra-grid");
+    for(unsigned i=0;i<6;++i){
+        EpdRect cover=wr_cover_area(i);
+        commands=wr_commands;handle_tap(cover.x+12,cover.y+20);
+        wr_command_is(FOLIO_WR_SELECT_BOOK,commands,i);
+        commands=wr_commands;handle_tap(cover.x+78,cover.y+244);
+        wr_command_is(FOLIO_WR_SELECT_BOOK,commands,i);
+    }
+    commands=wr_commands;tap_rect(wr_layout());assert(wr_list_view() && wr_commands==commands);
+    save_pgm(directory,"59-weread-cloud-shelf");
+    tap_rect(wr_row(4));wr_command_is(FOLIO_WR_SELECT_BOOK,commands,4);
+    tap_rect(wr_layout());assert(!wr_list_view());
+    commands=wr_commands;tap_rect(wr_more());wr_command_is(FOLIO_WR_REFRESH,commands,0);
+    commands=wr_commands;handle_tap(342,1140);assert(s_wr_jump);
+    weread_page(1);tap_rect(done_rect());assert(s_wr_jump && wr_commands==commands);
+    tap_rect(wr_digit(8));tap_rect(done_rect());assert(wr_commands==commands && s_wr_number==9);
+    tap_rect(wr_digit(11));tap_rect(wr_digit(1));assert(wr_number_valid());
+    save_pgm(directory,"extra-jump");
+    tap_rect(done_rect());wr_command_is(FOLIO_WR_PAGE,commands,1);assert(!s_wr_jump);
+    show_view(VIEW_WEREAD,false);
+    commands=wr_commands;handle_tap(342,1140);tap_rect(back_rect());assert(!s_wr_jump && wr_commands==commands);
+    tap_rect(wr_search_target(true));assert(s_wr_searching && s_wr_scope==1);
+    tap_rect(wr_scope_rect(1));assert(s_wr_scope==1);
+    tap_rect(catalog_key(11));tap_rect(catalog_key(10));tap_rect(catalog_key(24));
+    save_pgm(directory,"wr-catalog-ime");
+    unsigned cover_frames=frames,cover_regions=region_frames;
+    mock_wr.items[0].cover_path[0]=0;++mock_wr.revision;wr_refresh();
+    assert(s_wr_searching && frames==cover_frames && region_frames==cover_regions && s_wr_ime.pending[0]);
+    if(covers)snprintf(mock_wr.items[0].cover_path,sizeof(mock_wr.items[0].cover_path),"%s/0.jpg",covers);
+    tap_rect(wr_ime_option(1));tap_rect(catalog_key(4));tap_rect(catalog_key(7));tap_rect(wr_ime_option(1));
+    assert(!strcmp(s_wr_query,"三体"));
+    save_pgm(directory,"wr-catalog-ready");
+    commands=wr_commands;
+    tap_rect(wr_scope_rect(2));save_pgm(directory,"extra-author");
+    tap_rect(wr_scope_rect(3));save_pgm(directory,"extra-publisher");
+    tap_rect(wr_scope_rect(1));assert(s_wr_scope==1 && wr_commands==commands && !strcmp(s_wr_query,"三体"));
+    commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_SEARCH,commands,1);
+    assert(!strcmp(wr_last_value,"三体"));
+    mock_wr.search_scope=1;mock_wr.search_more=true;
+    {
+        folio_weread_status_t old=mock_wr;
+        const char *scopes[]={"全站搜书","出版书","网络小说"};
+        const char *shots[]={"extra-store","extra-published","extra-serial"};
+        strcpy(mock_wr.query,"三体");
+        for(unsigned n=0;n<3;n++){
+            mock_wr.search_scope=n+1;mock_wr.search_more=n==0;
+            strcpy(mock_wr.title,scopes[n]);
+            mock_wr.count=mock_wr.item_count=n==0?6:n==1?5:1;
+            size_t j=0;
+            for(unsigned i=0;i<6;i++){
+                bool serial=i==5;
+                if((n==1 && serial)||(n==2 && !serial))continue;
+                snprintf(mock_wr.items[j].title,sizeof(mock_wr.items[j].title),"%s",titles[i]);
+                if(covers)snprintf(mock_wr.items[j].cover_path,sizeof(mock_wr.items[j].cover_path),"%s/%u.jpg",covers,i);
+                snprintf(mock_wr.items[j].subtitle,sizeof(mock_wr.items[j].subtitle),"%s · %s",serial?"网文":"出版",authors[i]);
+                mock_wr.items[j].cached=false;j++;
+            }
+            wr_state(FOLIO_WR_SHELF,"三体");assert(wr_list_view());save_pgm(directory,shots[n]);
+            commands=wr_commands;tap_rect((EpdRect){48,194,588,96});
+            assert(s_wr_scope==n+1 && !strcmp(s_wr_query,"三体") && s_wr_searching && wr_commands==commands);
+            tap_rect(back_rect());assert(!s_wr_searching);
+        }
+        mock_wr.count=mock_wr.item_count=0;
+        wr_state(FOLIO_WR_SHELF,"没有找到匹配书籍，请换个书名或作者。");save_pgm(directory,"extra-no-results");
+        mock_wr=old;
+    }
+    show_view(VIEW_WEREAD,false);commands=wr_commands;
+    tap_rect(wr_more());wr_command_is(FOLIO_WR_SEARCH_MORE,commands,0);
+    mock_wr.search_scope=0;mock_wr.search_more=false;
+    tap_rect(wr_search_target(false));assert(s_wr_searching);
     tap_rect(catalog_key(0));assert(!strcmp(s_wr_query,"q"));
     save_pgm(directory,"150-weread-search");
     tap_rect(back_rect());assert(!s_wr_searching);
-    tap_rect(wr_right(876));assert(!*s_wr_query);
+    tap_rect(wr_search_target(false));assert(!*s_wr_query);
     tap_rect(catalog_key(1));commands=wr_commands;tap_rect(done_rect());
     wr_command_is(FOLIO_WR_SEARCH,commands,0);assert(!strcmp(wr_last_value,"w") && !s_wr_searching);
     commands=wr_commands;tap_rect(wr_row(1));wr_command_is(FOLIO_WR_SELECT_BOOK,commands,1);assert(s_wr_book_index==1);
     commands=wr_commands;handle_tap(588,1140);wr_command_is(FOLIO_WR_PAGE,commands,1);
     mock_wr.page=1;show_view(VIEW_WEREAD,false);commands=wr_commands;tap_rect(wr_row(2));wr_command_is(FOLIO_WR_SELECT_BOOK,commands,8);
     commands=wr_commands;handle_tap(96,1140);wr_command_is(FOLIO_WR_PAGE,commands,0);
-    tap_rect(wr_account(1));assert(s_wr_confirm==3);save_pgm(directory,"60-weread-logout-confirm");
+    commands=wr_commands;tap_rect(wr_menu());assert(s_wr_account_open);
+    save_pgm(directory,"extra-account");
+    weread_page(-1);assert(wr_commands==commands);
+    tap_rect(done_rect());assert(!s_wr_account_open);
+    tap_rect(wr_menu());tap_rect(wr_account(1));assert(s_wr_confirm==3);save_pgm(directory,"60-weread-logout-confirm");
     tap_rect(back_rect());assert(!s_wr_confirm && s_view==VIEW_WEREAD);
     tap_rect(wr_account(1));commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_LOGOUT,commands,0);
-    tap_rect(wr_account(0));assert(s_wr_confirm==5);save_pgm(directory,"103-weread-relogin-confirm");
+    assert(!s_wr_account_open);tap_rect(wr_menu());tap_rect(wr_account(0));assert(s_wr_confirm==5);save_pgm(directory,"103-weread-relogin-confirm");
     commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_RELOGIN,commands,0);
 
     mock_wr_position=fixture_weread_book(directory);
@@ -2391,9 +2675,28 @@ static void test_weread(const char* directory,const char* font_path) {
     mock_wr.downloaded=2;mock_wr.partial=true;
     wr_state(FOLIO_WR_BOOK,"已下载 2 / 8 章。\n可单独补取已下载章节的插图。");
     save_pgm(directory,"weread-repair-images");
+    mock_wr.search_scope=1;
+    if(covers)snprintf(mock_wr.cover_path,sizeof(mock_wr.cover_path),"%s/1.jpg",covers);
+    strcpy(mock_wr.title,titles[1]);strcpy(mock_wr.book_author,authors[1]);
+    snprintf(mock_wr.book_intro,sizeof(mock_wr.book_intro),"一场雷雨改变了一个少年的一生。为了弄清球状闪电从何而来，他走进实验室，也逐渐发现了这项研究可能带来的危险。");
+    wr_state(FOLIO_WR_BOOK,"已下载 2 / 8 章。");
+    const char* names[]={"序章","球状闪电","实验室","追踪","雷雨","观测"};
+    for(unsigned i=0;i<6;i++)snprintf(mock_wr.items[i].title,sizeof(mock_wr.items[i].title),"第 %u 章    %s",i+1,names[i]);
+    show_view(VIEW_WEREAD,false);
+    save_pgm(directory,"extra-chapters");
+    handle_tap(180,180);assert(s_wr_details);save_pgm(directory,"wr-book-detail");
+    tap_rect(wr_row(0));weread_page(1);assert(wr_commands==commands);
+    tap_rect(done_rect());assert(!s_wr_details);
+    handle_tap(180,150);tap_rect(back_rect());assert(!s_wr_details && wr_commands==commands);
+    mock_wr.cover_path[0]=0;strcpy(mock_wr.title,"云上阅读笔记");mock_wr.search_scope=0;wr_state(FOLIO_WR_BOOK,"已下载 2 / 8 章。");
+    handle_tap(342,1140);assert(s_wr_jump);tap_rect(wr_digit(0));tap_rect(done_rect());
+    assert(!s_wr_jump && wr_commands==commands);
     tap_rect(wr_repair_button());wr_command_is(FOLIO_WR_REPAIR_IMAGES,commands,0);
     mock_wr.downloaded=0;mock_wr.partial=false;
     commands=wr_commands;tap_rect(wr_row(3));wr_command_is(FOLIO_WR_DOWNLOAD_CHAPTER,commands,3);
+    mock_wr.can_read=false;show_view(VIEW_WEREAD,false);
+    commands=wr_commands;handle_tap(120,1032);wr_command_is(FOLIO_WR_DOWNLOAD_ALL,commands,0);
+    mock_wr.can_read=true;show_view(VIEW_WEREAD,false);
     commands=wr_commands;handle_tap(540,1032);wr_command_is(FOLIO_WR_DOWNLOAD_ALL,commands,0);
     commands=wr_commands;handle_tap(342,1032);wr_command_is(FOLIO_WR_CHECK_SYNC,commands,0);
     mock_wr.completed=3;mock_wr.total=8;mock_wr.busy=true;mock_wr.state=FOLIO_WR_WORK;++mock_wr.revision;
@@ -2412,13 +2715,47 @@ static void test_weread(const char* directory,const char* font_path) {
     mock_wr.sync_local=mock_wr.sync_cloud=true;
     snprintf(mock_wr.local_position,sizeof(mock_wr.local_position),"第 2 章 · 第 5 页 · 37%%");
     snprintf(mock_wr.cloud_position,sizeof(mock_wr.cloud_position),"第 3 章 · 手机端更新于刚才");
-    wr_state(FOLIO_WR_SYNC,"请核对两端位置，再选择同步方向。没有确认时不会修改云端。");assert(!wr_can_relogin());save_pgm(directory,"63-weread-sync");
+    wr_state(FOLIO_WR_SYNC,"请核对两端位置，再选择同步方向。没有确认时不会修改云端。");assert(!wr_can_relogin());
     uint64_t active_before=folio_activity_total_seconds(s_activity);advance_clock(20);activity_track(false,false);
     assert(folio_activity_total_seconds(s_activity)==active_before);
     commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_CHECK_SYNC,commands,0);commands=wr_commands;
     handle_tap(342,911);handle_tap(342,1008);assert(!s_wr_confirm && wr_commands==commands);
     tap_rect(wr_left(912));tap_rect(wr_right(912));
     assert(!s_wr_confirm && wr_commands==commands);
+    mock_wr.time_available=true;
+    show_view(VIEW_WEREAD,false);save_pgm(directory,"63-weread-sync");
+    tap_rect(wr_left(944));assert(s_wr_aux==1);
+    save_pgm(directory,"extra-time-off");
+    tap_rect(wr_left(964));assert(s_wr_confirm==7);
+    save_pgm(directory,"extra-time-enable");tap_rect(done_rect());
+    wr_command_is(FOLIO_WR_ENABLE_TIME,commands,0);
+    mock_wr.time_enabled=mock_wr.time_ready=mock_wr.cloud_time_available=true;
+    mock_wr.cloud_total_seconds=3728;mock_wr.pending_seconds=425;
+    show_view(VIEW_WEREAD,false);save_pgm(directory,"wr-reading-time");
+    tap_rect(wr_left(964));save_pgm(directory,"extra-time-disable");tap_rect(back_rect());
+    commands=wr_commands;tap_rect(wr_right(964));assert(s_wr_confirm==9 && wr_commands==commands);
+    save_pgm(directory,"extra-time-submit");
+    tap_rect(done_rect());assert(s_wr_confirm==9 && wr_commands==commands); // button gap
+    tap_rect(wr_right(1096));wr_command_is(FOLIO_WR_UPLOAD_TIME,commands,300);
+    mock_wr.pending_seconds=35;show_view(VIEW_WEREAD,false);
+    commands=wr_commands;tap_rect(wr_right(964));tap_rect(wr_left(1096));
+    wr_command_is(FOLIO_WR_UPLOAD_TIME,commands,0);
+    commands=wr_commands;tap_rect(wr_right(964));tap_rect(wr_right(1096));
+    wr_command_is(FOLIO_WR_UPLOAD_TIME,commands,35);
+    mock_wr.pending_seconds=30;show_view(VIEW_WEREAD,false);
+    commands=wr_commands;tap_rect(wr_right(964));save_pgm(directory,"extra-time-single");
+    tap_rect(done_rect());wr_command_is(FOLIO_WR_UPLOAD_TIME,commands,0);
+    mock_wr.time_ready=false;mock_wr.time_locked=mock_wr.time_recheck=true;
+    mock_wr.uncertain_seconds=19;mock_wr.pending_seconds=0;
+    show_view(VIEW_WEREAD,false);save_pgm(directory,"wr-reading-time-check");
+    commands=wr_commands;tap_rect(wr_right(964));assert(!s_wr_confirm && commands==wr_commands);
+    tap_rect(done_rect());wr_command_is(FOLIO_WR_CHECK_SYNC,commands,0);
+    mock_wr.time_recheck=false;
+    show_view(VIEW_WEREAD,false);save_pgm(directory,"wr-reading-time-locked");
+    commands=wr_commands;tap_rect(wr_right(964));assert(!s_wr_confirm && commands==wr_commands);
+    mock_wr.time_locked=false;mock_wr.uncertain_seconds=0;
+    tap_rect(back_rect());assert(!s_wr_aux);
+    mock_wr.time_available=mock_wr.time_enabled=mock_wr.time_ready=false;
     tap_rect(wr_left(804));assert(s_wr_confirm==4);save_pgm(directory,"67-weread-position-upload-confirm");
     commands=wr_commands;tap_rect(done_rect());wr_command_is(FOLIO_WR_UPLOAD_POSITION,commands,0);
     commands=wr_commands;tap_rect(wr_right(804));wr_command_is(FOLIO_WR_USE_CLOUD,commands,0);
@@ -2467,6 +2804,7 @@ static void test_weread(const char* directory,const char* font_path) {
     assert(s_wr_open_position==UINT32_MAX);fail_weread_stop=false;wr_refresh();
     assert(s_view==VIEW_READING && folio_reader_anchor(s_reader)==mock_wr_position);
 
+    preview_personal_notes(directory);
     test_note_panels(directory);
 
     show_root(VIEW_DEVICE);enter_weread();mock_wr.running=true;

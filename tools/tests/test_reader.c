@@ -16,9 +16,11 @@ int folio_font_line_height(const folio_font_t* font) { return font->height; }
 int folio_font_pixel_height(const folio_font_t* font) { return font->height; }
 void folio_font_flush_cache(folio_font_t* font) { (void)font; }
 static unsigned advance_calls;
+static int ideograph_width;
 int folio_font_advance(folio_font_t* font, uint32_t cp, uint32_t previous) {
     (void)previous;
     ++advance_calls;
+    if (ideograph_width && cp >= 0x4e00 && cp <= 0x9fff) return ideograph_width;
     return cp < 128 ? font->height / 2 : font->height;
 }
 bool folio_font_draw_glyph(folio_font_t* font, uint8_t* frame, int x, int y, uint32_t cp) {
@@ -35,6 +37,7 @@ void epd_draw_pixel(int x,int y,uint8_t color,uint8_t* frame) {
     ++underline_pixels;
 }
 static char mock_epub_path[256];
+static bool mock_large_pictures;
 bool folio_epub_prepare(const char* path, folio_epub_t* epub, char* error, size_t capacity) {
     (void)error; (void)capacity;
     memset(epub, 0, sizeof(*epub));
@@ -43,13 +46,19 @@ bool folio_epub_prepare(const char* path, folio_epub_t* epub, char* error, size_
     bool large = !strcmp(path, FOLIO_SD_ROOT "/books/large-toc.epub");
     epub->chapter_count = large ? 2048 : 3;
     epub->chapters = calloc(epub->chapter_count, sizeof(*epub->chapters));
+    if (mock_large_pictures) {
+        epub->picture_count = 2;
+        epub->pictures = calloc(epub->picture_count, sizeof(*epub->pictures));
+        epub->pictures[0] = (folio_picture_span_t){0, strlen("[图片] 图示"), 1};
+        epub->pictures[1] = (folio_picture_span_t){400, 400 + strlen("[图片]"), 2};
+    }
     for (size_t i = 0; i < epub->chapter_count; ++i) {
         epub->chapters[i].offset = large ? (uint32_t)(i / 2) * 48 + 16 : (uint32_t)i * 400;
         snprintf(epub->chapters[i].title, sizeof(epub->chapters[i].title), "Chapter %zu", i + 1);
     }
     return true;
 }
-void folio_epub_free(folio_epub_t* epub) { free(epub->notes); free(epub->chapters); memset(epub, 0, sizeof(*epub)); }
+void folio_epub_free(folio_epub_t* epub) { free(epub->notes); free(epub->chapters); free(epub->pictures); memset(epub, 0, sizeof(*epub)); }
 
 // Access internal layout for geometry and transactional-failure assertions.
 #include "../../main/book/folio_reader.c"
@@ -120,6 +129,130 @@ static void test_continuation_and_eof(void) {
     assert(folio_reader_percent(reader) == 100);
     folio_reader_close(reader);
     free(content);
+}
+static void test_uniform_paragraph_indent(void) {
+    const char text[] = "A\r\n　　B\n    C\n\t　 D\n\u00a0\u2003\u202f\u200bE\n　F　G\n　第一章\nH";
+    folio_book_t book = write_book("mixed-indent.txt", text, strlen(text));
+    folio_reader_t* reader = open_book(&book);
+    const int left = reader->options.margin;
+    assert(reader->page->line_count == 8);
+    for (unsigned i = 0; i < 6; ++i) {
+        const line_layout_t* line = &reader->page->lines[i];
+        const glyph_placement_t* first = &reader->page->placements[line->first];
+        assert(first->codepoint == 'A' + i && first->x == left + 2 * font.height);
+        assert(first->start == (uint32_t)(strchr(text, 'A' + i) - text) && first->end == first->start + 1);
+    }
+    assert(reader->page->lines[5].count == 3);
+    assert(reader->page->placements[reader->page->lines[5].first + 1].codepoint == 0x3000);
+    assert(reader->page->lines[6].heading && reader->page->lines[6].start_x == left);
+    assert(reader->page->placements[reader->page->lines[6].first].codepoint == 0x7b2c);
+    assert(reader->page->lines[7].start_x == left + 2 * font.height);
+    folio_reader_options_t options = reader->options;
+    options.disable_indent = true;
+    assert(folio_reader_set_options(reader, &options));
+    assert(reader->page->placements[0].x == left);
+    assert(reader->page->placements[1].codepoint == 0x3000 && reader->page->placements[1].x == left);
+    assert(reader->page->placements[3].codepoint == 'B' && reader->page->placements[3].x == left + 2 * font.height);
+    ideograph_width = font.height - 3;
+    options.disable_indent = false;
+    assert(folio_reader_set_options(reader, &options));
+    assert(reader->page->lines[1].start_x == left + 2 * ideograph_width);
+    folio_reader_close(reader);
+    ideograph_width = 0;
+
+    // The first line fits exactly ten letters before wrapping at the space.
+    const char wrap[] = "　　abcdefghij z";
+    book = write_book("wrap-indent.txt", wrap, strlen(wrap));
+    reader = open_book(&book);
+    assert(reader->page->line_count == 2 && reader->page->lines[1].start_x == left);
+    assert(reader->page->placements[10].codepoint == ' ' && reader->page->placements[10].x == left);
+    folio_reader_close(reader);
+
+    // Reflowing a continuation must not move the saved position to an earlier page.
+    char* content = novel(1200);
+    book = write_book("reflow-indent.txt", content, 1200);
+    free(content);
+    reader = open_book(&book);
+    assert(folio_reader_next(reader));
+    uint32_t anchor = folio_reader_position(reader);
+    assert(anchor && reader->page->placements[0].x == left);
+    options = reader->options;
+    options.disable_indent = true;
+    assert(folio_reader_set_options(reader, &options));
+    assert(folio_reader_position(reader) < anchor && folio_reader_anchor(reader) == anchor);
+    options.disable_indent = false;
+    assert(folio_reader_set_options(reader, &options));
+    assert(folio_reader_position(reader) == anchor && reader->page->placements[0].x == left);
+    folio_reader_close(reader);
+
+    const unsigned char gbk[] = {0xA1, 0xA1, 0xA1, 0xA1, 0xD6, 0xD0, 0xCE, 0xC4};
+    book = write_book("gbk-indent.txt", gbk, sizeof(gbk));
+    reader = open_book(&book);
+    assert(reader->page->placements[0].codepoint == 0x4e2d && reader->page->placements[0].start == 4);
+    assert(reader->page->placements[0].x == left + 2 * font.height);
+    folio_reader_close(reader);
+}
+static void test_indent_cache_upgrade(void) {
+    char text[2048] = "";
+    for (unsigned i = 0; i < 40; ++i) strcat(text, "　　甲乙丙丁戊\n");
+    folio_book_t book = write_book("indent-cache.txt", text, strlen(text));
+    folio_reader_t* reader = open_book(&book);
+    assert(folio_reader_next(reader) && folio_reader_toggle_bookmark(reader));
+    uint32_t position = folio_reader_position(reader);
+    assert(reader->page->paragraph_start && reader->page->placements[0].start == position + 6);
+    char path[sizeof(reader->progress_path) + 4];
+    layout_path(reader, path, sizeof(path));
+    folio_reader_close(reader);
+
+    // An intact LAY6 cache can carry obsolete page numbers even with the same font and source.
+    FILE* cache = fopen(path, "r+b");
+    layout_header_t header;
+    assert(cache && fread(&header, sizeof(header), 1, cache) == 1 && !header.count && !header.chapters);
+    header.magic = 0x3659414Cu;
+    header.page_number = 8;
+    uint64_t sum = hash_update(UINT64_C(14695981039346656037), (const uint8_t*)&header, sizeof(header));
+    rewind(cache);
+    assert(fwrite(&header, sizeof(header), 1, cache) == 1 && fwrite(&sum, sizeof(sum), 1, cache) == 1);
+    assert(!fclose(cache));
+    reader = open_book(&book);
+    assert(folio_reader_page_number(reader) == 2 && folio_reader_position(reader) == position);
+    assert(folio_reader_is_bookmarked(reader) && folio_reader_bookmark_position(reader, 0) == position);
+    assert(reader->page->placements[0].x == reader->options.margin + 2 * font.height);
+    folio_reader_close(reader);
+}
+static void test_weread_paragraph_indent(void) {
+    const folio_weread_chapter_t chapter = {"body", "第一章"};
+    const char text[] = "第一章\n　　甲乙。\n　 丙";
+    char error[128];
+    folio_book_t book = {0};
+    folio_weread_cache_writer_t* writer = folio_weread_cache_begin("indent", "Indent", "", &chapter, 1, error, sizeof(error));
+    assert(writer && folio_weread_cache_write_chapter(writer, 0, (const uint8_t*)text, strlen(text),
+                                                       FOLIO_WEREAD_TEXT, error, sizeof(error)));
+    assert(folio_weread_cache_publish(writer, book.path, sizeof(book.path), error, sizeof(error)));
+    folio_weread_cache_close(writer);
+    folio_reader_t* reader = open_book(&book);
+    assert(reader->page->title_index && reader->page->line_count == 2);
+    const int left = reader->options.margin;
+    const glyph_placement_t* first = &reader->page->placements[0];
+    assert(first->codepoint == 0x7532 && first->x == left + 2 * font.height);
+    uint32_t start, end;
+    assert(!folio_reader_text_hit(reader, left, first->baseline - 1, &start, &end));
+    assert(folio_reader_text_hit(reader, first->x, first->baseline - 1, &start, &end));
+    assert(start == strlen("第一章\n　　") && end == start + strlen("甲"));
+    assert(folio_reader_seek_anchor(reader, start) && folio_reader_toggle_bookmark(reader));
+    folio_reader_options_t options = reader->options;
+    options.disable_indent = true;
+    assert(folio_reader_set_options(reader, &options));
+    assert(reader->page->placements[0].codepoint == 0x3000 && reader->page->placements[0].x == left);
+    assert(reader->page->placements[2].codepoint == 0x7532 && reader->page->placements[2].start == start);
+    assert(reader->page->placements[reader->page->lines[1].first].codepoint == 0x3000);
+    assert(folio_reader_anchor(reader) == start && folio_reader_is_bookmarked(reader));
+    folio_reader_close(reader);
+    reader = open_book(&book);
+    assert(folio_reader_anchor(reader) == start && folio_reader_is_bookmarked(reader));
+    char excerpt[16];
+    assert(folio_reader_excerpt(reader, start, end, excerpt, sizeof(excerpt)) && !strcmp(excerpt, "甲"));
+    folio_reader_close(reader);
 }
 static void test_restart_and_previous(void) {
     // The immersive layout fits more text per page. Keep enough source for at
@@ -229,6 +362,38 @@ static void test_layout_key_uses_body_font(void) {
     assert(folio_reader_anchor(reader) == saved && folio_reader_page_number(reader) > 81);
     folio_reader_close(reader);
     assert(folio_font_set_size(&font, 20));
+}
+static void test_picture_cache_upgrade(void) {
+    char* content = novel(1200);
+    const char first[] = "[图片] 图示\n[图片]\n";
+    const char second[] = "[图片]\nAfter";
+    memcpy(content, first, strlen(first));
+    memcpy(content + 400, second, strlen(second));
+    folio_book_t cache = write_book("picture-cache.txt", content, 1200);
+    free(content);
+    snprintf(mock_epub_path, sizeof(mock_epub_path), "%s", cache.path);
+    folio_book_t book = write_book("picture-cache.epub", "zip", 3);
+    folio_reader_t* reader = open_book(&book);
+    assert(!folio_reader_image_key(reader) && folio_reader_jump_chapter(reader, 2));
+    assert(folio_reader_toggle_bookmark(reader));
+    assert(folio_reader_seek_anchor(reader, 404));
+    uint64_t hash = reader->text_hash;
+    folio_reader_close(reader);
+
+    mock_large_pictures = true;
+    reader = open_book(&book);
+    assert(reader->text_hash == hash && folio_reader_anchor(reader) == 404);
+    assert(folio_reader_image_key(reader) && !strcmp(folio_reader_image_key(reader), "0000000000000002"));
+    assert(folio_reader_next(reader) && reader->page->placements[0].codepoint == 'A');
+    assert(folio_reader_bookmark_count(reader) == 1 && folio_reader_bookmark_position(reader, 0) == 800);
+    assert(folio_reader_jump_bookmark(reader, 0) && folio_reader_position(reader) == 800);
+    assert(folio_reader_jump_chapter(reader, 0) && folio_reader_image_key(reader));
+    assert(!strcmp(folio_reader_image_key(reader), "0000000000000001"));
+    assert(folio_reader_next(reader) && !folio_reader_image_key(reader));
+    assert(reader->page->placements[0].codepoint == '['); // Literal text, not an indexed picture.
+    assert(folio_reader_previous(reader) && folio_reader_image_key(reader));
+    folio_reader_close(reader);
+    mock_large_pictures = false;
 }
 static void test_large_toc(void) {
     // Two TOC entries per byte position, plus a short unlisted preface.
@@ -909,10 +1074,14 @@ int main(void) {
     assert(pdf->page->number == 1 && folio_reader_previous(pdf) && pdf->page->number == 0);
     folio_reader_close(pdf);
     test_continuation_and_eof();
+    test_uniform_paragraph_indent();
+    test_indent_cache_upgrade();
+    test_weread_paragraph_indent();
     test_restart_and_previous();
     test_torn_slot();
     test_layout_key_uses_body_font();
     test_unreadable_progress_slot();
+    test_picture_cache_upgrade();
     test_large_toc();
     test_failed_read_preserves_page();
     test_save_failure_and_bookmark_limit();

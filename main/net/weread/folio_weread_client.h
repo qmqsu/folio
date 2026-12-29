@@ -1,6 +1,7 @@
 #pragma once
 // Unofficial Web protocol client. No persistent credentials or background retries.
 // Derived in part from danleegle/wxBook (MIT); see LICENSE.wxBook.
+#include "../folio_wr_notes.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -36,10 +37,15 @@ struct Progress {
     uint32_t update_time = 0;
     uint32_t sync_key = 0; // Optional server revision of this book's position.
     int percent = 0;
+    uint32_t reading_seconds = 0; // Per-book cloud total, never local activity.
+    bool has_reading_time = false;
+    bool time_from_record = false; // Do not compare deltas across different counters.
     bool has_percent = false;
     bool has_offset = false;
     bool empty_web_record = false; // Identified book with an explicit, uninitialized Web record.
     bool SamePosition(const Progress& other) const noexcept;
+    // A successful write can advance update_time and sync_key.
+    bool SameTimeContext(const Progress& other) const noexcept;
 };
 struct Book {
     std::string id, title, author, cover; // cover is a URL; never fetched with session Cookie.
@@ -55,6 +61,7 @@ struct Chapter {
     uint32_t index = 0, word_count = 0;
     std::string resource_tar;
     bool has_word_count = false;
+    uint32_t book_version = 0;
 };
 struct ChapterContent {
     std::string bytes; // Decoded original UTF-8; preserve markup/entities/whitespace.
@@ -112,11 +119,18 @@ struct Session {
 
 // Single-owner, synchronous, NOT thread-safe. Service serializes all calls.
 // All public operations catch allocation failures. Build with C++ exceptions enabled.
+struct SearchPage;
 class Client {
 public:
     explicit Client(Transport transport = EspTransport, void* context = nullptr,
                     bool (*save_rotation)(const Session&) = nullptr) noexcept;
     ~Client();
+    bool SearchBooks(const std::string& query, unsigned scope, const std::string& sid,
+                     uint32_t max_idx, SearchPage* out, Error* e) noexcept;
+    bool EnsureNoteReader(const std::string& book, const std::string& chapter, Error* e) noexcept;
+    bool PersonalNotes(const std::string& book, uint8_t kind, std::vector<folio_wr_note_t>* out,
+                       bool* complete, Error* error, bool whole_book=false, bool* unlisted=nullptr) noexcept;
+    bool SaveNote(const folio_wr_note_t& note, std::string* id, Error* error, const Chapter* chapter=nullptr) noexcept;
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
     void SetCancelCheck(CancelCheck check) noexcept { cancelled_ = check; }
@@ -135,6 +149,11 @@ public:
     bool FetchProgress(const std::string& book_id, Progress*, Error*) noexcept;
     Submission WritePosition(const std::string& book_id, const Chapter&, uint32_t utf16_offset,
                              int percent, Progress* readback, Error*, const Progress* expected = nullptr) noexcept;
+    // Exactly one 1..30s submission at an already synchronized position.
+    // Only a matching acknowledgement AND exact counter readback count as credit.
+    Submission SubmitReadingTime(const std::string& book_id, const Chapter&, const Progress& expected,
+                                 uint32_t seconds, Progress* readback, Error*,
+                                 bool* acknowledged = nullptr) noexcept;
 private:
     using Auth = Session;
     Auth auth_;
@@ -144,6 +163,7 @@ private:
     bool rotation_pending_ = false;
     bool qr_pending_ = false; // QR cookies are provisional until the user confirms.
     CancelCheck cancelled_;
+    std::string reader_page_; // Last reader page actually loaded for this book.
     std::string token_book_, psvts_, pclts_, reader_token_;
     uint32_t token_acquired_at_ = 0;
     HttpResponse Request(const char* method, const std::string& path, const std::string& body,
@@ -153,6 +173,6 @@ private:
     bool AbsorbCookies(const HttpResponse&, Error*);
     bool ReaderTokens(const std::string& book_id, const std::string& chapter_uid,
                       std::string* referer, Error*, uint32_t budget_ms = 60000);
-    Submission SendPosition(const std::string& book_id, const Chapter&, uint32_t offset, int percent, Error*);
+    Submission SendPosition(const std::string& book_id, const Chapter&, uint32_t offset, int percent, Error*, uint32_t seconds = 0);
 };
 } // namespace folio::weread

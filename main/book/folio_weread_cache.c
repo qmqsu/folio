@@ -1768,3 +1768,5 @@ bool folio_weread_cache_matches_raw(const folio_weread_position_t* position, con
 }
 
 #include "folio_weread_export.inc"
+
+#include "../net/folio_wr_notes_map.inc"

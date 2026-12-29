@@ -52,6 +52,10 @@ typedef bool (*folio_zip_sink_t)(void* context, const uint8_t* data, size_t size
 bool folio_zip_stream(const folio_zip_t* zip, const folio_zip_entry_t* entry,
                       folio_zip_sink_t sink, void* context);
 
+// On success, transfer ownership of zip->file, leaving the index to close.
+struct folio_image_source;
+bool folio_zip_image_source(folio_zip_t* zip, const folio_zip_entry_t* entry, struct folio_image_source* source);
+
 /* Permit the optional line ending used by older EPUB builders. */
 bool folio_epub_valid_mime(const uint8_t* data, size_t size);
 

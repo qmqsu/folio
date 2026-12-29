@@ -1,13 +1,11 @@
 // Native e-paper flow: static QR, explicit sync direction, no animation/poll redraw.
 static EpdRect wr_left(int y){return (EpdRect){48,y,280,96};}
 static EpdRect wr_right(int y){return (EpdRect){356,y,280,96};}
-static EpdRect wr_account(unsigned i){return (EpdRect){48+(int)i*200,984,188,96};}
 static EpdRect wr_repair_button(void){return (EpdRect){448,872,188,96};}
 static bool wr_can_repair(void){
     return s_wr_status.state==FOLIO_WR_BOOK && s_wr_status.can_read && s_wr_status.downloaded &&
            s_wr_status.item_count && !s_wr_status.busy;
 }
-static EpdRect wr_row(unsigned i){return (EpdRect){48,240+(int)i*104,588,96};}
 static EpdRect wr_digit(unsigned i){return (EpdRect){48+(int)(i%3)*200,440+(int)(i/3)*112,188,96};}
 static bool wr_can_relogin(void) {
     return !s_wr_status.busy && !s_wr_leaving &&
@@ -17,131 +15,410 @@ static int wr_paragraph(int x,int baseline,int right,int size,int leading,unsign
     return paragraph(x,baseline,right,size,leading,lines,color,value);
 }
 static void wr_message(int y,unsigned lines,const char* value){wr_paragraph(72,y,612,26,42,lines,MUTED,value);}
+// The shelf and results remember their own layout for this boot.
+static bool s_wr_list[2]={false,true};
+static bool s_wr_account_open;
+static bool wr_filtered(void){return s_wr_status.search_scope || s_wr_status.query[0];}
+static bool wr_list_view(void){return s_wr_list[wr_filtered()?1:0];}
+static EpdRect wr_menu(void){return (EpdRect){508,92,140,96};}
+static EpdRect wr_layout(void){return (EpdRect){352,92,152,96};}
+static EpdRect wr_search_target(bool global){return global?wr_left(194):wr_right(194);}
+static EpdRect wr_more(void){return (EpdRect){416,984,220,96};}
+static EpdRect wr_account(unsigned i){return (EpdRect){48,286+160*(int)i,588,152};}
+static EpdRect wr_row(unsigned i){
+    if(s_wr_status.state==FOLIO_WR_BOOK)return (EpdRect){48,284+(int)i*97,588,96};
+    if(wr_list_view())return (EpdRect){48,302+(int)i*112,588,112};
+    return (EpdRect){48+(int)(i%3)*206,320+(int)(i/3)*336,176,320};
+}
+static void wr_head(const char* title,const char* subtitle){
+    epd_hl_set_all_white(&s_hw.hl);rail("返回");
+    label(48,148,636,48,INK,title);
+    if(subtitle && *subtitle)label(48,199,636,26,MUTED,subtitle);
+}
+static void wr_btn(EpdRect r,const char* text,bool primary,bool enabled){
+    EpdRect content={r.x+10,r.y,r.width-20,r.height};
+    if(primary && enabled){
+        folio_gfx_fill_round_rect(fb(),r,UI_RADIUS,INK);
+        centered_on(content,30,PAPER,INK,text);
+    }else{
+        folio_gfx_round_rect(fb(),r,UI_RADIUS,enabled?UI_BORDER:RULE,2);
+        centered_in(content,30,enabled?INK:RULE,text);
+    }
+}
+static void wr_link(EpdRect r,const char* text,bool enabled){
+    centered_in(r,28,enabled?INK:RULE,text);
+}
+static void wr_pager(size_t page,size_t count,size_t per){
+    size_t pages=(count+per-1)/per;
+    if(pages<=1)return;
+    rule_at(48,1090,588,RULE);
+    icon((EpdRect){92,1124,40,40},FOLIO_ICON_CHEVRON_LEFT,page?INK:RULE);
+    icon((EpdRect){552,1124,40,40},FOLIO_ICON_CHEVRON_RIGHT,page+1<pages?INK:RULE);
+    char value[40];snprintf(value,sizeof(value),s_view==VIEW_WEREAD?"%u / %u   跳页":"%u  /  %u",(unsigned)page+1,(unsigned)pages);
+    centered_in((EpdRect){208,1096,268,96},28,INK,value);
+}
+// A full status includes six titles and paths. Keep just one scratch copy on
+// the UI task, off the stack, including for debug status and privacy checks.
+static folio_weread_status_t s_wr_sample;
+static bool s_wr_jump;
+static unsigned s_wr_number;
+static unsigned wr_pages(void){
+    return (unsigned)((s_wr_status.count+FOLIO_WR_PAGE_SIZE-1)/FOLIO_WR_PAGE_SIZE);
+}
+static void wr_number_pad(void){
+    const char* keys[]={"1","2","3","4","5","6","7","8","9","清空","0","退格"};
+    for(unsigned i=0;i<12;i++){
+        EpdRect r=wr_digit(i);
+        centered_in(r,i==9 || i==11?28:40,INK,keys[i]);
+        if(i<9)rule_at(r.x+12,r.y+104,r.width-24,0xC0);
+    }
+}
+static bool wr_number_valid(void){return s_wr_number && s_wr_number<=wr_pages();}
+static void wr_jump_field(void){
+    EpdRect r={48,260,588,148};
+    folio_gfx_fill_rect(fb(),r,PAPER);
+    char input[60];
+    if(s_wr_number)snprintf(input,sizeof(input),"%u",s_wr_number);
+    centered_in(r,s_wr_number?56:32,s_wr_number?INK:MUTED,s_wr_number?input:"输入页码");
+    rule_at(48,404,588,INK);
+}
+static void wr_jump_warning(void){
+    folio_gfx_fill_rect(fb(),(EpdRect){48,932,588,96},PAPER);
+    if(s_wr_number>wr_pages())centered_in((EpdRect){48,932,588,96},28,INK,"超过总页数，请重新输入");
+}
+static void wr_jump_draw(void){
+    char range[88];
+    snprintf(range,sizeof(range),"当前第 %u 页    共 %u 页",(unsigned)s_wr_status.page+1,wr_pages());
+    wr_head("跳转到指定页",range);
+    wr_number_pad();wr_jump_field();wr_jump_warning();wr_btn(done_rect(),"跳转",true,wr_number_valid());
+}
+static void wr_jump_tap(int x,int y){
+    if(hit(done_rect(),x,y)){
+        if(!wr_number_valid())return;
+        if(s_wr_number==s_wr_status.page+1){
+            s_wr_jump=false;show_view(VIEW_WEREAD,false);
+        }else if(folio_weread_command(FOLIO_WR_PAGE,s_wr_number-1,NULL))s_wr_jump=false;
+        return;
+    }
+    for(unsigned i=0;i<12;i++)if(hit(wr_digit(i),x,y)){
+        unsigned old=s_wr_number;
+        bool valid=wr_number_valid(),overflow=old>wr_pages();
+        if(i==9)s_wr_number=0;
+        else if(i==11)s_wr_number/=10;
+        else if(old<10000)s_wr_number=10*old+(i==10?0:i+1);
+        if(old==s_wr_number)return;
+        wr_jump_field();present_region((EpdRect){48,260,588,148});
+        if(overflow!=(s_wr_number>wr_pages())){wr_jump_warning();present_region((EpdRect){48,932,588,96});}
+        if(valid!=wr_number_valid()){
+            folio_gfx_fill_rect(fb(),done_rect(),PAPER);
+            wr_btn(done_rect(),"跳转",true,wr_number_valid());present_region(done_rect());
+        }
+        return;
+    }
+}
+#include "folio_wr_search_ui.inc"
+#include "folio_wr_sync_ui.inc"
+static bool s_wr_details;
+static void wr_clear_selection(void) {
+    s_wr_aux=s_wr_confirm=0;
+    s_wr_jump=s_wr_account_open=s_wr_remove_note=s_wr_private_note=s_wr_details=false;
+    memset(s_wr_upload,0,sizeof(s_wr_upload));
+}
+static bool wr_has_details(void) {
+    return s_wr_status.state==FOLIO_WR_BOOK && s_wr_status.search_scope &&
+        !s_wr_status.busy && !s_wr_leaving;
+}
+static void wr_progress(int y,uint32_t done,uint32_t total){
+    folio_gfx_fill_rect(fb(),(EpdRect){48,y,588,6},0xD0);
+    if(!total || !done)return;
+    int filled=done>=total?588:(int)((uint64_t)588*done/total);
+    folio_gfx_fill_rect(fb(),(EpdRect){48,y,filled?filled:1,6},INK);
+}
+static EpdRect wr_cover_area(unsigned i){
+    EpdRect r=wr_row(i);
+    return wr_list_view()?(EpdRect){r.x,r.y+11,66,90}:(EpdRect){r.x+6,r.y,164,212};
+}
+static unsigned s_wr_cover_retry;
+static void wr_cover(EpdRect r,const char* path,unsigned slot){
+    s_wr_cover_retry&=~(1u<<slot);
+    folio_gfx_fill_rect(fb(),r,PAPER);
+    if(path && *path && folio_storage_lock(60)){
+        bool drawn=folio_cover_draw_image_fit(path,fb(),r);
+        folio_storage_unlock();
+        if(drawn){
+            folio_gfx_round_rect(fb(),r,1,RULE,1);
+            return;
+        }
+    }
+    else if(path && *path)s_wr_cover_retry|=1u<<slot;
+    // A neutral spine marks missing artwork. The title is always real text.
+    int spine=r.width/12,size=r.width*2/5;
+    folio_gfx_fill_rect(fb(),r,0xE0);
+    folio_gfx_fill_rect(fb(),(EpdRect){r.x+spine,r.y,2,r.height},RULE);
+    icon((EpdRect){r.x+(r.width+spine-size)/2,r.y+(r.height-size)/2,size,size},FOLIO_ICON_BOOK,UI_BORDER);
+    folio_gfx_round_rect(fb(),r,1,RULE,1);
+}
+// Balance the two lines at a token boundary. Keep a closing mark with the
+// preceding word. A long edition suffix should not hide the book's title.
+static void wr_grid_title(EpdRect r,const char* text){
+    const int size=26,wide=r.width;
+    int total=text_width(size,text);
+    if(total<=wide){
+        centered(r.x+wide/2,r.y+262,wide,size,INK,text);return;
+    }
+    const char* cut=text;
+    int used=0,best=wide*3;
+    for(const char* p=text;*p && *p!='\n';){
+        int n=0;const char* next=ui_token(p,wide,&n);
+        if(next<=p || used+n>wide)break;
+        used+=n;
+        int cost=abs(total-2*used);
+        if(total-used>wide)cost+=wide;
+        if(!strncmp(next,"（",strlen("（")))cost-=wide;
+        if(!strncmp(p,"（",strlen("（")))cost+=wide;
+        if(cost<best || cut==text){best=cost;cut=next;}
+        p=next;
+    }
+    char first[sizeof(s_wr_status.items[0].title)];
+    size_t bytes=(size_t)(cut-text);
+    if(bytes>=sizeof(first))bytes=sizeof(first)-1;
+    memcpy(first,text,bytes);first[bytes]=0;
+    centered(r.x+wide/2,r.y+246,wide,size,INK,first);
+    centered(r.x+wide/2,r.y+278,wide,size,INK,cut+strspn(cut," \t\n"));
+}
+static void wr_draw_shelf(void){
+    bool filter=wr_filtered();
+    bool list=wr_list_view();
+    epd_hl_set_all_white(&s_hw.hl);rail("返回");
+    const char* heading=filter?(s_wr_status.search_scope?s_wr_status.title:"书架搜索"):"云书架";
+    label(48,154,342,44,INK,heading);
+    icon_label(wr_layout(),list?FOLIO_ICON_GRID:FOLIO_ICON_LIST,32,26,INK,list?"封面":"列表");
+    if(filter)wr_link(wr_menu(),"回书架",true);
+    else icon_label(wr_menu(),FOLIO_ICON_SETTINGS,32,26,INK,"账号");
+    if(filter){
+        folio_gfx_round_rect(fb(),(EpdRect){48,194,588,96},UI_RADIUS,UI_BORDER,2);
+        label(72,253,448,32,INK,s_wr_status.query);
+        right_label(610,252,26,MUTED,"修改搜索");
+    }else{
+        wr_btn(wr_search_target(true),"全站搜书",true,true);
+        wr_btn(wr_search_target(false),"搜书架",false,true);
+    }
+    for(unsigned i=0;i<s_wr_status.item_count;i++){
+        const folio_weread_item_t* item=&s_wr_status.items[i];
+        EpdRect r=wr_row(i);
+        wr_cover(wr_cover_area(i),item->cover_path,i);
+        if(list){
+            label(138,r.y+48,596,31,INK,item->title);
+            label(138,r.y+88,596,25,MUTED,item->subtitle);
+            icon((EpdRect){608,r.y+42,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+            if(i+1<s_wr_status.item_count)rule_at(138,r.y+111,498,0xC0);
+        }else{
+            wr_grid_title(r,item->title);
+            centered(r.x+88,r.y+311,176,23,MUTED,item->subtitle);
+        }
+    }
+    if(!s_wr_status.item_count){
+        icon((EpdRect){294,460,96,96},FOLIO_ICON_BOOK,MUTED);
+        centered_in((EpdRect){48,590,588,68},36,INK,filter?"没有匹配的书":"书架为空");
+        wr_message(738,4,s_wr_status.message);
+    }
+    char count[48];
+    snprintf(count,sizeof(count),s_wr_status.search_scope?"已显示 %u 本":"共 %u 本",(unsigned)s_wr_status.count);
+    if(!s_wr_status.item_count)count[0]=0;
+    const char* note=s_wr_status.message;
+    if(filter && (!s_wr_status.search_scope || !strcmp(note,s_wr_status.query)))note="";
+    if(!strncmp(note,"最近阅读优先",strlen("最近阅读优先")))note="最近阅读优先";
+    if(!strncmp(note,"上次同步的书架",strlen("上次同步的书架")))note="上次同步的书架";
+    if(s_wr_status.item_count && *note){
+        label(48,1021,410,26,INK,count);label(48,1063,410,23,MUTED,note);
+    }else label(48,1042,410,26,MUTED,count);
+    if(!filter)icon_label(wr_more(),FOLIO_ICON_REFRESH,32,27,INK,"刷新书架");
+    else if(s_wr_status.search_more)wr_btn(wr_more(),"加载更多",false,true);
+    wr_pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);
+}
+static void wr_draw_account(void){
+    wr_head("账号管理","微信读书");
+    rule_at(48,284,588,RULE);
+    for(unsigned i=0;i<2;i++){
+        EpdRect r=wr_account(i);
+        label(48,r.y+57,578,34,INK,i?"退出登录":"重新登录");
+        label(48,r.y+111,578,26,MUTED,i?"清除本机登录信息":"扫码更新本机登录信息");
+        icon((EpdRect){604,r.y+60,32,32},FOLIO_ICON_CHEVRON_RIGHT,INK);
+        rule_at(48,r.y+157,588,RULE);
+    }
+    label(48,692,636,26,MUTED,"已下载的书籍和阅读记录会保留。");
+    wr_btn(done_rect(),"返回书架",false,true);
+}
+static EpdRect wr_book_cover(void){
+    return s_wr_details?(EpdRect){48,216,190,254}:(EpdRect){48,104,102,136};
+}
+static void wr_show_details(void){
+    char count[96];
+    snprintf(count,sizeof(count),"共 %u 章 · 已下载 %u 章",(unsigned)s_wr_status.count,(unsigned)s_wr_status.downloaded);
+    wr_head("书籍详情",NULL);
+    wr_cover(wr_book_cover(),s_wr_status.cover_path,0);
+    wr_paragraph(268,254,636,36,48,3,INK,s_wr_status.title);
+    label(268,410,636,27,MUTED,s_wr_status.book_author[0]?s_wr_status.book_author:"作者未知");
+    label(268,462,636,25,MUTED,count);
+    rule_at(48,516,588,RULE);
+    label(48,582,636,32,INK,"内容简介");
+    wr_paragraph(48,648,636,28,44,10,INK,s_wr_status.book_intro[0]?s_wr_status.book_intro:"暂无简介");
+    wr_btn(done_rect(),"返回目录",true,true);
+}
+static void wr_draw_toc(void){
+    epd_hl_set_all_white(&s_hw.hl);rail("返回");
+    wr_cover(wr_book_cover(),s_wr_status.cover_path,0);
+    label(176,158,636,38,INK,s_wr_status.title);
+    char count[64];snprintf(count,sizeof(count),"已下载 %u / %u 章",(unsigned)s_wr_status.downloaded,(unsigned)s_wr_status.count);
+    label(176,222,wr_has_details()?500:636,26,MUTED,count);
+    if(wr_has_details()){
+        right_label(596,222,27,INK,"简介");
+        icon((EpdRect){610,198,26,26},FOLIO_ICON_CHEVRON_RIGHT,INK);
+    }
+    wr_progress(264,s_wr_status.downloaded,s_wr_status.count);
+    for(unsigned i=0;i<s_wr_status.item_count;i++){
+        const folio_weread_item_t* item=&s_wr_status.items[i];
+        EpdRect r=wr_row(i);
+        label(48,r.y+59,489,30,INK,item->title);
+        if(item->cached){
+            icon((EpdRect){510,r.y+34,28,28},FOLIO_ICON_CHECK,MUTED);
+            right_label(636,r.y+57,25,MUTED,"已下载");
+        }else right_label(636,r.y+57,26,INK,"下载");
+        rule_at(48,r.y+96,588,0xC0);
+    }
+    const char* note=s_wr_status.message;
+    if((!strncmp(note,"已下载 ",strlen("已下载 ")) && strstr(note," 章。") && !strstr(note,"失败")) || !strcmp(note,"已下载章节可从本地书架打开。"))
+        note="点已下载的章节可重新下载";
+    wr_paragraph(48,910,wr_can_repair()?430:636,24,38,2,MUTED,note);
+    if(wr_can_repair())icon_label(wr_repair_button(),FOLIO_ICON_REFRESH,28,26,INK,"补插图");
+    const char* download=s_wr_status.partial?"继续下载":
+        (s_wr_status.downloaded && s_wr_status.downloaded==s_wr_status.count?"重新下载":"下载整书");
+    if(s_wr_status.can_read){
+        wr_btn((EpdRect){48,984,188,96},"继续阅读",true,true);
+        wr_btn((EpdRect){248,984,188,96},"同步进度",false,true);
+        wr_btn((EpdRect){448,984,188,96},download,false,true);
+    }else wr_btn((EpdRect){48,984,588,96},download,true,s_wr_status.count!=0);
+    wr_pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);
+}
+static void wr_code(void){
+    folio_gfx_fill_rect(fb(),(EpdRect){48,328,588,88},PAPER);
+    size_t n=strlen(s_wr_otp);
+    for(unsigned i=0;i<4;i++){
+        int x=102+124*(int)i;
+        if(i<n){
+            char digit[2]={s_wr_otp[i],0};
+            centered_in((EpdRect){x,328,108,72},46,INK,digit);
+        }
+        folio_gfx_fill_rect(fb(),(EpdRect){x,407,108,4},i<=n?INK:RULE);
+    }
+}
 static void draw_weread(void) {
+    s_wr_cover_retry=0;
     folio_weread_get_status(&s_wr_status);
-    if (s_wr_searching && s_wr_status.state == FOLIO_WR_SHELF && !s_wr_status.busy) {
-        page_header("返回","查找云书架","输入书名、作者的拼音或首字母");
-        draw_search_input(s_wr_query);
-        draw_keyboard(s_wr_search_keys);
-        action(done_rect(), "显示结果", true);
-        return;
-    }
-    s_wr_searching = false;
-    if(s_wr_status.state==FOLIO_WR_PAUSED){
-        const bool confirming=s_wr_confirm==6;
-        page_header("返回","微信读书","账号访问已暂停");
-        panel((EpdRect){48,264,588,544});
-        centered_in((EpdRect){72,300,540,96},36,INK,confirming?"恢复账号访问？":"已停止联网请求");
-        wr_message(462,5,confirming?"请先在微信读书官方客户端确认账号可用，并遵守平台提示的等待时间。":
-            s_wr_status.message);
-        wr_message(694,2,"已下载的书籍可在本地书架继续阅读。");
-        if(confirming)action((EpdRect){48,984,588,96},s_wr_status.login_required?"确认并重新登录":"确认并重新连接",false);
-        action(done_rect(),confirming?"取消":"核查后恢复",false);
-        return;
-    }
-    page_header("返回",s_wr_status.state==FOLIO_WR_SYNC?"同步进度":s_wr_status.title[0]?s_wr_status.title:"微信读书",
-        s_wr_status.state==FOLIO_WR_SYNC?s_wr_status.title:s_wr_status.state==FOLIO_WR_SHELF?s_wr_status.message:"设备直连 · 登录与离线书籍自动保存");
-    if(s_wr_confirm){
-        const char* title=s_wr_confirm==3?"退出登录？":s_wr_confirm==5?"重新登录？":"上传本机进度？";
-        const char* message=s_wr_confirm==3?"设备保存的登录信息将清除。已下载书籍和本地阅读记录仍保留。":
-            s_wr_confirm==5?"扫码并在手机上确认后，才会替换已保存的登录。已下载书籍和阅读记录保留。":
-            "将微信读书的阅读位置更新为本机位置，随后读回章节与页内位置。";
-        panel((EpdRect){48,280,588,592});centered_in((EpdRect){72,320,540,96},38,INK,title);
-        wr_message(484,6,message);action((EpdRect){48,984,588,96},"取消",false);action(done_rect(),"确认",true);return;
-    }
+    folio_weread_state_t state=s_wr_status.state;
     if(s_wr_leaving){
-        panel((EpdRect){48,280,588,480});centered_in((EpdRect){72,332,540,96},34,INK,"正在关闭连接");
-        wr_message(508,4,"等待请求退出并保存已完成的章节，请稍候。");return;
+        wr_head("正在关闭连接",NULL);
+        wr_paragraph(48,356,636,32,52,4,INK,"正在保存已下载的章节，请稍候。");return;
     }
-    if(s_wr_status.state==FOLIO_WR_LOGIN){
-        panel((EpdRect){48,248,588,568});draw_transfer_qr(s_wr_status.qr_url,(EpdRect){142,280,400,400});
-        centered_in((EpdRect){72,704,540,80},30,INK,"微信扫码 · 手机确认");
-        wr_message(876,3,"本机使用非官方接入，账号可能受限。扫码后，登录信息会保存在设备上。");
-        action(done_rect(),"重新获取二维码",false);return;
+    if(state!=FOLIO_WR_SHELF || s_wr_status.busy)s_wr_account_open=s_wr_searching=false;
+    if(s_wr_jump && !s_wr_status.busy && (state==FOLIO_WR_SHELF || state==FOLIO_WR_BOOK)){
+        wr_jump_draw();return;
     }
-    if(s_wr_status.state==FOLIO_WR_OTP){
-        wr_message(264,2,s_wr_status.message);panel((EpdRect){48,328,588,88});
-        centered_in((EpdRect){64,328,556,88},38,INK,s_wr_otp[0]?s_wr_otp:"输入4位验证码");
-        const char* keys[]={"1","2","3","4","5","6","7","8","9","清空","0","退格"};
-        for(unsigned i=0;i<12;++i)action(wr_digit(i),keys[i],false);
-        action_state(done_rect(),"提交验证码",true,!s_wr_status.busy && strlen(s_wr_otp)==4);return;
+    s_wr_jump=false;
+    if(s_wr_details && wr_has_details()){wr_show_details();return;}
+    s_wr_details=false;
+    if(s_wr_searching){wr_search_draw();return;}
+    if(state==FOLIO_WR_PAUSED){
+        bool confirming=s_wr_confirm==6;
+        wr_head(confirming?"恢复账号访问？":"账号访问已暂停","微信读书");
+        wr_paragraph(48,354,636,32,52,6,INK,confirming?
+            "请先在微信读书官方客户端确认账号可用，并遵守平台提示的等待时间。":s_wr_status.message);
+        rule_at(48,688,588,RULE);
+        wr_paragraph(48,760,636,27,44,2,MUTED,"已下载的书籍可在本地书架继续阅读。");
+        if(confirming)wr_btn((EpdRect){48,984,588,96},s_wr_status.login_required?"确认并重新登录":"确认并重新连接",true,true);
+        wr_btn(done_rect(),confirming?"取消":"核查后恢复",!confirming,true);
+        return;
     }
-    if(s_wr_status.state==FOLIO_WR_DOWNLOAD_ERROR && !s_wr_status.busy){
-        panel((EpdRect){48,264,588,592});
-        centered_in((EpdRect){72,308,540,80},36,INK,"下载未完成");
-        wr_paragraph(84,468,600,30,46,6,INK,s_wr_status.message);
-        wr_message(800,1,"已保存的章节仍可离线阅读。");
-        action(wr_left(1096),"返回目录",false);action(wr_right(1096),s_wr_status.partial?"继续下载":"重试下载",true);return;
+    if(state==FOLIO_WR_SYNC && !s_wr_status.busy){
+        wr_head(s_wr_aux==1?"阅读时长":s_wr_aux==2?"同步笔记":"同步进度",s_wr_status.title);
+        if(s_wr_confirm==4 || s_wr_confirm>=7)wr_confirm_extra();
+        else if(s_wr_aux)wr_aux_draw();
+        else wr_sync_draw();
+        return;
     }
-    if(s_wr_status.busy || s_wr_status.state==FOLIO_WR_WORK || s_wr_status.state==FOLIO_WR_CONNECTING){
-        panel((EpdRect){48,280,588,520});icon((EpdRect){310,332,64,64},FOLIO_ICON_BOOK,INK);
-        wr_paragraph(84,500,600,32,48,3,INK,s_wr_status.message);
-        if(s_wr_status.total){char progress[64];snprintf(progress,sizeof(progress),"%u / %u 章",(unsigned)s_wr_status.completed,(unsigned)s_wr_status.total);
-            centered_in((EpdRect){72,652,540,80},30,MUTED,progress);
-            folio_gfx_fill_round_rect(fb(),(EpdRect){84,752,516,8},4,RULE);
-            int filled=(int)((uint64_t)516*s_wr_status.completed/s_wr_status.total);if(filled>516)filled=516;
-            if(filled)folio_gfx_fill_round_rect(fb(),(EpdRect){84,752,filled,8},4,INK);
+    if((s_wr_confirm==5 && wr_can_relogin()) || (s_wr_confirm==3 && state==FOLIO_WR_SHELF && !s_wr_status.busy)){
+        const bool logout=s_wr_confirm==3;
+        wr_head(logout?"退出登录？":"重新登录？","微信读书");
+        wr_paragraph(48,352,636,32,52,5,INK,logout?"将清除这台设备保存的登录信息。":
+            "请用微信扫码，在手机上确认后才会替换本机登录信息。");
+        rule_at(48,646,588,RULE);
+        wr_paragraph(48,722,636,28,44,3,MUTED,"已下载的书籍和阅读记录会保留。");
+        wr_link((EpdRect){48,984,588,96},"取消",true);
+        wr_btn(done_rect(),logout?"确认退出登录":"重新扫码",true,true);return;
+    }
+    s_wr_confirm=0;
+    if(state==FOLIO_WR_LOGIN){
+        wr_head("登录微信读书","用微信扫一扫，在手机上确认登录");
+        draw_transfer_qr(s_wr_status.qr_url,(EpdRect){122,290,440,440});
+        rule_at(48,822,588,RULE);
+        wr_paragraph(48,890,636,27,44,4,MUTED,"本机使用非官方接入，账号可能受限。扫码后，登录信息会保存在设备上。");
+        wr_btn(done_rect(),"重新获取二维码",false,true);return;
+    }
+    if(state==FOLIO_WR_OTP){
+        wr_head("输入验证码",NULL);
+        wr_paragraph(48,232,636,27,42,2,MUTED,s_wr_status.message);
+        wr_code();
+        wr_number_pad();
+        wr_btn(done_rect(),"提交验证码",true,!s_wr_status.busy && strlen(s_wr_otp)==4);return;
+    }
+    if(state==FOLIO_WR_DOWNLOAD_ERROR && !s_wr_status.busy){
+        wr_head("下载未完成",s_wr_status.title);
+        wr_paragraph(48,350,636,31,48,8,INK,s_wr_status.message);
+        rule_at(48,814,588,RULE);
+        label(48,884,636,27,MUTED,"已保存的章节仍可离线阅读。");
+        wr_btn(wr_left(1096),"返回目录",false,true);
+        wr_btn(wr_right(1096),s_wr_status.partial?"继续下载":"重试下载",true,true);return;
+    }
+    if(s_wr_status.busy || state==FOLIO_WR_WORK || state==FOLIO_WR_CONNECTING){
+        wr_head(s_wr_status.title[0]?s_wr_status.title:"微信读书",NULL);
+        icon((EpdRect){48,320,64,64},state==FOLIO_WR_CONNECTING?FOLIO_ICON_WIFI:FOLIO_ICON_BOOK,INK);
+        wr_paragraph(48,472,636,32,48,5,INK,s_wr_status.message);
+        if(s_wr_status.total){
+            char progress[64];snprintf(progress,sizeof(progress),"%u / %u 章",(unsigned)s_wr_status.completed,(unsigned)s_wr_status.total);
+            label(48,788,636,34,INK,progress);wr_progress(836,s_wr_status.completed,s_wr_status.total);
         }
-        action(done_rect(),"取消并返回",false);return;
+        wr_btn(done_rect(),"取消并返回",false,true);return;
     }
-    if(s_wr_status.state==FOLIO_WR_SHELF || s_wr_status.state==FOLIO_WR_BOOK){
-        for(size_t i=0;i<s_wr_status.item_count;++i){
-            EpdRect r=wr_row((unsigned)i);
-            label(64,baseline_for_center_y(32,s_wr_status.items[i].title,r.y+30),588,32,INK,s_wr_status.items[i].title);
-            label(64,baseline_for_center_y(24,s_wr_status.items[i].subtitle,r.y+72),588,24,MUTED,s_wr_status.items[i].subtitle);
-            icon((EpdRect){604,r.y+36,24,24},s_wr_status.items[i].cached?FOLIO_ICON_CHECK:FOLIO_ICON_CHEVRON_RIGHT,INK);
-            if(i+1<s_wr_status.item_count)folio_gfx_fill_rect(fb(), (EpdRect){64,r.y+103,556,1}, RULE);
-        }
-        if(!s_wr_status.item_count){panel((EpdRect){48,280,588,480});wr_message(388,5,s_wr_status.message);}
-        else if(wr_can_repair()){
-            wr_paragraph(64,910,432,24,40,2,MUTED,s_wr_status.message);
-            action(wr_repair_button(),"补插图",false);
-        }else if(s_wr_status.state==FOLIO_WR_BOOK) wr_message(914,2,s_wr_status.message);
-        if(s_wr_status.state==FOLIO_WR_SHELF){
-            char count[48];
-            snprintf(count,sizeof(count),s_wr_status.query[0]?"找到 %u 本":"共 %u 本",(unsigned)s_wr_status.count);
-            label(64,931,320,28,MUTED,count);
-            action(wr_right(876),s_wr_status.query[0]?"修改搜索":"查找书籍",false);
-        }
-        if(s_wr_status.state==FOLIO_WR_SHELF){if(wr_can_relogin())action(wr_account(0),"重新登录",false);action(wr_account(1),"退出登录",false);action_state(wr_account(2),"刷新书架",true,!s_wr_status.busy);}
-        else {
-            action_state((EpdRect){48,984,188,96},"离线阅读",true,s_wr_status.can_read && !s_wr_status.busy);
-            action_state((EpdRect){248,984,188,96},"同步进度",false,s_wr_status.can_read && !s_wr_status.busy);
-            const char* book_action=s_wr_status.partial?"继续下载":
-                (s_wr_status.downloaded&&s_wr_status.downloaded==s_wr_status.count?"重新下载":"下载整书");
-            action_state((EpdRect){448,984,188,96},book_action,false,!s_wr_status.busy);
-        }
-        pager(s_wr_status.page,s_wr_status.count,FOLIO_WR_PAGE_SIZE);return;
+    if(state==FOLIO_WR_SHELF){
+        if(s_wr_account_open)wr_draw_account();else wr_draw_shelf();
+        return;
     }
-    if(s_wr_status.state==FOLIO_WR_SYNC){
-        panel((EpdRect){48,248,588,216});label(72,296,612,28,MUTED,"本机位置");
-        wr_paragraph(72,354,612,30,42,2,INK,s_wr_status.local_position);
-        panel((EpdRect){48,488,588,216});label(72,536,612,28,MUTED,"微信读书");
-        wr_paragraph(72,590,612,30,38,2,INK,s_wr_status.cloud_position);
-        wr_paragraph(72,746,612,24,32,2,MUTED,s_wr_status.message);
-        action_state(wr_left(804),"上传到微信读书",false,s_wr_status.sync_local && !s_wr_status.busy);
-        action_state(wr_right(804),"下载到本机",false,s_wr_status.sync_cloud && !s_wr_status.busy);
-        action_state(done_rect(),"刷新云端进度",false,!s_wr_status.busy);return;
-    }
-    panel((EpdRect){48,264,588,544});
-    centered_in((EpdRect){72,300,540,96},36,INK,s_wr_status.login_required?"登录已过期":s_wr_status.state==FOLIO_WR_ERROR?"操作未完成":"开始微信读书");
-    wr_message(468,6,s_wr_status.message[0]?s_wr_status.message:"需要联网时自动连接已保存的 Wi-Fi，再用手机扫码登录。登录会保留，关机重启后无需重复扫码。");
-    if(s_wr_status.login_required)wr_message(876,3,"已下载书籍和阅读记录保留，重新扫码后继续。");
-    else wr_message(876,3,"重试当前操作。需要更换 Wi-Fi 时，返回设置即可。");
-    action(done_rect(),wr_can_relogin()?"重新登录":"重试",true);
+    if(state==FOLIO_WR_BOOK){wr_draw_toc();return;}
+    wr_head(s_wr_status.login_required?"登录已过期":state==FOLIO_WR_ERROR?"操作未完成":"微信读书",NULL);
+    wr_paragraph(48,328,636,32,50,8,INK,s_wr_status.message[0]?s_wr_status.message:
+        "连接已保存的 Wi-Fi 后，用手机扫码登录。关机重启后无需重复扫码。");
+    rule_at(48,806,588,RULE);
+    wr_paragraph(48,876,636,27,44,3,MUTED,s_wr_status.login_required?
+        "已下载的书籍和阅读记录会保留，重新扫码后即可继续。":"如需更换 Wi-Fi，请返回设置。");
+    wr_btn(done_rect(),wr_can_relogin()?"重新登录":"重试",true,true);
 }
 static void enter_weread(void) {
     if(!s_card_ready || !s_font){show_error("请先准备可用的 TF 卡与字体。",VIEW_DEVICE);return;}
     folio_transfer_status_t transfer;folio_transfer_get_status(&transfer);
     if(transfer.running && !stop_transfer()) {s_wr_leaving=true;s_wr_target=VIEW_WEREAD;return;}
     if(!save_reader() || !activity_flush() || !catalog_save())return;
-    close_reader();folio_cover_clear_cache();s_wr_confirm=0;s_wr_searching=false;s_wr_otp[0]=0;s_wr_leaving=false;
+    if(!s_wr_reader_path[0]){s_wr_aux=0;s_wr_upload[0]=0;}
+    s_wr_jump=s_wr_account_open=s_wr_details=false;close_reader();folio_cover_clear_cache();s_wr_confirm=0;s_wr_searching=false;s_wr_otp[0]=0;s_wr_leaving=false;
     // Reuse the connected native STA; start_station checks AP ownership and TLS time.
     s_view=VIEW_WEREAD;
     char error[192];
     if(s_wr_reader_path[0])(void)folio_weread_start_sync(s_wr_reader_path,error,sizeof(error));
     else (void)folio_weread_start(error,sizeof(error));
     show_view(VIEW_WEREAD,true);
+}
+static void open_progress_sync(void) {
+    wr_clear_selection();
+    enter_reader_sync();
 }
 static void enter_reader_sync(void) {
     char id[64];
@@ -161,6 +438,7 @@ static void weread_finish_open(void) {
     char path[256];snprintf(path,sizeof(path),"%s",s_wr_open_path);uint32_t position=s_wr_open_position;
     bool reader_return=s_wr_reader_path[0]!=0;
     bool restore_cover=s_wr_reader_path[0] && !strcmp(path,s_wr_reader_path) && position==s_wr_reader_position && s_wr_reader_cover;
+    s_wr_aux=0;s_wr_upload[0]=0;
     s_wr_reader_path[0]=0;s_wr_open_pending=s_wr_leaving=false;
     char relocated[256];if(folio_weread_cache_public_path(path,relocated,sizeof(relocated)))snprintf(path,sizeof(path),"%s",relocated);
     bool known=false;
@@ -183,14 +461,61 @@ static void weread_open(const char* path,uint32_t position) {
     if(folio_weread_stop())weread_finish_open();
     else {s_wr_leaving=true;s_wr_target=VIEW_READING;show_view(VIEW_WEREAD,false);}
 }
+// Covers arrive independently of the page. Never repaint the keyboard, a
+// confirmation, or another book with background results.
+static bool wr_same_visible_page(const folio_weread_status_t* a,const folio_weread_status_t* b){
+    if((a->state!=FOLIO_WR_SHELF && a->state!=FOLIO_WR_BOOK) || a->busy ||
+       b->state!=a->state || b->busy || a->item_count>FOLIO_WR_PAGE_SIZE)return false;
+    if(memcmp(&a->state,&b->state,offsetof(folio_weread_status_t,cover_path)-offsetof(folio_weread_status_t,state)))return false;
+    for(size_t i=0;i<a->item_count;i++){
+        if(memcmp(&a->items[i],&b->items[i],offsetof(folio_weread_item_t,cover_path)))return false;
+    }
+    return true;
+}
+static void wr_read_input_status(void){
+    folio_weread_get_status(&s_wr_sample);
+    if(!wr_same_visible_page(&s_wr_status,&s_wr_sample)){
+        s_wr_status=s_wr_sample;
+    }
+}
+static bool wr_update_covers(const folio_weread_status_t* current){
+    if(!wr_same_visible_page(&s_wr_status,current))return false;
+    bool toc=current->state==FOLIO_WR_BOOK;
+    int x=684,y=1216,right=0,bottom=0;
+    if(!s_wr_searching && !s_wr_account_open && !s_wr_confirm && !s_wr_jump){
+        for(unsigned i=0;i<(toc?1:current->item_count);i++){
+            const char* path=toc?current->cover_path:current->items[i].cover_path;
+            const char* old=toc?s_wr_status.cover_path:s_wr_status.items[i].cover_path;
+            if(!strcmp(path,old) && !(s_wr_cover_retry&(1u<<i)))continue;
+            EpdRect area=toc?wr_book_cover():wr_cover_area(i);
+            wr_cover(area,path,i);
+            if(s_wr_cover_retry&(1u<<i))continue;
+            if(area.x<x)x=area.x;
+            if(area.y<y)y=area.y;
+            if(area.x+area.width>right)right=area.x+area.width;
+            if(area.y+area.height>bottom)bottom=area.y+area.height;
+        }
+    }
+    s_wr_status=*current;
+    if(right>x && bottom>y){
+        int64_t idle=s_last_activity;
+        present_region((EpdRect){x,y,right-x,bottom-y});
+        s_last_activity=idle;
+    }
+    return true;
+}
 static void weread_back(void) {
     if(s_wr_leaving)return;
+    if(s_wr_jump){s_wr_jump=false;show_view(VIEW_WEREAD,false);return;}
+    if(s_wr_details){s_wr_details=false;show_view(VIEW_WEREAD,false);return;}
     if(s_wr_searching){s_wr_searching=false;show_view(VIEW_WEREAD,false);return;}
     if(s_wr_confirm){s_wr_confirm=0;show_view(VIEW_WEREAD,false);return;}
+    if(s_wr_account_open){s_wr_account_open=false;show_view(VIEW_WEREAD,false);return;}
     folio_weread_get_status(&s_wr_status);
     if(!s_wr_status.busy && s_wr_status.state==FOLIO_WR_SHELF && s_wr_status.query[0]){
         folio_weread_command(FOLIO_WR_SEARCH,0,"");return;
     }
+    if(s_wr_aux && s_wr_status.state==FOLIO_WR_SYNC){s_wr_aux=0;s_wr_upload[0]=0;show_view(VIEW_WEREAD,false);return;}
     if(s_wr_reader_path[0]){weread_open(s_wr_reader_path,s_wr_reader_position);return;}
     if(!s_wr_status.busy && s_wr_status.running && s_wr_status.state==FOLIO_WR_OTP){
         memset(s_wr_otp,0,sizeof(s_wr_otp));folio_weread_command(FOLIO_WR_NEW_QR,0,NULL);show_view(VIEW_WEREAD,true);return;
@@ -202,15 +527,15 @@ static void weread_back(void) {
     if(folio_weread_stop()){s_wr_leaving=false;show_view(VIEW_SYSTEM,true);}else show_view(VIEW_WEREAD,false);
 }
 static void weread_page(int direction) {
-    folio_weread_get_status(&s_wr_status);
-    if(s_wr_status.busy || s_wr_leaving || s_wr_confirm || s_wr_searching)return;
+    wr_read_input_status();
+    if(s_wr_status.busy || s_wr_leaving || s_wr_confirm || s_wr_searching || s_wr_details || s_wr_account_open || s_wr_jump)return;
     if(s_wr_status.state!=FOLIO_WR_BOOK && s_wr_status.state!=FOLIO_WR_SHELF)return;
     if(direction<0 && s_wr_status.page)folio_weread_command(FOLIO_WR_PAGE,s_wr_status.page-1,NULL);
     if(direction>0 && (s_wr_status.page+1)*FOLIO_WR_PAGE_SIZE<s_wr_status.count)folio_weread_command(FOLIO_WR_PAGE,s_wr_status.page+1,NULL);
 }
 static void weread_tap(int x,int y) {
     if(s_wr_leaving)return;
-    folio_weread_get_status(&s_wr_status);
+    wr_read_input_status();
     if(s_wr_status.state==FOLIO_WR_PAUSED){
         if(s_wr_status.busy)return;
         if(s_wr_confirm==6 && hit((EpdRect){48,984,588,96},x,y)){
@@ -219,21 +544,33 @@ static void weread_tap(int x,int y) {
         else return;
         show_view(VIEW_WEREAD,false);return;
     }
-    if(s_wr_searching){
-        if(hit(done_rect(),x,y)){
-            if(folio_weread_command(FOLIO_WR_SEARCH,0,s_wr_query)){
-                s_wr_searching=false;show_view(VIEW_WEREAD,false);
-            }
-        }else for(unsigned i=0;i<31;++i)if(hit(catalog_key(i),x,y)){
-            edit_search_key(i,s_wr_query,sizeof(s_wr_query),&s_wr_search_keys);
-            break;
-        }
+    if(s_wr_jump){
+        if(!s_wr_status.busy && (s_wr_status.state==FOLIO_WR_SHELF || s_wr_status.state==FOLIO_WR_BOOK))wr_jump_tap(x,y);
         return;
     }
+    if(s_wr_details){
+        if(hit(done_rect(),x,y))weread_back();
+        return;
+    }
+    if(!s_wr_confirm && wr_has_details() && hit((EpdRect){48,100,588,156},x,y)){
+        s_wr_details=true;show_view(VIEW_WEREAD,false);return;
+    }
+    if(s_wr_searching){wr_search_tap(x,y);return;}
     if(s_wr_confirm){
         if(hit((EpdRect){48,984,588,96},x,y)){s_wr_confirm=0;show_view(VIEW_WEREAD,false);}
         else if(hit(done_rect(),x,y)){
+            bool multiple=false;
+            if(s_wr_confirm==9 && wr_time_multiple()){
+                multiple=hit(wr_right(1096),x,y);
+                if(!multiple && !hit(wr_left(1096),x,y))return;
+            }
             unsigned confirmation=s_wr_confirm;s_wr_confirm=0;
+            if(confirmation>=7){wr_submit_extra(confirmation,multiple);return;}
+            if(s_wr_status.busy || (confirmation==3 && s_wr_status.state!=FOLIO_WR_SHELF) ||
+               (confirmation==5 && !wr_can_relogin()) ||
+               (confirmation==4 && (s_wr_status.state!=FOLIO_WR_SYNC || !s_wr_status.sync_local)) ||
+               (confirmation!=3 && confirmation!=4 && confirmation!=5)){show_view(VIEW_WEREAD,false);return;}
+            s_wr_account_open=false;
             if(confirmation==5 && !s_wr_status.running){
                 enter_weread();folio_weread_get_status(&s_wr_status);
                 if(!s_wr_status.running)return;
@@ -260,12 +597,11 @@ static void weread_tap(int x,int y) {
             else if(i==9)s_wr_otp[0]=0;
             else if(i==10 && n<4){s_wr_otp[n]='0';s_wr_otp[n+1]=0;}
             else if(i==11 && n)s_wr_otp[n-1]=0;
-            folio_gfx_fill_rect(fb(), (EpdRect){48,328,588,88}, PAPER);panel((EpdRect){48,328,588,88});
-            centered_in((EpdRect){64,328,556,88},38,INK,s_wr_otp[0]?s_wr_otp:"输入4位验证码");
+            wr_code();
             present_region((EpdRect){48,328,588,88});
             if((n==4)!=(strlen(s_wr_otp)==4)){
                 folio_gfx_fill_rect(fb(), done_rect(), PAPER);
-                action_state(done_rect(),"提交验证码",true,strlen(s_wr_otp)==4);
+                wr_btn(done_rect(),"提交验证码",true,strlen(s_wr_otp)==4);
                 present_region(done_rect());
             }
             return;
@@ -273,7 +609,19 @@ static void weread_tap(int x,int y) {
         if(hit(done_rect(),x,y) && strlen(s_wr_otp)==4){folio_weread_command(FOLIO_WR_SUBMIT_OTP,0,s_wr_otp);memset(s_wr_otp,0,sizeof(s_wr_otp));show_view(VIEW_WEREAD,true);}return;
     }
     if(s_wr_status.state==FOLIO_WR_SHELF || s_wr_status.state==FOLIO_WR_BOOK){
-        if(y>=1096){int footer=footer_hit(x,y);if(footer==0 || footer==2)weread_page(footer==0?-1:1);return;}
+        if(s_wr_account_open){
+            if(hit(done_rect(),x,y)){weread_back();return;}
+            if(hit(wr_account(0),x,y) && wr_can_relogin())s_wr_confirm=5;
+            else if(hit(wr_account(1),x,y))s_wr_confirm=3;
+            else return;
+            show_view(VIEW_WEREAD,false);return;
+        }
+        if(y>=1080){
+            int footer=footer_hit(x,y);
+            if(footer==0 || footer==2)weread_page(footer==0?-1:1);
+            else if(footer==1 && wr_pages()>1){s_wr_jump=true;s_wr_number=0;show_view(VIEW_WEREAD,false);}
+            return;
+        }
         for(size_t i=0;i<s_wr_status.item_count;++i)if(hit(wr_row((unsigned)i),x,y)){
             size_t index=s_wr_status.page*FOLIO_WR_PAGE_SIZE+i;
             if(s_wr_status.state==FOLIO_WR_SHELF){s_wr_book_index=index;folio_weread_command(FOLIO_WR_SELECT_BOOK,index,NULL);}
@@ -281,25 +629,32 @@ static void weread_tap(int x,int y) {
             return;
         }
         if(s_wr_status.state==FOLIO_WR_SHELF){
-            if(hit(wr_right(876),x,y)){
+            bool filter=wr_filtered();
+            if(hit(wr_menu(),x,y)){
+                if(filter)folio_weread_command(FOLIO_WR_SEARCH,0,"");
+                else {s_wr_account_open=true;show_view(VIEW_WEREAD,false);}
+            }else if(hit(wr_layout(),x,y)){
+                s_wr_list[filter?1:0]=!wr_list_view();show_view(VIEW_WEREAD,false);
+            }else if(hit((EpdRect){48,194,588,96},x,y)){
                 snprintf(s_wr_query,sizeof(s_wr_query),"%s",s_wr_status.query);
-                s_wr_search_keys=0;s_wr_searching=true;show_view(VIEW_WEREAD,false);
-            }else if(wr_can_relogin() && hit(wr_account(0),x,y)){s_wr_confirm=5;show_view(VIEW_WEREAD,false);}
-            else if(hit(wr_account(1),x,y)){s_wr_confirm=3;show_view(VIEW_WEREAD,false);}
-            else if(hit(wr_account(2),x,y))folio_weread_command(FOLIO_WR_REFRESH,0,NULL);
+                wr_search_begin();
+                if(!filter && hit(wr_search_target(true),x,y)){s_wr_scope=1;wr_ime_reset(true);}
+                s_wr_searching=true;show_view(VIEW_WEREAD,false);
+            }else if(hit(wr_more(),x,y)){
+                if(!filter)folio_weread_command(FOLIO_WR_REFRESH,0,NULL);
+                else if(s_wr_status.search_more)folio_weread_command(FOLIO_WR_SEARCH_MORE,0,NULL);
+            }
         }else {
             if(wr_can_repair() && hit(wr_repair_button(),x,y)){
                 if(folio_weread_command(FOLIO_WR_REPAIR_IMAGES,s_wr_status.page*FOLIO_WR_PAGE_SIZE,NULL))
                     show_view(VIEW_WEREAD,false);
             }else if(hit((EpdRect){48,984,188,96},x,y) && s_wr_status.can_read)weread_open(s_wr_status.local_path,UINT32_MAX);
             else if(hit((EpdRect){248,984,188,96},x,y) && s_wr_status.can_read)folio_weread_command(FOLIO_WR_CHECK_SYNC,0,NULL);
-            else if(hit((EpdRect){448,984,188,96},x,y) && folio_weread_command(FOLIO_WR_DOWNLOAD_ALL,0,NULL))show_view(VIEW_WEREAD,false);
+            else if(hit((EpdRect){s_wr_status.can_read?448:48,984,s_wr_status.can_read?188:588,96},x,y) && s_wr_status.count && folio_weread_command(FOLIO_WR_DOWNLOAD_ALL,0,NULL))show_view(VIEW_WEREAD,false);
         }return;
     }
     if(s_wr_status.state==FOLIO_WR_SYNC){
-        if(hit(wr_left(804),x,y) && s_wr_status.sync_local){s_wr_confirm=4;show_view(VIEW_WEREAD,false);}
-        else if(hit(wr_right(804),x,y) && s_wr_status.sync_cloud)folio_weread_command(FOLIO_WR_USE_CLOUD,0,NULL);
-        else if(hit(done_rect(),x,y))folio_weread_command(FOLIO_WR_CHECK_SYNC,0,NULL);
+        if(s_wr_aux)wr_aux_tap(x,y);else wr_sync_tap(x,y);
         return;
     }
     if(hit(done_rect(),x,y)){
@@ -325,21 +680,22 @@ static void refresh_weread(void) {
         if(s_wr_target==VIEW_WEREAD){enter_weread();return;}
         refresh_library();show_view(s_wr_target,true);return;
     }
-    folio_weread_status_t current;folio_weread_get_status(&current);
-    if(current.revision!=s_wr_status.revision){
+    folio_weread_get_status(&s_wr_sample);
+    if(s_wr_cover_retry || s_wr_sample.revision!=s_wr_status.revision){
+        if(wr_update_covers(&s_wr_sample))return;
         static int64_t last_draw;
         // Every chapter bumps the revision, and every redraw is a panel refresh
         // that costs more than the chapter itself. While a job runs, refresh the
         // progress a few times per second and always on a state change.
         const int64_t now=esp_timer_get_time();
-        if(current.busy&&s_wr_status.busy&&current.state==s_wr_status.state&&now-last_draw<1200000){
+        if(s_wr_sample.busy&&s_wr_status.busy&&s_wr_sample.state==s_wr_status.state&&now-last_draw<1200000){
             s_last_activity=now;return;
         }
         last_draw=now;
         int64_t last=s_last_activity;
         // A running job must never be interrupted by the idle lock: the export
         // stage keeps `completed` fixed while the worker is still busy.
-        bool progressed=current.busy || current.completed!=s_wr_status.completed;
+        bool progressed=s_wr_sample.busy || s_wr_sample.completed!=s_wr_status.completed;
         show_view(VIEW_WEREAD,false);s_last_activity=progressed?esp_timer_get_time():last;
     }
 }

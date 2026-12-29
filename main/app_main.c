@@ -38,6 +38,7 @@
 #include "net/folio_transfer.h"
 #include "net/folio_network.h"
 #include "net/folio_weread.h"
+#include "net/folio_wr_notes.h"
 #include "folio_text.h"
 #include "read_pico_board.h"
 #include "read_pico_init.h"
@@ -55,7 +56,7 @@ typedef enum {
     VIEW_JUMP, VIEW_SETTINGS, VIEW_FONTS, VIEW_SYSTEM, VIEW_ERROR, VIEW_OFF_CONFIRM,
     VIEW_BOOKMARK_DELETE, VIEW_HOME, VIEW_HOME_SETTINGS, VIEW_CATALOG,
     VIEW_DEVICE, VIEW_TRANSFER, VIEW_STORAGE, VIEW_FILES, VIEW_FILE_ACTION,
-    VIEW_DELETE_CONFIRM, VIEW_FORMAT_CONFIRM, VIEW_FORMAT_FINAL, VIEW_UPDATE, VIEW_WEREAD, VIEW_WIFI, VIEW_WIFI_EDIT, VIEW_TIME, VIEW_TIME_EDIT, VIEW_LOCK_PREVIEW, VIEW_WALLPAPERS
+    VIEW_DELETE_CONFIRM, VIEW_FORMAT_CONFIRM, VIEW_FORMAT_FINAL, VIEW_UPDATE, VIEW_WEREAD, VIEW_WIFI, VIEW_WIFI_EDIT, VIEW_TIME, VIEW_TIME_EDIT, VIEW_LOCK_PREVIEW, VIEW_WALLPAPERS, VIEW_WR_NOTES
 } view_t;
 static const char* TAG = "folio";
 static read_pico_handle_t s_hw;
@@ -67,6 +68,10 @@ static size_t *s_shelf_indexes, s_shelf_count, s_library_capacity;
 static bool s_library_incomplete;
 static char s_search[FOLIO_CATALOG_QUERY_CAP];
 static folio_catalog_options_t s_catalog_options;
+static bool s_selection_dirty;
+static folio_catalog_filter_t s_selected_filter;
+static folio_catalog_sort_t s_selected_sort;
+static char s_selected_query[FOLIO_CATALOG_QUERY_CAP];
 static folio_book_t* s_books;
 static folio_settings_t s_settings;
 static view_t s_view = VIEW_HOME, s_error_return = VIEW_HOME, s_settings_return = VIEW_SYSTEM;
@@ -77,6 +82,11 @@ static bool s_note_open;
 static char s_note_key[17], s_note_text[2048];
 static uint16_t s_note_line_start[512], s_note_line_count, s_note_page, s_note_pages;
 static bool note_open(const char* key);
+static void marks_open(void);
+static void marks_forget(void);
+static void marks_draw(void);
+static void draw_marks(void);
+static bool marks_selecting(void);
 static void note_tap(int x, int y);
 static char (*s_fonts)[256];
 static size_t s_book_count, s_font_count, s_shelf_page, s_list_page, s_pending_bookmark;
@@ -281,6 +291,8 @@ static void install_update(void);
 static void draw_update(void);
 static void enter_weread(void);
 static void enter_reader_sync(void);
+static void open_progress_sync(void);
+static void wr_clear_selection(void);
 static void draw_weread(void);
 static void enter_wifi(void);
 static void enter_wifi_from_weread(void);
@@ -303,7 +315,16 @@ static const char* card_problem(esp_err_t err, const read_pico_sd_info_t* info) 
     if(info->needs_format)return "已检测到 TF 卡，挂载失败。请检查卡上的 FAT32 文件系统。";
     return "TF 卡读取失败，请检查接触后重新扫描。";
 }
+// Book contents and shelf ordering have separate invalidation rules.
+static bool catalog_selection_changed(void) {
+    return s_selection_dirty || s_selected_filter != s_catalog_options.filter ||
+        s_selected_sort != s_catalog_options.sort || strcmp(s_selected_query, s_search);
+}
 static void catalog_select(void) {
+    s_selected_filter = s_catalog_options.filter;
+    s_selected_sort = s_catalog_options.sort;
+    snprintf(s_selected_query, sizeof(s_selected_query), "%s", s_search);
+    s_selection_dirty = false;
     s_catalog_options.search=s_search;
     if(s_catalog) s_shelf_count=folio_catalog_select(s_catalog,s_books,s_book_count,
         &s_catalog_options,s_shelf_indexes,s_library_capacity);
@@ -316,6 +337,7 @@ static void catalog_select(void) {
         s_shelf_count=s_book_count;
         for(size_t i=0;i<s_book_count;++i)s_shelf_indexes[i]=i;
         (void)folio_catalog_sync(s_catalog,s_books,s_book_count,folio_power_unix_time(),true);
+        s_selection_dirty = true;
     }
 }
 static bool catalog_save(void) {
@@ -328,8 +350,10 @@ static void activity_track(bool reading, bool interaction) {
     folio_activity_update(s_activity, esp_timer_get_time(), folio_power_unix_time(),
         s_settings.timezone_minutes, reading && s_reader != NULL && s_card_ready, interaction);
     uint64_t after=folio_activity_total_seconds(s_activity);
-    if(s_reader && s_current_book[0] && after>before)
+    if(s_reader && s_current_book[0] && after>before) {
         (void)folio_catalog_add_reading(s_catalog,s_current_book,after-before);
+        folio_weread_record_time(s_current_book,after-before);
+    }
 }
 static void activity_record_book(void) {
     if (s_reader && s_current_book[0]) {
@@ -385,7 +409,7 @@ static bool s_shake_configured;
 static folio_motion_detector_t s_shake_detector;
 
 static void refresh_shake(bool touching, int64_t now) {
-    if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending) {
+    if(!s_settings.shake_next || !s_reader || s_view!=VIEW_READING || s_suspend_pending || marks_selecting()) {
         if(sc7a20h_powered(s_hw.sensor) && (s_shake_configured || now>=s_next_shake_poll)) {
             if(sc7a20h_power_down(s_hw.sensor)!=ESP_OK)s_next_shake_poll=now+SHAKE_IO_RETRY_US;
         }
@@ -447,6 +471,7 @@ static bool save_reader(void) {
     return false;
 }
 static void close_reader(void) {
+    marks_forget();
     s_turn_input = (turn_input_t){0};
     folio_page_turn_release();
     if (s_card_detaching || read_pico_sd_media_lost()) {
@@ -468,7 +493,7 @@ static void show_root(view_t view) {
     int64_t t0 = esp_timer_get_time();
     close_reader();
     int64_t t1 = esp_timer_get_time();
-    if (view == VIEW_LIBRARY || view == VIEW_HOME) refresh_library_if_stale();
+    if (view == VIEW_LIBRARY || view == VIEW_HOME) refresh_library_if_stale(view);
     int64_t t2 = esp_timer_get_time();
     show_view(view, true);
     ESP_LOGD(TAG, "root close=%lld refresh=%lld draw=%lld ms", (long long)(t1 - t0) / 1000,
@@ -553,10 +578,13 @@ static void open_book(const folio_book_t* book, bool feedback) {
     uint32_t restored_position=0;
     bool restored=folio_weread_local_position(book->path,&restored_position) &&
                   folio_reader_seek_anchor(s_reader,restored_position);
-    if(s_catalog) (void)folio_catalog_touch(s_catalog,book->path,folio_power_unix_time());
+    if (s_catalog && folio_catalog_touch(s_catalog, book->path, folio_power_unix_time()) &&
+        (s_catalog_options.filter != FOLIO_CATALOG_ALL || s_catalog_options.sort == FOLIO_CATALOG_SORT_RECENT))
+        s_selection_dirty = true;
     snprintf(s_current_book, sizeof(s_current_book), "%s", book->path);
     s_reader_cover=folio_reader_page_number(s_reader)==1 && !(restored && restored_position);s_reader_notice=NULL;
     s_note_open=false;
+    marks_open();
     activity_record_book(); activity_flush();
     if (!folio_session_save(s_current_book)) {
         show_error("上次阅读的书籍未能保存，当前仍可阅读。请检查 TF 卡空间。", VIEW_READING); return;
@@ -678,9 +706,11 @@ static void load_card_to_view(bool remount, bool resume, view_t target, bool hot
         for(size_t i=folio_activity_recent_count(s_activity);i>0;--i) {
             const folio_recent_book_t* item=folio_activity_recent(s_activity,i-1);
             const folio_catalog_metadata_t* meta=folio_catalog_metadata(s_catalog,item->path);
-            if(meta && !meta->read)(void)folio_catalog_touch(s_catalog,item->path,0);
+            if (meta && !meta->read && folio_catalog_touch(s_catalog, item->path, 0))
+                s_selection_dirty = true;
         }
-        (void)catalog_save();catalog_select();
+        (void)catalog_save();
+        if (catalog_selection_changed()) catalog_select();
         snprintf(s_current_book, sizeof(s_current_book), "%s", recent ? recent->path : "");
         if (resume && s_settings.auto_resume && has_last) {
             folio_book_t downloaded;
@@ -731,6 +761,7 @@ static void refresh_card_probe(void) {
 static bool handle_card_lost(void) {
     s_card_detaching=true;
     s_card_ready=false;
+    marks_forget();wr_clear_selection();
     if(online_active()) {
         s_online_card_lost=true;
         atomic_fetch_and(&s_online_safety,~(unsigned)ONLINE_CARD);
@@ -820,7 +851,7 @@ static void advance_pages(bool next, unsigned count) {
 
 static void turn_pages(bool next, unsigned count) {
 #ifdef ESP_PLATFORM
-    bool capture = s_turn_sampler && s_hw.touch_ready && !s_note_open && !s_ignore_until_release;
+    bool capture = s_turn_sampler && s_hw.touch_ready && !s_note_open && !s_ignore_until_release && !marks_selecting();
     if (capture) {
         atomic_store(&s_turn_sampling, true);
         xTaskNotifyGive(s_turn_sampler);
@@ -833,7 +864,7 @@ static void turn_pages(bool next, unsigned count) {
         xSemaphoreTake(s_turn_stopped, portMAX_DELAY);
     }
 #endif
-    if (s_view != VIEW_READING || s_note_open) s_turn_input = (turn_input_t){0};
+    if (s_view != VIEW_READING || s_note_open || marks_selecting()) s_turn_input = (turn_input_t){0};
 }
 
 static void turn_page(bool next) { turn_pages(next, 1); }
@@ -971,6 +1002,7 @@ static void select_font(size_t index) {
         failure = FONT_SAVE_FAILED;
         if (folio_settings_save(&candidate)) {
             s_settings = candidate;
+            if (had_reader) marks_open();
             show_view(s_fonts_return, true); return;
         }
     }
@@ -983,6 +1015,7 @@ static void select_font(size_t index) {
     if (!restored_font && strcmp(previous_font, FOLIO_FONT_BUILTIN_PATH))
         (void)open_active_font(FOLIO_FONT_BUILTIN_PATH);
     bool restored_reader = !had_reader || reopen_font_reader(book, anchor, previous_cover);
+    if (had_reader && restored_reader) marks_open();
     if (!s_font) {
         show_error("字体切换未完成，原选择已保留。当前字体无法加载，请重试或重新启动。", s_fonts_return); return;
     }
@@ -1047,6 +1080,11 @@ static void suspend_device(bool shutdown) {
         show_error("阅读统计尚未保存，请检查 TF 卡后再锁屏或关机。当前记录仍保留在内存中。", s_view); return;
     }
     if(!catalog_save()) {show_error("书架记录尚未保存，请检查 TF 卡后再锁屏。",s_view);return;}
+    if(wake_view==VIEW_SYSTEM) {
+        wr_clear_selection();
+        s_wr_reader_path[0]=s_wr_open_path[0]=0;
+        s_wr_open_pending=false;
+    }
     activity_track(false,false);
     if (s_font == NULL) {
         epd_hl_set_all_white(&s_hw.hl);
@@ -1106,7 +1144,7 @@ static void tools_action(int row) {
             else show_view(VIEW_TOOLS, false);
             break;
         case 3: s_list_page = 0; show_view(VIEW_BOOKMARKS, true); break;
-        case 4: enter_reader_sync(); break;
+        case 4: open_progress_sync(); break;
         case 5: s_settings_tab = 0; s_settings_return = VIEW_TOOLS; show_view(VIEW_SETTINGS, true); break;
         case 6: enter_fonts(); break;
         case 7: show_library(); break;
@@ -1115,6 +1153,7 @@ static void tools_action(int row) {
 }
 #include "folio_manage.inc"
 #include "folio_weread_ui.inc"
+#include "folio_wr_notes_ui.inc"
 #include "folio_setup.inc"
 #include "folio_online_ui.inc"
 static void load_wallpapers(void) {
@@ -1181,6 +1220,7 @@ static void go_back(void) {
         (void)online_leave(s_download_face?VIEW_FONTS:VIEW_DEVICE);return;
     }
     if(setup_back())return;
+    if(s_view==VIEW_WR_NOTES){marks_back();return;}
     if(s_view==VIEW_WEREAD){weread_back();return;}
     if(manage_back())return;
     switch(s_view) {
@@ -1234,6 +1274,7 @@ static void handle_tap(int x,int y) {
     if(s_view==VIEW_ERROR) { if(hit(done_rect(),x,y))go_back(); return; }
     if(setup_tap(x,y))return;
     if(manage_tap(x,y))return;
+    if(s_view==VIEW_WR_NOTES){marks_tap(x,y);return;}
     if(s_view==VIEW_WEREAD){weread_tap(x,y);return;}
     if(s_view==VIEW_BOOKMARK_DELETE) {
         if(hit((EpdRect){48,984,588,96},x,y))go_back();
@@ -1308,6 +1349,7 @@ static void handle_tap(int x,int y) {
             if(row>=0 && i<s_shelf_count)open_book_absolute(s_shelf_indexes[i],true); }
     } else if(s_view==VIEW_READING) {
         if(s_note_open){note_tap(x,y);return;}
+        if(marks_reading_tap(x,y,false))return;
         const char* note=s_reader_cover?NULL:folio_reader_note_at(s_reader,x,y);
         if(note){
             if(!note_open(note)){
@@ -1325,6 +1367,7 @@ static void handle_tap(int x,int y) {
         turn_page(second_half == tap_next_second_half(s_settings.tap_layout));
     } else if(s_view==VIEW_TOOLS) {
         int top=width()>height()?202:480;
+        if(folio_reader_wr_native(s_reader) && hit(mark_menu_rect(),x,y)){marks_list(0);return;}
         if(y<top || hit((EpdRect){56,top+24,width()-316,116},x,y) || hit(tool_bottom(2),x,y)) {tools_action(0);return;}
         const int actions[]={1,3,2,4,5,6};
         for(unsigned i=0;i<6;++i)if(hit(tool_rect(i),x,y)){tools_action(actions[i]);return;}
@@ -1485,7 +1528,7 @@ static int queued_turn(turn_gesture_t g) {
 static bool consume_turn_input(int64_t now) {
     turn_input_t* in = &s_turn_input;
     if (!in->count && !in->pressed) return false;
-    if (s_view != VIEW_READING || !s_reader || s_note_open || s_ignore_until_release ||
+    if (s_view != VIEW_READING || !s_reader || s_note_open || marks_selecting() || s_ignore_until_release ||
         s_suspend_pending || s_card_detaching || read_pico_sd_media_lost()) {
         *in = (turn_input_t){0};
         return false;
@@ -1526,7 +1569,8 @@ static bool consume_turn_input(int64_t now) {
 static void handle_screen_press(int x,int y,bool held) {
     if(held && s_view==VIEW_READING &&
        hit((EpdRect){0,0,epd_height(),epd_width()},x,y)) {
-        show_view(VIEW_TOOLS,true);
+        int vx=x,vy=y;screen_to_view(&vx,&vy);
+        if(!marks_reading_tap(vx,vy,true))show_view(VIEW_TOOLS,true);
     } else handle_tap(x,y);
 }
 static void handle_key(int key,bool held) {
@@ -1536,6 +1580,15 @@ static void handle_key(int key,bool held) {
         return;
     }
     if(held && key==1){show_view(s_view,true);return;}
+    if(s_view==VIEW_WR_NOTES){
+        if(key==1)marks_back();
+        else if(s_marks && s_marks->mode==WR_LIST)marks_tap(key==0?96:588,1140);
+        else if(s_marks && (s_marks->mode==WR_DETAIL || s_marks->mode==WR_SELECTION))marks_tap(key==0?128:558,484);
+        return;
+    }
+    if(s_view==VIEW_READING && key==1 && marks_selecting()){
+        s_marks->selecting=false;show_view(VIEW_READING,false);return;
+    }
     if(s_view==VIEW_LOCK_PREVIEW){show_view(s_lock_preview_return,true);return;}
     if(s_view==VIEW_WALLPAPERS){
         if(key==1)go_back();
@@ -1711,6 +1764,10 @@ void app_main(void) {
                         screen_to_view(&ex,&ey);
                         int dx=ex-sx,dy=ey-sy;
                         if (first_key >= 0 && last_key == first_key) handle_key(first_key, now - press_time >= 600000);
+                        else if(first_key<0 && last_key<0 && s_view==VIEW_READING && now-press_time>=600000 &&
+                                (abs(dx)>=36 || abs(dy)>=36) && !marks_selecting() && marks_reading_tap(sx,sy,true)){
+                            if(marks_selecting())marks_reading_tap(ex,ey,false);
+                        }
                         else if (first_key < 0 && last_key < 0 && abs(dx) < 36 && abs(dy) < 36)
                             handle_screen_press(last_x,last_y,now-press_time>=600000);
                         else if (first_key < 0 && last_key < 0 && abs(dx) >= 100 && abs(dy) < 80) {

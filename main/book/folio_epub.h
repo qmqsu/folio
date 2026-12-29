@@ -19,6 +19,12 @@ typedef struct {
     uint64_t key;
 } folio_note_span_t;
 
+// Large images leave the existing "[图片] alt" text in place for saved offsets.
+typedef struct {
+    uint32_t start, end;
+    uint64_t key;
+} folio_picture_span_t;
+
 /* An image inside a link may also be a full illustration. Only replace it
  * with a note marker when the source identifies it as a note icon. */
 static inline bool folio_note_hint(const char* value, size_t size) {
@@ -41,6 +47,8 @@ typedef struct {
     folio_epub_chapter_t* chapters;
     size_t note_count;
     folio_note_span_t* notes;
+    size_t picture_count;
+    folio_picture_span_t* pictures;
 } folio_epub_t;
 
 /* Text-only EPUB 2/3 extraction. All offsets point into the generated UTF-8 file.
@@ -48,6 +56,18 @@ typedef struct {
  * extracted as a filesystem path. result must be freed with folio_epub_free(). */
 bool folio_epub_prepare(const char* path, folio_epub_t* result, char* error, size_t error_cap);
 void folio_epub_free(folio_epub_t* epub);
+// Embedded pictures may be far larger than a display buffer. The caller
+// owns either bytes or a rewindable source. Only paint after reading to EOF.
+#define FOLIO_ILLUSTRATION_LIMIT (32u * 1024u * 1024u)
+typedef struct folio_image_source {
+    size_t size;
+    uint8_t* bytes;
+    void* context;
+    bool (*read)(void*, uint8_t*, size_t);
+    bool (*rewind)(void*);
+    void (*close)(void*);
+} folio_image_source_t;
+bool folio_epub_image_source(const char* path, const char* key, folio_image_source_t* source);
 // Read a Folio-exported inline image from the EPUB. Caller frees the result.
 uint8_t* folio_epub_illustration(const char* path,const char* key,size_t* size);
 /* Footnote text for a 16-hex key from a resolved reference span. */

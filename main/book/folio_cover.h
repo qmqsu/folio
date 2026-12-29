@@ -12,7 +12,7 @@
  * invalidate a cache entry. Call clear after card reload/rescan and at shutdown. */
 bool folio_cover_draw(const char* book_path, uint8_t* framebuffer, EpdRect rect);
 typedef enum { FOLIO_COVER_UNCHECKED, FOLIO_COVER_ABSENT, FOLIO_COVER_DRAWN } folio_cover_result_t;
-// Only reuse entries validated during this shelf visit. Never touches the card.
+// Reuse entries validated since the latest library scan. No card access.
 void folio_cover_begin_shelf(void);
 folio_cover_result_t folio_cover_draw_cached(const char* path, uint8_t* framebuffer, EpdRect rect);
 bool folio_cover_prepare(const char* path);
@@ -29,6 +29,8 @@ bool folio_cover_draw_image(const char* path, uint8_t* framebuffer, EpdRect rect
 bool folio_cover_draw_bytes(const uint8_t* bytes,size_t size,uint8_t* framebuffer,EpdRect rect);
 bool folio_cover_draw_bytes_fit(const uint8_t* bytes,size_t size,uint8_t* framebuffer,EpdRect rect);
 bool folio_cover_draw_image_fit(const char* path,uint8_t* framebuffer,EpdRect rect);
+// Fit a local EPUB/MOBI picture without loading oversized members into RAM.
+bool folio_cover_draw_illustration(const char* book, const char* key, uint8_t* framebuffer, EpdRect rect);
 /* Compatibility only: original <=2 MiB/2 MP JPEG path, no expanded limits.
  * Returns an owned gray8 aspect-fit image; caller frees it with free().
  * This whole-file/stb path is NOT covered by the streaming wallpaper budget.

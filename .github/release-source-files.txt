@@ -40,6 +40,8 @@
 .github/release-notes/1.2.1.ota.md
 .github/release-notes/1.2.2.md
 .github/release-notes/1.2.2.ota.md
+.github/release-notes/1.3.2.md
+.github/release-notes/1.3.2.ota.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release
@@ -335,6 +337,8 @@ main/folio_debug_protocol.h
 main/folio_gfx.c
 main/folio_gfx.h
 main/folio_home.inc
+main/folio_ime.c
+main/folio_ime.h
 main/folio_manage.inc
 main/folio_manage_ui.inc
 main/folio_motion.c
@@ -361,6 +365,9 @@ main/folio_update.c
 main/folio_update.h
 main/folio_wallpaper_limits.h
 main/folio_weread_ui.inc
+main/folio_wr_notes_ui.inc
+main/folio_wr_search_ui.inc
+main/folio_wr_sync_ui.inc
 main/net/folio_network.h
 main/net/folio_transfer.c
 main/net/folio_transfer.h
@@ -372,9 +379,17 @@ main/net/folio_upload.c
 main/net/folio_upload.h
 main/net/folio_weread.cpp
 main/net/folio_weread.h
+main/net/folio_weread_duration.c
+main/net/folio_weread_duration.h
 main/net/folio_weread_images.inc
 main/net/folio_weread_bookmark.c
 main/net/folio_weread_bookmark.h
+main/net/folio_wr_note_sync.inc
+main/net/folio_wr_notes.c
+main/net/folio_wr_notes.h
+main/net/folio_wr_notes_map.h
+main/net/folio_wr_notes_map.inc
+main/net/folio_wr_search.inc
 main/net/weread/LICENSE.CrossMux
 main/net/weread/LICENSE.wxBook
 main/net/weread/NOTICE.sources.txt
@@ -385,6 +400,9 @@ main/net/weread/folio_weread_crypto.h
 main/net/weread/folio_weread_session.cc
 main/net/weread/folio_weread_session.h
 main/net/weread/folio_weread_transport.cc
+main/net/weread/folio_wr_note_client.inc
+main/net/weread/folio_wr_search_client.inc
+main/net/weread/folio_wr_search_types.h
 main/net/weread/vendor/cjson/LICENSE
 main/net/weread/vendor/cjson/SOURCE.txt
 main/net/weread/vendor/cjson/cJSON.c
@@ -535,6 +553,8 @@ tools/tests/run_upload_tests.sh
 tools/tests/run_wallpaper_tests.sh
 tools/tests/run_weread_cache_tests.sh
 tools/tests/run_weread_time_tests.sh
+tools/tests/run_wr_notes_tests.sh
+tools/tests/run_wr_search_tests.sh
 tools/tests/settings_stubs/nvs.h
 tools/tests/settings_stubs/nvs_flash.h
 tools/tests/stb_alloc_test.c
@@ -594,6 +614,8 @@ tools/tests/test_weread_cache.c
 tools/tests/test_weread_client.py
 tools/tests/test_weread_service.py
 tools/tests/test_weread_time.c
+tools/tests/test_wr_notes.c
+tools/tests/test_wr_search.cc
 tools/tests/transfer_stubs/bootloader_random.h
 tools/tests/transfer_stubs/esp_event.h
 tools/tests/transfer_stubs/esp_http_server.h

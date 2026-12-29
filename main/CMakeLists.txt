@@ -1,6 +1,9 @@
 idf_component_register(
     SRCS
         "app_main.c"
+        "folio_ime.c"
+        "net/folio_weread_duration.c"
+        "net/folio_wr_notes.c"
         "folio_gfx.c"
         "folio_motion.c"
         "folio_page_turn.c"

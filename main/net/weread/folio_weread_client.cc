@@ -1,6 +1,8 @@
 // Protocol portions adapted from danleegle/wxBook, MIT (LICENSE.wxBook).
-// Position reporting is followed by one independent readback.
+// Never replay a write. Only a stale time counter permits a second readback.
 #include "folio_weread_client.h"
+#include "../folio_weread_duration.h"
+#include "folio_wr_search_types.h"
 #include "../../folio_clock.h"
 #include "folio_weread_crypto.h"
 #include "vendor/cjson/cJSON.h"
@@ -16,8 +18,12 @@
 #include <new>
 #include <stdexcept>
 #include <string_view>
-#ifndef FOLIO_WEREAD_HOST_TEST
+#ifdef FOLIO_WEREAD_HOST_TEST
+#include <thread>
+#else
 #include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #endif
 
 namespace folio::weread {
@@ -92,6 +98,24 @@ bool safe_token(std::string_view s, size_t cap) {
 struct JsonDeleter { void operator()(cJSON* p) const { cJSON_Delete(p); } };
 using Json = std::unique_ptr<cJSON, JsonDeleter>;
 cJSON* field(cJSON* j, const char* k) { return cJSON_GetObjectItemCaseSensitive(j, k); }
+// Normalize both book lists identically. This only preserves a hint; the
+// separate image client enforces the CDN allowlist and sends no credentials.
+std::string cover_hint(cJSON* book, size_t max_input) {
+    const char* raw = cJSON_GetStringValue(field(book, "cover"));
+    if (!raw || strnlen(raw, max_input + 1) > max_input) return {};
+    std::string_view value(raw);
+    if (value.rfind("https://", 0) == 0) value.remove_prefix(8);
+    else if (value.rfind("http://", 0) == 0) value.remove_prefix(7);
+    else if (value.rfind("//", 0) == 0) value.remove_prefix(2);
+    else return {};
+    auto host = value.substr(0, value.find('/'));
+    if (host.empty() || host.size() > 253 || host.find_first_of("@:#?") != std::string_view::npos)
+        return {};
+    for (unsigned char c : value) if (c <= 32 || c == 127 || c == '\\') return {};
+    std::string url("https://");
+    url.append(value.data(), value.size());
+    return url;
+}
 bool json_shape(const std::string& s) {
     unsigned depth = 0; bool quote = false, escape = false;
     for (unsigned char c : s) {
@@ -205,7 +229,7 @@ std::string params_json(const Params& params) {
     std::string s = "{";
     for (const auto& p : params) {
         if (s.size() > 1) s += ',';
-        const bool numeric = p.first == "ct" || p.first == "sc" || p.first == "st" || p.first == "r" ||
+        const bool numeric = p.first == "rt" || p.first == "ct" || p.first == "sc" || p.first == "st" || p.first == "r" ||
             p.first == "ci" || p.first == "co" || p.first == "pr" || p.first == "ts" || p.first == "rn";
         s += "\"" + p.first + "\":";
         s += numeric ? p.second : "\"" + escape(p.second) + "\"";
@@ -250,6 +274,14 @@ bool Progress::SamePosition(const Progress& other) const noexcept {
         update_time == other.update_time && (!sync_key || !other.sync_key || sync_key == other.sync_key);
 }
 
+bool Progress::SameTimeContext(const Progress& other) const noexcept {
+    return !empty_web_record && !other.empty_web_record && !book_id.empty() && book_id == other.book_id &&
+        !chapter_uid.empty() && chapter_uid == other.chapter_uid &&
+        has_offset && other.has_offset && chapter_offset == other.chapter_offset &&
+        has_percent && other.has_percent && percent == other.percent &&
+        has_reading_time && other.has_reading_time && time_from_record == other.time_from_record;
+}
+
 Session::~Session(){wipe(this,sizeof(*this));}
 bool Session::Valid() const noexcept {
     auto valid=[](const char* p,size_t cap,bool id){
@@ -282,7 +314,7 @@ Client::Client(Transport t, void* ctx, bool (*save_rotation)(const Session&)) no
 Client::~Client() { Logout(); }
 bool Client::LoggedIn() const noexcept { return !qr_pending_ && auth_.vid[0] && (auth_.skey[0] || auth_.gid[0]); }
 void Client::Disconnect() noexcept {
-    wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
+    wipe(reader_page_); wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
     if (transport_ == EspTransport) EspTransportDisconnect();
 }
 void Client::Logout() noexcept { Disconnect(); wipe(&auth_, sizeof(auth_)); rotation_pending_ = false; qr_pending_ = false; }
@@ -492,12 +524,7 @@ private:
             if (!safe_id(book.id)) return false;
             book.title = display_text(node.get(), "title");
             book.author = display_text(node.get(), "author");
-            cJSON* url = field(node.get(), "cover");
-            if (cJSON_IsString(url) && strnlen(url->valuestring, 2049) <= 2048) book.cover = url->valuestring;
-            if (book.cover.rfind("http://", 0) == 0) book.cover.replace(0, 7, "https://");
-            else if (book.cover.rfind("//", 0) == 0) book.cover = "https:" + book.cover;
-            if (book.cover.rfind("https://", 0) != 0 || book.cover.find_first_of("\r\n") != std::string::npos)
-                book.cover.clear();
+            book.cover = cover_hint(node.get(), 2048);
             rows.push_back({book.id, 0, static_cast<uint16_t>(rows.size())});
             if (!sink.append(book)) { error = ErrorCode::Storage; return false; }
         } else if (field_name == "bookProgress") {
@@ -633,6 +660,10 @@ bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Err
         Chapter c; c.uid = string(item, "chapterUid", 63); c.title = string(item, "title", 512);
         if (!safe_id(c.uid) || !number(field(item, "chapterIdx"), &c.index)) return fail(e, ErrorCode::Malformed, "章节编号无效");
         c.has_word_count = number(field(item, "wordCount"), &c.word_count);
+        if(!number(field(book,"bookVersion"),&c.book_version) &&
+           !number(field(field(book,"book"),"bookVersion"),&c.book_version) &&
+           !number(field(field(book,"book"),"version"),&c.book_version))
+            number(field(item,"bookVersion"),&c.book_version);
         const char* tar=cJSON_GetStringValue(field(item,"tar"));
         if (tar && strnlen(tar, 1024) < 1024) {
             std::string url = tar;
@@ -646,20 +677,27 @@ bool Client::FetchChapters(const std::string& id, std::vector<Chapter>* out, Err
     }
     *out = std::move(result); return true;
 } WR_CATCH_BOOL(e) }
+// A cached TF book may be opened without a live reader page.
+bool Client::EnsureNoteReader(const std::string& id, const std::string& chapter, Error* e) noexcept { try {
+    clear(e);
+    if (!Ready(id, e)) return false;
+    std::string page;
+    return ReaderTokens(id, chapter, &page, e);
+} WR_CATCH_BOOL(e) }
 bool Client::ReaderTokens(const std::string& id, const std::string& chapter, std::string* referer, Error* e, uint32_t budget_ms) {
     if (!safe_id(chapter)) return fail(e, ErrorCode::InvalidArgument, "章节编号无效");
     *referer = std::string(kHost) + "/web/reader/" + crypto::EncodeId(id) + "k" + crypto::EncodeId(chapter);
     const auto now = static_cast<uint32_t>(std::time(nullptr));
     if (token_book_ == id && !psvts_.empty() && token_acquired_at_ &&
         now >= token_acquired_at_ && now - token_acquired_at_ < 300) return true;
-    wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
+    wipe(reader_page_); wipe(token_book_); wipe(psvts_); wipe(pclts_); wipe(reader_token_); token_acquired_at_ = 0;
     RequestBudget budget(std::min<uint32_t>(budget_ms,60000));
     auto r = Request("GET", referer->substr(sizeof(kHost) - 1), {}, *referer, e, true,budget.remaining());
     if (!response_ok(r, e)) return false;
     if (!ExtractReaderField(r.body, "psvts", &psvts_)) return fail(e, ErrorCode::Permission, "阅读令牌缺失，请检查登录和书籍授权");
     ExtractReaderField(r.body, "pclts", &pclts_);
     ExtractReaderField(r.body, "token", &reader_token_);
-    token_book_ = id; token_acquired_at_ = static_cast<uint32_t>(std::time(nullptr)); return true;
+    reader_page_=*referer; token_book_ = id; token_acquired_at_ = static_cast<uint32_t>(std::time(nullptr)); return true;
 }
 namespace {
 bool valid_utf8(const std::string& s) {
@@ -739,16 +777,51 @@ bool Client::FetchProgress(const std::string& id, Progress* out, Error* e) noexc
     if (field(j.get(), "bookId") && string(j.get(), "bookId", 63) != id)
         return fail(e, ErrorCode::Malformed, "云端返回的书籍不匹配");
     const bool root_matches = string(j.get(), "bookId", 63) == id;
-    if (progress(j.get(), id, out)) return true;
+    // A book total may be separate from the position. Never attach a counter
+    // without an explicit matching book ID on that object or one of its parents.
+    bool partial = false, ambiguous = false;
+    auto take = [&](cJSON* item, bool parent_matches) {
+        if (!cJSON_IsObject(item)) return;
+        const bool matches = string(item, "bookId", 63) == id;
+        if (field(item, "bookId") && !matches) return;
+        if (!out->has_offset) {
+            Progress precise;
+            if (progress(item, id, &precise)) {
+                precise.reading_seconds = out->reading_seconds;
+                precise.has_reading_time = out->has_reading_time;
+                precise.time_from_record = out->time_from_record;
+                *out = std::move(precise);
+            }
+        }
+        if (!matches && !parent_matches) return;
+        partial |= field(item, "chapterUid") || field(item, "chapterOffset") || cJSON_IsNumber(field(item, "progress"));
+        uint32_t total;
+        const bool record = !field(item, "readingTime");
+        if (!number(field(item, record ? "recordReadingTime" : "readingTime"), &total)) return;
+        // Prefer readingTime over recordReadingTime. A conflicting duplicate
+        // of the selected source makes the total unsafe for verification.
+        if (out->has_reading_time && !out->time_from_record && record) return;
+        if (out->has_reading_time && out->time_from_record == record) {
+            ambiguous |= out->reading_seconds != total;
+            return;
+        }
+        ambiguous = false;
+        out->reading_seconds = total;
+        out->time_from_record = record;
+        out->has_reading_time = true;
+    };
+    take(j.get(), false);
     for (const char* name : {"book", "progress", "bookProgress", "data"}) {
         cJSON* obj = field(j.get(), name);
         if (cJSON_IsObject(obj) && field(obj, "bookId") && string(obj, "bookId", 63) != id) continue;
-        if (progress(obj, id, out)) return true;
+        take(obj, root_matches);
         if (cJSON_IsArray(obj)) { cJSON* item; cJSON_ArrayForEach(item, obj) {
-            if (string(item, "bookId", 63) == id && progress(item, id, out)) return true;
+            if (string(item, "bookId", 63) == id) take(item, true);
         } }
-        if (cJSON_IsObject(obj) && progress(field(obj, "book"), id, out)) return true;
+        if (cJSON_IsObject(obj)) take(field(obj, "book"), root_matches || string(obj, "bookId", 63) == id);
     }
+    if (ambiguous) out->has_reading_time = false;
+    if (out->has_offset) return true;
     // The Web service uses this exact shape for a book without a position.
     cJSON* book = field(j.get(), "book");
     uint32_t marker;
@@ -760,10 +833,15 @@ bool Client::FetchProgress(const std::string& id, Progress* out, Error* e) noexc
         out->empty_web_record = true;
         return true;
     }
+    if (out->has_reading_time && !partial) {
+        out->book_id = id;
+        return true; // Time only. Neither direction may change the position.
+    }
+    *out = {};
     return fail(e, ErrorCode::Malformed, "云端没有可精确定位的阅读位置");
 } WR_CATCH_BOOL(e) }
 Submission Client::SendPosition(const std::string& id, const Chapter& chapter, uint32_t offset,
-                                int percent, Error* e) {
+                                int percent, Error* e, uint32_t seconds) {
     bool possible = false;
     try {
         if (!Ready(id, e) || !clock_ready(e)) return Submission::Rejected;
@@ -775,6 +853,7 @@ Submission Client::SendPosition(const std::string& id, const Chapter& chapter, u
         Params params = {{"appId", app_id()}, {"b", crypto::EncodeId(id)}, {"c", crypto::EncodeId(chapter.uid)},
             {"ci", std::to_string(chapter.index)}, {"co", std::to_string(offset)}, {"sm", ""},
             {"pr", std::to_string(percent)}, {"ct", std::to_string(now)}, {"ps", psvts_}};
+        if (seconds) params.emplace_back("rt", std::to_string(seconds));
         params.emplace_back("pc",pclts_.empty() || pclts_=="0"?crypto::EncodeId(std::to_string(now)):pclts_);
         params.emplace_back("ts", std::to_string(ts));
         params.emplace_back("rn", std::to_string(rn));
@@ -788,8 +867,11 @@ Submission Client::SendPosition(const std::string& id, const Chapter& chapter, u
         const AckFlag succ = ack_flag(field(j.get(), "succ"));
         const AckFlag succeed = ack_flag(field(j.get(), "succeed"));
         if (!response_ok(r, e)) {
-            if (!r.sent || (r.status >= 400 && r.status < 500)) return Submission::Rejected;
-            fail(e, ErrorCode::Uncertain, "位置提交结果未知，请重新核对", r.status); return Submission::Unknown;
+            // A gateway timeout can arrive after the body reached the upstream.
+            if (!r.sent || (r.status >= 400 && r.status < 500 && (!seconds || r.status != 408)))
+                return Submission::Rejected;
+            fail(e, ErrorCode::Uncertain, seconds ? "时长提交结果未知，请勿重发" : "位置提交结果未知，请重新核对", r.status);
+            return Submission::Unknown;
         }
         if (!j) { fail(e, ErrorCode::Uncertain, "未收到明确确认，提交结果未知"); return Submission::Unknown; }
         if (!server_ok(j.get(), e)) return Submission::Rejected;
@@ -798,7 +880,7 @@ Submission Client::SendPosition(const std::string& id, const Chapter& chapter, u
         const bool malformed = succ == AckFlag::Invalid || succeed == AckFlag::Invalid;
         uint32_t key = 0;
         number(field(j.get(), "synckey"), &key);
-        if (!malformed && !rejected && (accepted || key)) {
+        if (!malformed && !rejected && (accepted || (!seconds && key))) {
             return Submission::Confirmed;
         }
         if (!malformed && rejected && !accepted) { fail(e, ErrorCode::Permission, "服务端未接受此次提交"); return Submission::Rejected; }
@@ -838,4 +920,51 @@ Submission Client::WritePosition(const std::string& id, const Chapter& c, uint32
     catch (...) { fail(e, started ? ErrorCode::Uncertain : ErrorCode::Malformed, "位置同步未完成"); }
     return started ? Submission::Unknown : Submission::Rejected;
 }
+Submission Client::SubmitReadingTime(const std::string& id, const Chapter& chapter, const Progress& expected,
+                                     uint32_t seconds, Progress* readback, Error* e, bool* acknowledged) noexcept {
+    if (acknowledged) *acknowledged = false;
+    clear(e);
+    if (!readback || readback == &expected || !seconds || seconds > FOLIO_WR_TIME_CHUNK ||
+        expected.book_id != id || expected.chapter_uid != chapter.uid || !expected.has_offset ||
+        !expected.has_percent || !expected.has_reading_time || expected.reading_seconds > UINT32_MAX - seconds) {
+        fail(e, ErrorCode::InvalidArgument, "本书云端时长或进度不完整，未提交");
+        return Submission::Rejected;
+    }
+    *readback = {};
+    Progress before;
+    if (!FetchProgress(id, &before, e)) return Submission::Rejected;
+    if (!before.SamePosition(expected) || !before.SameTimeContext(expected) ||
+        before.reading_seconds != expected.reading_seconds) {
+        fail(e, ErrorCode::Conflict, "云端进度或时长已变化，请重新核对");
+        return Submission::Rejected;
+    }
+    // The historical endpoint also carries a position. Preserve the exact cloud
+    // location and percentage. A lost reply must never trigger another POST.
+    const Submission result = SendPosition(id, chapter, before.chapter_offset, before.percent, e, seconds);
+    if (result != Submission::Confirmed) return result;
+    if (acknowledged) *acknowledged = true;
+    if (!FetchProgress(id, readback, e)) return Submission::Unknown;
+    if (readback->SameTimeContext(before) && readback->reading_seconds == before.reading_seconds) {
+        // Yield the WeRead worker between cancellation checks.
+        for (int tick = 0; tick < 22; ++tick) {
+            if (cancelled_()) {
+                fail(e, ErrorCode::Cancelled, "已取消核对，请勿重发");
+                return Submission::Unknown;
+            }
+#ifdef FOLIO_WEREAD_HOST_TEST
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+#else
+            vTaskDelay(pdMS_TO_TICKS(50));
+#endif
+        }
+        if (!FetchProgress(id, readback, e)) return Submission::Unknown;
+    }
+    if (!readback->SameTimeContext(before) || readback->reading_seconds != before.reading_seconds + seconds) {
+        fail(e, ErrorCode::Uncertain, "本次时长未能核实，请勿重复提交");
+        return Submission::Unknown;
+    }
+    return Submission::Confirmed;
+}
+#include "folio_wr_search_client.inc"
+#include "folio_wr_note_client.inc"
 } // namespace folio::weread

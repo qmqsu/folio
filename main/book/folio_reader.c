@@ -47,10 +47,10 @@
 #define BOTTOM_MARGIN 64
 #define PROGRESS_MAGIC 0x324F4C46u
 #define INSPECT_MAGIC 0x31534E49u
-#define LAYOUT_MAGIC 0x3659414Cu
+#define LAYOUT_MAGIC 0x3759414Cu
 
 typedef struct {
-    uint32_t codepoint;
+    uint32_t codepoint, start, end;
     int16_t x, baseline;
     union { uint64_t note_key, image_key; }; // 0x1e placements carry an inline picture.
 } glyph_placement_t;
@@ -89,7 +89,7 @@ struct folio_reader {
     FILE* file;
     folio_font_t* font;
     folio_epub_t epub;
-    uint64_t wr_note_source;
+    uint64_t wr_note_source, wr_revision;
     folio_pdf_scan_t scan;
     bool is_pdf, is_epub, is_weread, is_mobi, ready, dirty;
     char title[FOLIO_BOOK_TITLE_CAP], path[FOLIO_BOOK_PATH_CAP];
@@ -424,6 +424,10 @@ static size_t chapter_at(const folio_epub_t* epub, uint32_t offset) {
     size_t end = chapter_lower_bound(epub, offset + 1); // Text sizes are capped at INT32_MAX.
     return end ? end - 1 : SIZE_MAX;
 }
+static bool title_space(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == 0xa0 || cp == 0x3000 ||
+           (cp >= 0x2000 && cp <= 0x200b) || cp == 0x202f || cp == 0x2060 || cp == 0xfeff;
+}
 // A short, complete title line. A sentence mentioning a chapter stays body text.
 static bool heading_line(text_cursor_t* cursor) {
     const text_token_t* first=cursor_peek(cursor,0);
@@ -431,7 +435,7 @@ static bool heading_line(text_cursor_t* cursor) {
     const folio_epub_t* epub = &cursor->reader->epub;
     size_t near = chapter_lower_bound(epub, cursor->offset > 128 ? cursor->offset - 128 : 0);
     // Most paragraphs cannot be chapter labels. Avoid reading a full line ahead.
-    if(first->cp!=0x7b2c && first->cp!='C' && first->cp!='c' && first->cp!=' ' && first->cp!=0x3000){
+    if(first->cp!=0x7b2c && first->cp!='C' && first->cp!='c' && !title_space(first->cp)){
         if (near == epub->chapter_count || epub->chapters[near].offset > cursor->offset) return false;
     }
     uint32_t chars[48]; size_t n=0;
@@ -440,11 +444,11 @@ static bool heading_line(text_cursor_t* cursor) {
         if(!t || t->cp=='\n')break;
         uint32_t c=t->cp;
         if(c==0x3002 || c==0xff0c || c==0xff1b || c==0x1e)return false;
-        if(!n && (c==' ' || c==0x3000 || c=='\t'))continue;
+        if(!n && title_space(c))continue;
         chars[n++]=c;
         if(i==47)return false;
     }
-    while(n && (chars[n-1]==' ' || chars[n-1]==0x3000))--n;
+    while(n && title_space(chars[n-1]))--n;
     if(!n)return false;
     if(chars[0]==0x7b2c){ // 第 + ordinal + 章 / 节 / 回 / 卷 / 部
         for(size_t i=1;i<n && i<14;++i){
@@ -473,15 +477,11 @@ static bool heading_line(text_cursor_t* cursor) {
     }
     return false;
 }
-// Compare complete heading lines, ignoring layout spaces and invisible separators.
-// Never discard prose on a substring match, or scan into the next chapter.
-static bool title_space(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == 0xa0 || cp == 0x3000 ||
-           (cp >= 0x2000 && cp <= 0x200b) || cp == 0x202f || cp == 0x2060 || cp == 0xfeff;
-}
 static int chapter_heading(folio_reader_t* reader, const char* title, int width, uint8_t* frame);
 static bool chapter_label(const char* title, char* label, size_t label_cap, const char** rest);
 
+// Compare complete heading lines, ignoring layout spaces and invisible separators.
+// Never discard prose on a substring match, or scan into the next chapter.
 static unsigned matching_heading(text_cursor_t* cursor, uint32_t end, const char* title, unsigned i) {
     bool any = false;
     while (*title) {
@@ -521,10 +521,21 @@ static bool heading_follows(text_cursor_t* cursor, uint32_t end, const char* tit
     }
     return false;
 }
+// With automatic indentation off, preserve leading spaces before prose, including
+// the first paragraph after a chapter title. Ignore formatting around block markers.
+static bool preserve_source_indent(text_cursor_t* cursor, uint32_t end) {
+    if (!cursor->reader->options.disable_indent) return false;
+    for (unsigned i = 1; i < sizeof(cursor->lookahead) / sizeof(cursor->lookahead[0]); ++i) {
+        const text_token_t* next = cursor_peek(cursor, i);
+        if (!next || next->start >= end || next->cp < 32) return false;
+        if (!title_space(next->cp)) return !heading_line(cursor);
+    }
+    return true;
+}
 static void skip_opening_spaces(text_cursor_t* cursor, uint32_t end) {
     while (cursor->offset < end) {
         const text_token_t* t = cursor_peek(cursor, 0);
-        if (!t || (t->cp != '\n' && !title_space(t->cp))) break;
+        if (!t || (t->cp != '\n' && (!title_space(t->cp) || preserve_source_indent(cursor, end)))) break;
         cursor_consume(cursor);
     }
 }
@@ -546,6 +557,20 @@ static unsigned title_ornament(text_cursor_t* cursor, uint32_t limit, unsigned i
         if (!symbol || t->cp != symbol || ++squares > 3) return 0;
     }
 }
+// Only exact indexed spans can replace text. A literal "[图片]" in prose stays text.
+static const folio_picture_span_t* indexed_picture(const folio_epub_t* epub, const text_token_t* first) {
+    if (!first || first->cp != '[' || !epub->picture_count) return NULL;
+    size_t lo = 0, hi = epub->picture_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const folio_picture_span_t* span = &epub->pictures[mid];
+        if (span->start == first->start) return span;
+        if (span->start < first->start) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
 static void chapter_opening(folio_reader_t* reader, page_layout_t* page, uint32_t end,
                             size_t note_index, int width, int max_extra, int* baseline, text_cursor_t* cursor) {
     size_t index = chapter_lower_bound(&reader->epub, cursor->offset);
@@ -569,7 +594,7 @@ static void chapter_opening(folio_reader_t* reader, page_layout_t* page, uint32_
         }
     }
     const text_token_t* first = cursor_peek(cursor, 0);
-    if (!first || first->cp == 0x1e || first->cp == 0x1f) return;
+    if (!first || first->cp == 0x1e || first->cp == 0x1f || indexed_picture(&reader->epub, first)) return;
     char label[64];
     const char* rest = title;
     bool numbered = chapter_label(title, label, sizeof(label), &rest);
@@ -814,7 +839,13 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
     int bottom = height - (reader->options.hide_footer ? 24 : BOTTOM_MARGIN);
     int font_height = folio_font_line_height(reader->font);
     int line_height = font_height + (reader->options.underline && reader->options.line_gap<6 ? 6 : reader->options.line_gap);
-    int ascent = folio_font_ascent(reader->font), indent = reader->options.disable_indent ? 0 : folio_font_pixel_height(reader->font) * 2;
+    int ascent = folio_font_ascent(reader->font);
+    // Use the actual CJK advance, which can differ from the font's line height.
+    int indent = 0;
+    if (!reader->options.disable_indent) {
+        int em = folio_font_advance(reader->font, 0x4e00, 0);
+        indent = 2 * (em > 0 && em <= (right - left) / 2 ? em : folio_font_pixel_height(reader->font));
+    }
     int baseline = TOP_MARGIN + ascent;
     if (line_height <= 0 || font_height <= 0 || right - left < indent + folio_font_pixel_height(reader->font) * 2 ||
         baseline + font_height - ascent > bottom) return false;
@@ -883,18 +914,32 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
             }
         }
         if ((marker && !image_note) || icon_tokens) cp = 0x6ce8; // 注
-        if(reader->is_weread && (cp==' '||cp==0xa0||cp==0x3000) && page->placement_count==line_first){cursor_consume(&cursor);continue;}
+        // Consume only the original paragraph padding. The decoded cursor still
+        // counts every source byte for bookmarks, selections and progress.
+        if (paragraph_start && title_space(cp) && !preserve_source_indent(&cursor, chapter_end)) {
+            cursor_consume(&cursor);
+            if (++work % 64 == 0) reader_yield();
+            continue;
+        }
         bool inline_picture = false;
         uint64_t picture_key = 0;
-        if (cp == 0x1e && reader->is_epub) {
+        const folio_picture_span_t* span = !note && cp == '[' ? indexed_picture(&reader->epub, token) : NULL;
+        if ((cp == 0x1e || span) && reader->is_epub) {
             reader_picture_t pic = {0};
-            if (!inspect_picture(reader, &cursor, chapter_end, &pic)) return false;
+            if (span) snprintf(pic.key, sizeof(pic.key), "%016llx", (unsigned long long)span->key);
+            else if (!inspect_picture(reader, &cursor, chapter_end, &pic)) return false;
             if (pic.inline_glyph && !image_note) {
                 inline_picture = true;
                 picture_key = strtoull(pic.key, NULL, 16);
             } else {
                 if ((!pic.transparent || image_note) && (page->placement_count || page->title_index || page->image_key[0])) break;
-                for (unsigned i = 0; i < 17; ++i) cursor_consume(&cursor);
+                if (span) {
+                    while (cursor.offset < span->end) {
+                        const text_token_t* next = cursor_peek(&cursor, 0);
+                        if (!next || next->end > span->end || next->end > chapter_end) return false;
+                        cursor_consume(&cursor);
+                    }
+                } else for (unsigned i = 0; i < 17; ++i) cursor_consume(&cursor);
                 if (pic.transparent && !image_note) continue;
                 while (cursor.offset < chapter_end) {
                     const text_token_t* next = cursor_peek(&cursor, 0);
@@ -1001,6 +1046,10 @@ static bool build_page(folio_reader_t* reader, uint32_t offset, bool paragraph_s
                 const text_token_t* next = cursor_peek(&cursor, 0);
                 if (next && next->cp == '\n') cursor_consume(&cursor);
             }
+        }
+        if (!inline_picture && !note) {
+            placement->start=before;
+            placement->end=cursor.offset;
         }
         x += advance; previous = inline_picture ? 0 : cp; paragraph_start = false;
     }
@@ -1141,6 +1190,9 @@ static void capture_layout_key(folio_reader_t* reader) {
     if (!reader->is_weread && reader->epub.note_count)
         key = hash_update(key, (const uint8_t*)reader->epub.notes,
                           reader->epub.note_count * sizeof(*reader->epub.notes));
+    if (reader->epub.picture_count)
+        key = hash_update(key, (const uint8_t*)reader->epub.pictures,
+                          reader->epub.picture_count * sizeof(*reader->epub.pictures));
     reader->layout_hash = key;
 }
 static void layout_path(const folio_reader_t* reader, char* out, size_t cap) {
@@ -1321,7 +1373,9 @@ folio_reader_t* folio_reader_open_with_options(const folio_book_t* book, folio_f
     copy_utf8(reader->path, sizeof(reader->path), book->path, strnlen(book->path, sizeof(book->path)));
     copy_utf8(reader->title, sizeof(reader->title), book->title, strnlen(book->title, sizeof(book->title)));
     char identity[256],pointer_path[256],wr_id[64];
-    bool native_cache=folio_wr_path_id(reader->path,wr_id,sizeof(wr_id)) && folio_weread_cache_revision(reader->path)!=0;
+    if(folio_wr_path_id(reader->path,wr_id,sizeof(wr_id)))
+        reader->wr_revision=folio_weread_cache_revision(reader->path);
+    bool native_cache=reader->wr_revision!=0;
     const char* identity_path=reader->path;
     if(native_cache && folio_wr_identity(reader->path,identity,sizeof(identity)))identity_path=identity;
     reader->path_hash = hash_update(UINT64_C(14695981039346656037), (const uint8_t*)identity_path, strlen(identity_path));
@@ -1551,7 +1605,10 @@ bool folio_reader_set_options(folio_reader_t* reader, const folio_reader_options
         clear_checkpoints(reader);
         return false;
     }
-    if (exact_anchor || resized) { reader->anchor = anchor; reader->exact_anchor = true; }
+    if (exact_anchor || resized || previous.disable_indent != options->disable_indent) {
+        reader->anchor = anchor;
+        reader->exact_anchor = true;
+    }
     capture_layout_key(reader);
     (void)folio_reader_save(reader);
     return true;
@@ -1566,6 +1623,59 @@ static int line_glyph_x(const folio_reader_t* reader, const line_layout_t* line,
     int gaps = line->count - 1;
     int remainder = extra % gaps;
     return x + (int)i * (extra / gaps) + ((int)i < remainder ? (int)i : remainder);
+}
+uint64_t folio_reader_wr_revision(const folio_reader_t* reader){return reader?reader->wr_revision:0;}
+bool folio_reader_wr_native(const folio_reader_t* reader) {
+    return reader && reader->ready && reader->is_weread && reader->file && reader->page;
+}
+static int glyph_right(const folio_reader_t* reader,const line_layout_t* line,unsigned i) {
+    if(i+1<line->count)return line_glyph_x(reader,line,i+1);
+    return line_glyph_x(reader,line,i)+line->start_x+line->natural_width-
+        reader->page->placements[line->first+i].x;
+}
+bool folio_reader_text_hit(const folio_reader_t* reader,int x,int y,uint32_t* start,uint32_t* end) {
+    if(!start || !end || !folio_reader_wr_native(reader))return false;
+    const page_layout_t* p=reader->page;
+    for(unsigned row=0;row<p->line_count;++row){
+        const line_layout_t* line=&p->lines[row];
+        int top=p->placements[line->first].baseline-p->ascent;
+        if(y<top || y>=top+p->font_height)continue;
+        for(unsigned i=0;i<line->count;++i){
+            const glyph_placement_t* g=&p->placements[line->first+i];
+            if(g->end<=g->start || x<line_glyph_x(reader,line,i) || x>=glyph_right(reader,line,i))continue;
+            *start=g->start;*end=g->end;
+            return true;
+        }
+    }
+    return false;
+}
+bool folio_reader_excerpt(folio_reader_t* r,uint32_t start,uint32_t end,char* out,size_t cap) {
+    if(!folio_reader_wr_native(r) || !out || end<=start || end>r->file_size || end-start>=cap)return false;
+    long saved=ftell(r->file);
+    if(saved<0)return false;
+    bool ok=!fseek(r->file,(long)start,SEEK_SET) && fread(out,1,end-start,r->file)==end-start;
+    if(fseek(r->file,saved,SEEK_SET) || !ok)return false;
+    out[end-start]=0;
+    for(size_t i=0;i<end-start;++i)if((uint8_t)out[i]<32 && !strchr("\n\r\t",out[i]))return false;
+    return strlen(out)==end-start;
+}
+void folio_reader_mark_range(const folio_reader_t* r,uint8_t* frame,uint32_t start,uint32_t end,bool bold) {
+    if(!frame || !folio_reader_wr_native(r) || start>=end || end<=r->page->start || start>=r->page->end)return;
+    const page_layout_t* p=r->page;
+    for(unsigned row=0;row<p->line_count;++row) {
+        const line_layout_t* line=&p->lines[row];
+        for(unsigned i=0;i<line->count;++i){
+            const glyph_placement_t* g=&p->placements[line->first+i];
+            if(g->end<=g->start || g->start<start || g->end>end)continue;
+            int y=g->baseline+p->font_height-p->ascent-2;
+            int right=glyph_right(r,line,i);
+            for(int x=line_glyph_x(r,line,i);x<right;++x) {
+                epd_draw_pixel(x,y,0x00,frame);
+                epd_draw_pixel(x,y+1,0x00,frame);
+                if(bold)epd_draw_pixel(x,y-2,0x00,frame);
+            }
+        }
+    }
 }
 const char* folio_reader_note_at(const folio_reader_t* reader, int x, int y) {
     if (!reader || !reader->is_epub || !reader->page) return NULL;

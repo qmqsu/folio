@@ -20,9 +20,9 @@ static int64_t s_debug_deadline;
 static void debug_release(void){free(s_debug_frame);s_debug_frame=NULL;}
 static void debug_status(unsigned id) {
     folio_network_status_t net;folio_network_get_status(&net);
-    folio_weread_status_t wr;folio_weread_get_status(&wr);
+    folio_weread_get_status(&s_wr_sample);
     folio_online_snapshot_t online;folio_online_update_get_snapshot(&online);
-    const char* message=s_view==VIEW_ERROR?s_error:s_view==VIEW_WEREAD?wr.message:"";
+    const char* message=s_view==VIEW_ERROR?s_error:s_view==VIEW_WEREAD?s_wr_sample.message:"";
     char escaped[800];size_t n=0;
     for(const unsigned char* p=(const unsigned char*)message;*p && n+7<sizeof(escaped);++p){
         if(*p=='"' || *p=='\\'){escaped[n++]='\\';escaped[n++]=(char)*p;}
@@ -58,7 +58,7 @@ static void debug_status(unsigned id) {
     uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
     printf("@FOLIO %u STATUS {\"view\":%d,\"width\":%d,\"height\":%d,\"card\":%d,\"books\":%u,\"wifi\":%d,\"connecting\":%d,\"weread\":%d,\"busy\":%d,\"completed\":%u,\"total\":%u,\"rst\":%d,\"battery\":\"%s\",\"idle_minutes\":%u,\"auto_shutdown_enabled\":%u,\"auto_shutdown_minutes\":%u,\"utc\":%lu,\"rtc_utc\":%lu,\"rtc_read_ok\":%d,\"rtc_rate_ppm\":%ld,\"rtc_sample_seconds\":%lu,\"monotonic_us\":%lld,\"rtc_read_us\":%lld,\"system_utc\":%lld,\"timezone_minutes\":%d,\"clock12h\":%d,\"font_active_id\":\"%s\",\"font_requested_id\":\"%s\",\"psram_free\":%u,\"psram_largest\":%u,\"psram_min_free\":%u,\"internal_free\":%u,\"message\":\"%s\",\"power_initialized\":%d,\"power_safe\":%d,\"power_gate\":%d,\"online_flags\":%u,\"online_state\":%d,\"online_busy\":%d,\"online_received\":%u,\"online_total\":%u,\"online_message\":\"%s\",\"shake_configured\":%d,\"shake_in_tilt\":%d,\"shake_sample_mg\":%ld,\"read_orientation\":%u,\"page_animation\":%u,\"ripple_attempts\":%u,\"ripple_successes\":%u,\"ripple_cleanups\":%u,\"ripple_result\":%d,\"wr_sync_local\":%d,\"wr_sync_cloud\":%d,\"downloaded\":%u,\"partial\":%d}\n",
         id,(int)s_view,width(),height(),s_card_ready,(unsigned)s_book_count,net.connected,net.connecting,
-        (int)wr.state,wr.busy,(unsigned)wr.completed,(unsigned)wr.total,(int)esp_reset_reason(),battery,
+        (int)s_wr_sample.state,s_wr_sample.busy,(unsigned)s_wr_sample.completed,(unsigned)s_wr_sample.total,(int)esp_reset_reason(),battery,
         (unsigned)s_settings.idle_minutes,(unsigned)s_settings.auto_shutdown_enabled,
         (unsigned)s_settings.auto_shutdown_minutes,(unsigned long)utc,(unsigned long)rtc_utc,
         rtc_ok,(long)rtc_rate_ppm,(unsigned long)rtc_sample_seconds,(long long)sampled_at,(long long)(sampled_at-rtc_sample_start),(long long)time(NULL),
@@ -72,7 +72,7 @@ static void debug_status(unsigned id) {
         s_shake_configured?1:0,s_shake_detector.in_tilt?1:0,(long)s_shake_detector.last_sample_mg,
         (unsigned)s_settings.read_orientation,(unsigned)s_settings.page_animation,(unsigned)s_ripple_attempts,(unsigned)s_ripple_successes,
         (unsigned)s_ripple_cleanups,folio_page_turn_last_result(),
-        (int)wr.sync_local,(int)wr.sync_cloud,(unsigned)wr.downloaded,(int)wr.partial);
+        (int)s_wr_sample.sync_local,(int)s_wr_sample.sync_cloud,(unsigned)s_wr_sample.downloaded,(int)s_wr_sample.partial);
 }
 // Keep the large status snapshots off the input/rendering call stack.
 static __attribute__((noinline)) void debug_control(const folio_debug_command_t* c) {
@@ -110,9 +110,9 @@ static __attribute__((noinline)) void debug_control(const folio_debug_command_t*
     }
     if(c->kind==DBG_SCREEN){
         if(s_debug_frame){printf("@FOLIO %u ERROR capture_busy\n",c->id);return;}
-        folio_weread_status_t wr;folio_weread_get_status(&wr);
-        if(s_view==VIEW_WIFI_EDIT || s_view==VIEW_TRANSFER ||
-            (s_view==VIEW_WEREAD && (wr.state==FOLIO_WR_LOGIN || wr.state==FOLIO_WR_OTP))){
+        folio_weread_get_status(&s_wr_sample);
+        if(s_view==VIEW_WIFI_EDIT || s_view==VIEW_TRANSFER || s_view==VIEW_WR_NOTES ||
+            (s_view==VIEW_WEREAD && (s_wr_sample.state==FOLIO_WR_LOGIN || s_wr_sample.state==FOLIO_WR_OTP))){
             printf("@FOLIO %u ERROR private_screen\n",c->id);return;
         }
         s_debug_size=(size_t)epd_width()*epd_height()/2;

@@ -1,6 +1,7 @@
 #include "folio_wallpaper.h"
 #include "folio_wallpaper_limits.h"
 #include "folio_cover.h"
+#include "folio_mobi.h"
 #include "esp_heap_caps.h"
 #include <limits.h>
 #include <stddef.h>
@@ -23,6 +24,7 @@ extern bool folio_io_cancelled(void);
 
 typedef struct {
     FILE* file;
+    folio_image_source_t* source;
     struct stat fd_original, path_original;
     size_t size, pos, available, cursor;
     uint8_t* input;
@@ -137,7 +139,10 @@ static bool wall_read(wall_context_t* c, void* output, size_t length) {
             if (!wall_poll(c)) return false;
             size_t wanted = c->size - c->pos;
             if (wanted > WALL_IO_SIZE) wanted = WALL_IO_SIZE;
-            c->available = fread(c->input, 1, wanted, c->file); c->cursor = 0;
+            c->available = c->source ?
+                (c->source->read(c->source->context, c->input, wanted) ? wanted : 0) :
+                fread(c->input, 1, wanted, c->file);
+            c->cursor = 0;
             if (c->available != wanted) return wall_fail(c, "[io] 图片读取失败或已变化。");
         }
         size_t n = c->available - c->cursor;
@@ -149,7 +154,17 @@ static bool wall_read(wall_context_t* c, void* output, size_t length) {
 }
 static bool wall_seek(wall_context_t* c, size_t pos) {
     if (!wall_poll(c) || pos > c->size) return false;
-    if (fseek(c->file, (long)pos, SEEK_SET)) return wall_fail(c, "[io] 图片定位失败。");
+    if (c->source) {
+        // Image parsers make one validation pass, rewind and then decode.
+        // Forward skips must still pass through the ZIP checksum.
+        if (pos >= c->pos) return wall_read(c, NULL, pos - c->pos);
+        if (pos && c->pos - pos <= c->cursor) {
+            c->cursor -= c->pos - pos;
+            c->pos = pos;
+            return true;
+        }
+        if (pos || !c->source->rewind(c->source->context)) return wall_fail(c, "[io] 插图定位失败。");
+    } else if (fseek(c->file, (long)pos, SEEK_SET)) return wall_fail(c, "[io] 图片定位失败。");
     c->pos = pos; c->cursor = c->available = 0;
     return true;
 }
@@ -189,7 +204,7 @@ static bool wall_png_header(wall_context_t* c) {
             if (!wall_dimensions(c, wall_be32(header), wall_be32(header + 4))) return false;
             c->depth = header[8];
             color = header[9];
-            bool packed = c->overlay && (color == 0 || color == 3) &&
+            bool packed = (c->overlay || c->source) && (color == 0 || color == 3) &&
                           (c->depth == 1 || c->depth == 2 || c->depth == 4);
             if ((!packed && c->depth != 8) || header[10] || header[11] || header[12])
                 return wall_fail(c, "[format] 请使用8位非交错PNG。");
@@ -216,7 +231,7 @@ static bool wall_png_header(wall_context_t* c) {
                         return wall_fail(c, "[corrupt] PNG调色板无效。");
                     palette = true;
                     palette_count = length / 3;
-                } else if (c->overlay && !memcmp(type, "tRNS", 4)) {
+                } else if ((c->overlay || c->source) && !memcmp(type, "tRNS", 4)) {
                     if (idat || transparency_key || !length || (color & 4) ||
                         (color == 3 && length > palette_count) ||
                         (color == 0 && length != 2) || (color == 2 && length != 6))
@@ -784,7 +799,9 @@ bool folio_wallpaper_decode_overlay(const char* path, unsigned target_w, unsigne
     return decode_wallpaper(WALL_OVERLAY, path, target_w, target_h, image, error, cap);
 }
 bool folio_wallpaper_draw_image(const folio_wallpaper_image_t* image, uint8_t* framebuffer, EpdRect rect) {
-    if (!image || !image->pixels || !image->width || !image->height || image->width > FOLIO_WALLPAPER_TARGET_MAX_W || image->height > FOLIO_WALLPAPER_TARGET_MAX_H ||
+    if (!image || !image->pixels || !image->width || !image->height ||
+        !((image->width <= FOLIO_WALLPAPER_TARGET_MAX_W && image->height <= FOLIO_WALLPAPER_TARGET_MAX_H) ||
+          (image->width <= FOLIO_WALLPAPER_TARGET_MAX_H && image->height <= FOLIO_WALLPAPER_TARGET_MAX_W)) ||
         image->stride != (image->width + 1u) / 2u || !framebuffer || rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
         (int64_t)rect.x + rect.width > epd_rotated_display_width() || (int64_t)rect.y + rect.height > epd_rotated_display_height() || folio_io_cancelled()) return false;
     unsigned w = (unsigned)rect.width, h = (unsigned)((uint64_t)image->height * w / image->width);
@@ -804,4 +821,57 @@ bool folio_wallpaper_draw_image(const folio_wallpaper_image_t* image, uint8_t* f
         epd_draw_pixel(x, y, (uint8_t)(level * 17), framebuffer);
     }
     return true;
+}
+
+// Decode a large member into the same bounded, packed canvas used for
+// wallpapers. Keep the canvas private until both decoder and source succeed.
+static bool draw_large_illustration(folio_image_source_t* source, uint8_t* framebuffer, EpdRect rect) {
+    if (s_wall_context || !source->read || !source->rewind || source->size > FOLIO_ILLUSTRATION_LIMIT) return false;
+    wall_context_t c = {.source = source, .size = source->size, .orientation = 1, .started = wall_now()};
+    c.yielded = c.started;
+    s_wall_context = &c;
+    bool okay = false;
+    c.input = wall_alloc(WALL_IO_SIZE);
+    uint8_t signature[8];
+    if (!c.input || !wall_read(&c, signature, sizeof(signature))) goto done;
+    c.png = !memcmp(signature, "\x89PNG\r\n\x1a\n", 8);
+    if (c.png) {
+        if (!wall_png_header(&c)) goto done;
+    } else if (signature[0] != 255 || signature[1] != 216 || !wall_jpeg_header(&c) || c.legacy) goto done;
+
+    c.image.width = (unsigned)rect.width;
+    c.image.height = (unsigned)rect.height;
+    c.image.stride = (c.image.width + 1u) / 2u;
+    size_t bytes = c.image.stride * c.image.height;
+    c.image.pixels = wall_alloc(bytes);
+    if (!c.image.pixels) goto done;
+    memset(c.image.pixels, 255, bytes);
+    if (!(c.png ? wall_decode_png(&c) : wall_decode_jpeg(&c))) goto done;
+    // JPEG may leave its EOI bytes outside the last prefetched block.
+    if (!wall_seek(&c, c.size) || !wall_poll(&c)) goto done;
+    okay = folio_wallpaper_draw_image(&c.image, framebuffer, rect);
+done:
+    wall_free(c.input); wall_free(c.horizontal); wall_free(c.accumulated); wall_free(c.stripe);
+    wall_free(c.image.pixels);
+    s_wall_context = NULL;
+    return okay;
+}
+
+bool folio_cover_draw_illustration(const char* book, const char* key, uint8_t* framebuffer, EpdRect rect) {
+    if (!book || !key || !framebuffer || rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
+        (int64_t)rect.x + rect.width > epd_rotated_display_width() ||
+        (int64_t)rect.y + rect.height > epd_rotated_display_height() || folio_io_cancelled()) return false;
+    const char* ext = strrchr(book, '.');
+    folio_image_source_t source;
+    bool opened = ext && !strcasecmp(ext, ".mobi") ?
+        folio_mobi_image_source(book, key, &source) : folio_epub_image_source(book, key, &source);
+    if (!opened) return false;
+    if (source.bytes) {
+        bool drawn = folio_cover_draw_bytes_fit(source.bytes, source.size, framebuffer, rect);
+        free(source.bytes);
+        return drawn;
+    }
+    bool drawn = draw_large_illustration(&source, framebuffer, rect);
+    source.close(source.context);
+    return drawn;
 }

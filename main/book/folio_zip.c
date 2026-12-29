@@ -1,4 +1,5 @@
 #include "folio_zip.h"
+#include "folio_epub.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -373,70 +374,179 @@ const folio_zip_entry_t* folio_zip_find(const folio_zip_t* zip, const char* name
     return bsearch(&key, zip->entries, zip->count, sizeof(*zip->entries), by_name);
 }
 
+// Share one bounded DEFLATE step between the whole-member reader, SAX XML
+// sink and pull-based image decoder. Keep the 32 KiB history in the caller.
+typedef struct {
+    uint8_t input[ZIP_INPUT_BYTES];
+    uint32_t remaining;
+    size_t input_pos, input_count, output_pos;
+    bool done;
+#ifdef FOLIO_EPUB_HOST_TEST
+    z_stream stream;
+#else
+    tinfl_decompressor stream;
+#endif
+} zip_inflate_t;
+
+static bool zip_inflate_begin(zip_inflate_t* state, const folio_zip_entry_t* entry) {
+    memset(state, 0, sizeof(*state));
+    state->remaining = entry->compressed;
+#ifdef FOLIO_EPUB_HOST_TEST
+    return inflateInit2(&state->stream, -15) == Z_OK;
+#else
+    tinfl_init(&state->stream);
+    return true;
+#endif
+}
+
+static void zip_inflate_end(zip_inflate_t* state) {
+#ifdef FOLIO_EPUB_HOST_TEST
+    inflateEnd(&state->stream);
+#else
+    (void)state;
+#endif
+}
+
+static bool zip_inflate_step(zip_inflate_t* state, FILE* file, const folio_zip_entry_t* entry,
+                             uint8_t* out, bool ring) {
+    if (state->done || folio_epub_cancelled()) return false;
+    if (state->input_pos == state->input_count && state->remaining) {
+        state->input_count = state->remaining > ZIP_INPUT_BYTES ? ZIP_INPUT_BYTES : state->remaining;
+        if (fread(state->input, 1, state->input_count, file) != state->input_count) return false;
+        state->remaining -= (uint32_t)state->input_count;
+        state->input_pos = 0;
+    }
+    size_t in_size = state->input_count - state->input_pos;
+    size_t offset = ring ? state->output_pos % ZIP_WINDOW : state->output_pos;
+    size_t out_size = ring ? ZIP_WINDOW - offset : (size_t)entry->size + 1 - state->output_pos;
+    if (out_size > 64u * 1024u) out_size = 64u * 1024u;
+    size_t consumed, produced;
+#ifdef FOLIO_EPUB_HOST_TEST
+    z_stream* stream = &state->stream;
+    stream->next_in = state->input + state->input_pos; stream->avail_in = (uInt)in_size;
+    stream->next_out = out + offset; stream->avail_out = (uInt)out_size;
+    int status = inflate(stream, Z_NO_FLUSH);
+    if (status < 0) return false;
+    consumed = in_size - stream->avail_in; produced = out_size - stream->avail_out;
+    state->done = status == Z_STREAM_END;
+#else
+    uint32_t flags = (ring ? 0 : TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) |
+                     (state->remaining ? TINFL_FLAG_HAS_MORE_INPUT : 0);
+    int status = tinfl_decompress(&state->stream, state->input + state->input_pos, &in_size, out,
+                                  out + offset, &out_size, flags);
+    if (status < TINFL_STATUS_DONE) return false;
+    consumed = in_size; produced = out_size;
+    state->done = status == TINFL_STATUS_DONE;
+#endif
+    if (produced > entry->size - state->output_pos) return false;
+    state->input_pos += consumed; state->output_pos += produced;
+    if (state->done)
+        return state->output_pos == entry->size && state->input_pos == state->input_count && !state->remaining;
+    folio_epub_yield();
+    return consumed || produced;
+}
+
 static bool inflate_entry(FILE* file, const folio_zip_entry_t* entry, uint8_t* out,
                           folio_zip_sink_t sink, void* context) {
-    uint8_t* input = folio_epub_alloc(ZIP_INPUT_BYTES);
-    if (input == NULL) return false;
-    uint32_t remaining = entry->compressed;
-    size_t input_pos = 0, input_count = 0, output_pos = 0;
-    bool okay = false;
+    zip_inflate_t* state = folio_epub_alloc(sizeof(*state));
+    if (!state || !zip_inflate_begin(state, entry)) { free(state); return false; }
     uint32_t crc = 0;
-#ifdef FOLIO_EPUB_HOST_TEST
-    z_stream stream = {0};
-    if (inflateInit2(&stream, -15) != Z_OK) { free(input); return false; }
-#else
-    tinfl_decompressor* stream = folio_epub_alloc(sizeof(*stream));
-    if (stream == NULL) { free(input); return false; }
-    memset(stream, 0, sizeof(*stream)); tinfl_init(stream);
-#endif
-    for (;;) {
-        if (folio_epub_cancelled()) break;
-        if (input_pos == input_count && remaining > 0) {
-            input_count = remaining > ZIP_INPUT_BYTES ? ZIP_INPUT_BYTES : remaining;
-            if (fread(input, 1, input_count, file) != input_count) break;
-            remaining -= (uint32_t)input_count; input_pos = 0;
-        }
-        size_t in_size = input_count - input_pos;
-        size_t offset = sink ? output_pos % ZIP_WINDOW : output_pos;
-        size_t out_size = sink ? ZIP_WINDOW - offset : (size_t)entry->size + 1 - output_pos;
-        if (out_size > 64u * 1024u) out_size = 64u * 1024u;
-        size_t consumed, produced;
-        bool done, failed;
-#ifdef FOLIO_EPUB_HOST_TEST
-        stream.next_in = input + input_pos; stream.avail_in = (uInt)in_size;
-        stream.next_out = out + offset; stream.avail_out = (uInt)out_size;
-        int status = inflate(&stream, Z_NO_FLUSH);
-        consumed = in_size - stream.avail_in; produced = out_size - stream.avail_out;
-        done = status == Z_STREAM_END; failed = status < 0;
-#else
-        uint32_t flags = (sink ? 0 : TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) |
-                         (remaining ? TINFL_FLAG_HAS_MORE_INPUT : 0);
-        int status = tinfl_decompress(stream, input + input_pos, &in_size, out,
-                                      out + offset, &out_size, flags);
-        consumed = in_size; produced = out_size;
-        done = status == TINFL_STATUS_DONE; failed = status < TINFL_STATUS_DONE;
-#endif
-        if (failed || produced > entry->size - output_pos) break;
+    bool okay = false;
+    do {
+        size_t before = state->output_pos;
+        if (!zip_inflate_step(state, file, entry, out, sink != NULL)) break;
+        size_t produced = state->output_pos - before;
         if (sink && produced) {
-            crc = folio_epub_crc32(crc, out + offset, produced);
-            if (!sink(context, out + offset, produced)) break;
+            uint8_t* block = out + before % ZIP_WINDOW;
+            crc = folio_epub_crc32(crc, block, produced);
+            if (!sink(context, block, produced)) break;
         }
-        input_pos += consumed; output_pos += produced;
-        if (done) {
-            okay = output_pos == entry->size && input_pos == input_count && remaining == 0 &&
-                   (!sink || crc == entry->crc);
-            break;
-        }
-        if (consumed == 0 && produced == 0) break;
-        folio_epub_yield();
-    }
-#ifdef FOLIO_EPUB_HOST_TEST
-    inflateEnd(&stream);
-#else
-    free(stream);
-#endif
-    free(input);
+        if (state->done) okay = !sink || crc == entry->crc;
+    } while (!state->done);
+    zip_inflate_end(state);
+    free(state);
     return okay;
+}
+
+typedef struct {
+    FILE* file;
+    folio_zip_entry_t entry;
+    zip_inflate_t* state;
+    uint8_t* window;
+    bool initialized;
+    uint32_t crc;
+    size_t pos;
+} zip_picture_t;
+
+static void zip_picture_close(void* context) {
+    zip_picture_t* p = context;
+    if (p->initialized) zip_inflate_end(p->state);
+    if (p->file) fclose(p->file);
+    free(p->state);
+    free(p->window);
+    free(p);
+}
+
+static bool zip_picture_rewind(void* context) {
+    zip_picture_t* p = context;
+    if (folio_epub_cancelled() || fseek(p->file, (long)p->entry.data_offset, SEEK_SET)) return false;
+    p->crc = 0;
+    p->pos = 0;
+    if (p->initialized) zip_inflate_end(p->state);
+    p->initialized = p->state && zip_inflate_begin(p->state, &p->entry);
+    return !p->state || p->initialized;
+}
+
+// Validate the complete stream on each pass, including an end marker after
+// the last full window. No partially verified pixels reach the display.
+static bool zip_picture_read(void* context, uint8_t* dst, size_t length) {
+    zip_picture_t* p = context;
+    zip_inflate_t* state = p->state;
+    if (length > p->entry.size - p->pos || folio_epub_cancelled()) return false;
+    if (!state) {
+        if (fread(dst, 1, length, p->file) != length) return false;
+        p->crc = folio_epub_crc32(p->crc, dst, length);
+        p->pos += length;
+    } else {
+        while (length) {
+            while (state->output_pos == p->pos) {
+                if (!zip_inflate_step(state, p->file, &p->entry, p->window, true)) return false;
+            }
+            size_t n = state->output_pos - p->pos;
+            if (n > length) n = length;
+            memcpy(dst, p->window + p->pos % ZIP_WINDOW, n);
+            p->crc = folio_epub_crc32(p->crc, dst, n);
+            p->pos += n; dst += n; length -= n;
+        }
+        if (p->pos == p->entry.size) {
+            while (!state->done)
+                if (!zip_inflate_step(state, p->file, &p->entry, p->window, true)) return false;
+        }
+    }
+    return p->pos < p->entry.size || p->crc == p->entry.crc;
+}
+
+bool folio_zip_image_source(folio_zip_t* zip, const folio_zip_entry_t* entry, folio_image_source_t* source) {
+    if (!zip || !zip->file || !source || !entry || !entry->size ||
+        entry->size > FOLIO_ILLUSTRATION_LIMIT || entry->compressed > ZIP_MAX_MEMBER ||
+        (entry->method != 0 && entry->method != 8)) return false;
+    zip_picture_t* p = folio_epub_alloc(sizeof(*p));
+    if (!p) return false;
+    *p = (zip_picture_t){.file = zip->file, .entry = *entry};
+    p->entry.name = NULL;
+    if (entry->method) {
+        p->state = folio_epub_alloc(sizeof(*p->state));
+        p->window = folio_epub_alloc(ZIP_WINDOW);
+    }
+    if ((entry->method && (!p->state || !p->window)) || !zip_picture_rewind(p)) {
+        p->file = NULL;
+        zip_picture_close(p);
+        return false;
+    }
+    zip->file = NULL;
+    *source = (folio_image_source_t){.size = entry->size, .context = p, .read = zip_picture_read,
+                                   .rewind = zip_picture_rewind, .close = zip_picture_close};
+    return true;
 }
 
 bool folio_zip_stream(const folio_zip_t* zip, const folio_zip_entry_t* entry,

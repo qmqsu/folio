@@ -54,6 +54,12 @@ const char* folio_reader_image_key(const folio_reader_t* reader);
 bool folio_reader_image_size(const folio_reader_t* reader, int* width, int* height);
 /* Inline annotation reference under (x,y), or NULL. Coordinates are the same
  * view space used for drawing and taps. */
+// Native WeRead text only. Locations are UTF-8 bytes, end exclusive.
+uint64_t folio_reader_wr_revision(const folio_reader_t* reader);
+bool folio_reader_wr_native(const folio_reader_t* reader);
+bool folio_reader_text_hit(const folio_reader_t* reader, int x, int y, uint32_t* start, uint32_t* end);
+bool folio_reader_excerpt(folio_reader_t* reader, uint32_t start, uint32_t end, char* out, size_t cap);
+void folio_reader_mark_range(const folio_reader_t* reader, uint8_t* fb, uint32_t start, uint32_t end, bool bold);
 const char* folio_reader_note_at(const folio_reader_t* reader, int x, int y);
 /* Annotation body for a 16-hex reference; false when the cache predates notes. */
 bool folio_reader_note_text(const folio_reader_t* reader, const char* key, char* out, size_t cap);

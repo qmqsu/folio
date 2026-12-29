@@ -122,6 +122,9 @@ void epd_draw_pixel(int x, int y, uint8_t color, uint8_t* pixels) {
 bool folio_epub_cover(const char* p, uint8_t** d, size_t* s, char* e, size_t n) {
     (void)p; (void)e; (void)n; *d = NULL; *s = 0; return false;
 }
+bool folio_epub_image_source(const char* path, const char* key, folio_image_source_t* src) {
+    (void)path; (void)key; (void)src; return false;
+}
 static char root[1024];
 static void path_for(const char* name, char* path, size_t cap) { snprintf(path, cap, "%s/%s", root, name); }
 static unsigned get_pixel(const folio_wallpaper_image_t* image, unsigned x, unsigned y) {

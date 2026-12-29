@@ -195,10 +195,34 @@ bool folio_mobi_metadata(const char* path, char* title, size_t tc, char* author,
     return okay;
 }
 
-uint8_t* folio_mobi_image(const char* path, const char* key, size_t* size) {
-    *size = 0;
+typedef struct {
+    FILE* file;
+    uint32_t start, length, left;
+} mobi_picture_t;
+
+static bool mobi_picture_read(void* context, uint8_t* dst, size_t length) {
+    mobi_picture_t* p = context;
+    if (length > p->left || stopped() || fread(dst, 1, length, p->file) != length) return false;
+    p->left -= (uint32_t)length;
+    return true;
+}
+
+static bool mobi_picture_rewind(void* context) {
+    mobi_picture_t* p = context;
+    p->left = p->length;
+    return !stopped() && !fseek(p->file, (long)p->start, SEEK_SET);
+}
+
+static void mobi_picture_close(void* context) {
+    mobi_picture_t* p = context;
+    fclose(p->file);
+    free(p);
+}
+
+static bool open_picture(const char* path, const char* key, folio_image_source_t* source, bool allow_stream) {
+    if (!source) return false;
+    *source = (folio_image_source_t){0};
     mobi_t b;
-    uint8_t* image = NULL;
     if (!open_book(path, &b, NULL, 0)) goto done;
     uint32_t index = b.cover;
     if (key) {
@@ -209,15 +233,39 @@ uint8_t* folio_mobi_image(const char* path, const char* key, size_t* size) {
     }
     uint32_t at, len;
     if (b.first_image <= b.text_count || b.first_image >= b.count || index >= b.count - b.first_image ||
-        !record(&b, b.first_image + index, &at, &len) || len > MOBI_IMAGE_LIMIT || len < 8) goto done;
-    image = alloc_bytes(len);
-    if (!image || !read_at(&b, at, image, len) || stopped() ||
-        (memcmp(image, "\x89PNG\r\n\x1a\n", 8) && memcmp(image, "\xff\xd8\xff", 3))) {
-        free(image); image = NULL;
-    } else *size = len;
+        !record(&b, b.first_image + index, &at, &len) || len > FOLIO_ILLUSTRATION_LIMIT || len < 8) goto done;
+    if (len <= MOBI_IMAGE_LIMIT) {
+        uint8_t* image = alloc_bytes(len);
+        if (image) {
+            if (!read_at(&b, at, image, len) || stopped() ||
+                (memcmp(image, "\x89PNG\r\n\x1a\n", 8) && memcmp(image, "\xff\xd8\xff", 3))) free(image);
+            else { source->bytes = image; source->size = len; }
+            goto done;
+        }
+    }
+    if (allow_stream && key && !stopped() && !fseek(b.file, (long)at, SEEK_SET)) {
+        mobi_picture_t* p = alloc_bytes(sizeof(*p));
+        if (!p) goto done;
+        *p = (mobi_picture_t){.file = b.file, .start = at, .length = len, .left = len};
+        b.file = NULL;
+        *source = (folio_image_source_t){.size = len, .context = p, .read = mobi_picture_read,
+                                        .rewind = mobi_picture_rewind, .close = mobi_picture_close};
+    }
 done:
     if (b.file) fclose(b.file);
-    return image;
+    return source->size != 0;
+}
+
+bool folio_mobi_image_source(const char* path, const char* key, folio_image_source_t* source) {
+    return open_picture(path, key, source, true);
+}
+
+uint8_t* folio_mobi_image(const char* path, const char* key, size_t* size) {
+    if (!size) return NULL;
+    folio_image_source_t source;
+    bool okay = open_picture(path, key, &source, false);
+    *size = okay ? source.size : 0;
+    return okay ? source.bytes : NULL;
 }
 
 static bool trim_extras(const uint8_t* p, size_t* n, uint16_t flags) {
