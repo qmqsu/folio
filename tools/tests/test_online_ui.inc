@@ -158,6 +158,8 @@ static void test_online_update_ui(const char* directory,const char* font_path) {
     enter_update();assert(!s_update_local && !online_active());
     unsigned checks=online_checks,downloads=online_downloads,installs=online_installs;
     save_pgm(directory,"190-online-idle-ui-mock");
+    assert(!online_version_action());
+    handle_tap(342,264);assert(!s_update_local && !online_active());
     for(unsigned i=0;i<5;++i){advance_clock(60);refresh_online();}
     assert(online_checks==checks && !mock_network.running); // No background polling.
     handle_tap(480,364);assert(mock_online.state==FOLIO_ONLINE_IDLE);
@@ -207,6 +209,7 @@ static void test_online_update_ui(const char* directory,const char* font_path) {
     snprintf(mock_online.notes,sizeof(mock_online.notes),"改善阅读体验。此画面为 UI 状态模拟。");mock_online.total=3000000;
     online_mock_finish(FOLIO_ONLINE_AVAILABLE,"签名发布有效，点击下载后才会保存更新文件。");
     save_pgm(directory,"198-online-available-ui-mock");
+    assert(online_version_action());
     assert(online_downloads==downloads && online_installs==installs); // Checking never downloads.
     tap_rect(done_rect());refresh_online();assert(online_downloads==downloads+1 && online_installs==installs);
     mock_online.received=1200000;advance_clock(2);refresh_online();
@@ -226,6 +229,7 @@ static void test_online_update_ui(const char* directory,const char* font_path) {
     fail_transfer_stop=false;refresh_online();assert(!online_active() && s_view==VIEW_DEVICE);
     enter_update();online_mock_ready();
     save_pgm(directory,"200-online-ready-ui-mock");
+    assert(online_version_action());
     test_online_install_faults_isolated();
     tap_rect(done_rect());assert(s_online_confirm && online_installs==installs);
     save_pgm(directory,"201-online-confirm-ui-mock");
@@ -259,6 +263,9 @@ static void test_online_update_ui(const char* directory,const char* font_path) {
     // KEY2 and an error-page return both wait for cancellation before leaving.
     online_mock_check();handle_key(1,true);
     assert(s_online_leaving && mock_online.busy && mock_network.running);
+    assert(s_view==VIEW_UPDATE && s_online_stopping);assert_button_stroke(done_rect(),RULE,2);
+    presentations=frames;tap_rect(done_rect());
+    assert(frames==presentations && mock_online.busy && s_online_target==VIEW_DEVICE);
     online_mock_finish(FOLIO_ONLINE_CANCELLED,"检查已取消。");assert(s_view==VIEW_DEVICE);
     enter_update();online_mock_check();show_error("模拟可恢复错误",VIEW_UPDATE);go_back();
     assert(s_view==VIEW_ERROR && mock_online.busy && s_online_leaving);

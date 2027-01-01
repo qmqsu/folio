@@ -46,6 +46,8 @@
 .github/release-notes/1.3.2.ota.md
 .github/release-notes/1.3.3.md
 .github/release-notes/1.3.3.ota.md
+.github/release-notes/1.3.6.md
+.github/release-notes/1.3.6.ota.md
 .github/release-requirements.txt
 .github/release-source-files.txt
 .github/sdkconfig.release
@@ -527,6 +529,8 @@ tools/tests/power_stubs/read_pico_board.h
 tools/tests/power_stubs/read_pico_init.h
 tools/tests/power_stubs/sys/time.h
 tools/tests/preview_contact_sheet.py
+tools/tests/preview_design_guide.html
+tools/tests/preview_design_guide.py
 tools/tests/reader_stubs/epdiy.h
 tools/tests/reader_stubs/esp_heap_caps.h
 tools/tests/reader_stubs/freertos/FreeRTOS.h

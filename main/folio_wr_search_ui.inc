@@ -1,5 +1,4 @@
-// Shared search / note editor. No network traffic on keystrokes, candidate
-// paging or scope changes. The local catalog and Wi-Fi keyboard are separate.
+// Search and notes share the native keyboard. Editing stays offline.
 #include "folio_ime.h"
 static folio_ime_t s_wr_ime;
 static unsigned s_wr_scope;
@@ -17,7 +16,10 @@ static bool wr_search_all(void) {
     return !s_wr_scope && !s_wr_query[0] && s_wr_status.query[0];
 }
 static bool wr_search_enabled(void) {
-    return wr_ime_ready() && (s_wr_query[strspn(s_wr_query," ")] || wr_search_all());
+    return wr_ime_ready() && (wr_text_or(s_wr_query,NULL) || wr_search_all());
+}
+static bool wr_note_enabled(const char* text) {
+    return wr_ime_ready() && wr_text_or(text,NULL);
 }
 static void wr_search_submit(void) {
     const char* name = wr_search_all() ? "显示全部" : s_wr_scope ? "联网搜索" : "搜索书架";
@@ -25,13 +27,10 @@ static void wr_search_submit(void) {
 }
 static void wr_ime_field(const char* text, bool note) {
     EpdRect box = note ? (EpdRect){48,244,588,184} : (EpdRect){48,338,588,90};
-    folio_gfx_round_rect(fb(), box, 12, UI_BORDER, 2);
-    const int left = note ? 70 : 118, right = 612, size = note ? 28 : 32;
+    panel(box);
+    const int left = note ? 72 : 118, right = 612, size = note ? 28 : 32;
     int baseline = note ? 286 : 395;
-    if (!note) {
-        folio_gfx_circle(fb(),83,379,13,MUTED,3);
-        folio_gfx_line(fb(),93,389,104,400,MUTED,3);
-    }
+    if (!note) search_field_icon(box);
     if (!*text) {
         label(left+10,baseline,right,size,RULE,note ? "写下你的想法" : "输入书名或作者");
         folio_gfx_fill_rect(fb(),(EpdRect){left,baseline-size+3,2,size+3},INK);
@@ -72,17 +71,7 @@ static void wr_ime_field(const char* text, bool note) {
             } else label(left,baseline,right,size,INK,start);
         }
     } else {
-        // Horizontal scroll for a long title, never split a UTF-8 character.
-        p=text+strlen(text);
-        while (p>text) {
-            const char* start=p;
-            do { --start; } while (start>text && ((unsigned char)*start&0xc0)==0x80);
-            const char* next=start;
-            int w=folio_font_advance(s_font,folio_utf8_next(&next),0);
-            if (used+w>right-left) break;
-            p=start;
-            used+=w;
-        }
+        p=input_tail(text,size,right-left,&used);
         label(left,baseline,right,size,INK,p);
     }
     folio_gfx_fill_rect(fb(),(EpdRect){left+used+3,baseline-size+3,2,size+3},INK);
@@ -112,7 +101,7 @@ static void wr_ime_strip(void) {
         char value[4]={wr_punctuation[i],0};
         if (pending && !folio_ime_candidate(&s_wr_ime,i,value)) break;
         EpdRect option=wr_ime_option(i+1);
-        if (i) folio_gfx_fill_rect(fb(),(EpdRect){option.x-2,560,1,24},0xc0);
+        if (i) folio_gfx_fill_rect(fb(),(EpdRect){option.x-2,560,1,24},RULE);
         centered_in(option,pending?39:34,INK,!pending && zh ? zh_marks[i] : value);
     }
     if (pending) {
@@ -122,31 +111,7 @@ static void wr_ime_strip(void) {
     }
 }
 static void wr_keyboard(void) {
-    const char* letters=keyboard_letters(s_wr_search_keys);
-    for (unsigned i=0;i<26;++i) {
-        EpdRect key=catalog_key(i);
-        char name[2]={letters[i],0};
-        // A common baseline keeps ascenders and descenders aligned.
-        centered(key.x+key.width/2,key.y+58,key.width,38,INK,name);
-        if (i && i!=10 && i!=19)
-            folio_gfx_fill_rect(fb(),(EpdRect){key.x-3,key.y+33,1,26},0xc0);
-    }
-    rule_at(48,738,588,0xc0);
-    rule_at(80,842,524,0xc0);
-    const unsigned mode=s_wr_search_keys;
-    const char* controls[]={"空格","退格","清空",mode<2?"123":"ABC",
-                            mode==0?"大写":mode==1?"小写":mode==2?"#+=":"123"};
-    for (unsigned i=26;i<31;++i) {
-        EpdRect r=catalog_key(i);
-        r.y+=5;r.height-=10;
-        if (i==26) {
-            folio_gfx_round_rect(fb(),r,10,RULE,2);
-            centered_in(r,26,MUTED,controls[0]);
-        } else {
-            folio_gfx_fill_round_rect(fb(),r,10,0xe0);
-            centered_on(r,25,INK,0xe0,controls[i-26]);
-        }
-    }
+    draw_keyboard(s_wr_search_keys,!wr_ime_ready());
 }
 static void wr_ime_draw(const char* text, bool note) {
     wr_ime_field(text,note);
@@ -157,7 +122,7 @@ static bool wr_ime_tap(int x, int y, char* text, size_t capacity, bool note) {
     const size_t length=strlen(text);
     const unsigned page=s_wr_ime.page;
     const bool full=s_wr_ime.full, chinese=s_wr_ime.chinese;
-    const bool can_submit=note ? (wr_ime_ready() && text[0]) : wr_search_enabled();
+    const bool can_submit=note ? wr_note_enabled(text) : wr_search_enabled();
     const bool all=!note && wr_search_all();
     bool redraw_keys = false;
     const size_t prior = strlen(s_wr_ime.pending);
@@ -204,7 +169,8 @@ static bool wr_ime_tap(int x, int y, char* text, size_t capacity, bool note) {
     const bool field=length!=strlen(text);
     const bool strip=prior!=strlen(s_wr_ime.pending) || page!=s_wr_ime.page ||
                      full!=s_wr_ime.full || chinese!=s_wr_ime.chinese;
-    const bool enabled=note ? (wr_ime_ready() && text[0]) : wr_search_enabled();
+    if ((prior==0)!=wr_ime_ready()) redraw_keys=true;
+    const bool enabled=note ? wr_note_enabled(text) : wr_search_enabled();
     const bool footer=can_submit!=enabled || (!note && all!=wr_search_all());
     if (!field && !strip && !redraw_keys && !footer) return true;
     int top=field ? (note?244:338) : strip ? 440 : 640;
@@ -229,14 +195,8 @@ static void wr_search_begin(void) {
 }
 static void wr_search_tabs(void) {
     const char* names[]={"云书架","全站","出版书","网文"};
-    rule_at(48,313,588,RULE);
-    for (unsigned i=0;i<4;++i) {
-        const bool selected=s_wr_scope==i;
-        EpdRect r=wr_scope_rect(i);
-        centered_in(r,30,selected?INK:MUTED,names[i]);
-        if (selected)
-            folio_gfx_fill_rect(fb(),(EpdRect){r.x+(r.width-98)/2,310,98,5},INK);
-    }
+    rule_at(48,310,588,RULE);
+    for (unsigned i=0;i<4;++i) ui_tab(wr_scope_rect(i),names[i],s_wr_scope==i);
 }
 static void wr_search_draw(void) {
     wr_head("查找书籍","按书名或作者查找，云书架也支持拼音");

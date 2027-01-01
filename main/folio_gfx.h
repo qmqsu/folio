@@ -21,8 +21,8 @@ void folio_gfx_fill_round_rect(uint8_t* fb, EpdRect rect, int radius, uint8_t co
 void folio_gfx_round_rect(uint8_t* fb, EpdRect rect, int radius,
                           uint8_t color, int thickness);
 
-// Original 24-unit line icons. The artwork is centered inside the rectangle;
-// the background remains untouched. Use a larger independent touch target.
+// Centered 24-unit monoline icons. Edge shades assume a white paper surface.
+// Pixels outside the strokes are untouched. Keep touch targets independent.
 typedef enum {
     FOLIO_ICON_BACK,
     FOLIO_ICON_CHEVRON_LEFT,
@@ -45,6 +45,25 @@ typedef enum {
     FOLIO_ICON_SYNC,
     FOLIO_ICON_BOOKMARK_ADD,
     FOLIO_ICON_BOOKMARK_REMOVE,
+    FOLIO_ICON_SEARCH,
+    FOLIO_ICON_FOLDER,
+    FOLIO_ICON_FILE,
+    FOLIO_ICON_TRASH,
+    FOLIO_ICON_WARNING,
+    FOLIO_ICON_IMAGE,
+    FOLIO_ICON_ACCOUNT,
+    FOLIO_ICON_DISPLAY,
+    FOLIO_ICON_LAYOUT,
+    FOLIO_ICON_SHELF,
+    FOLIO_ICON_HOURGLASS,
+    FOLIO_ICON_CLOCK,
+    FOLIO_ICON_CARD,
+    FOLIO_ICON_UPGRADE,
+    FOLIO_ICON_COVER,
+    FOLIO_ICON_TEXT_PAGE,
+    FOLIO_ICON_OVERLAY,
+    FOLIO_ICON_SPLIT_LR,
+    FOLIO_ICON_SPLIT_TB,
     FOLIO_ICON_COUNT,
 } folio_icon_t;
 
@@ -53,3 +72,5 @@ void folio_gfx_line(uint8_t* fb, int x1, int y1, int x2, int y2,
 void folio_gfx_circle(uint8_t* fb, int x, int y, int radius,
                       uint8_t color, int thickness);
 void folio_gfx_icon(uint8_t* fb, EpdRect rect, folio_icon_t icon, uint8_t color);
+// Use the actual solid background when drawing on a tinted surface.
+void folio_gfx_icon_on(uint8_t* fb, EpdRect rect, folio_icon_t icon, uint8_t color, uint8_t background);

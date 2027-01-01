@@ -107,8 +107,12 @@ static bool run_file_job(file_work_t operation, char* error, size_t cap) {
                 char progress[80];
                 snprintf(progress, sizeof(progress), "已处理 %u 项 · 已核对 %u MiB", entries, mib);
                 page_header(NULL, titles[operation], NULL);
-                centered_in((EpdRect){48,440,588,120},32,INK,progress);
-                action(done_rect(), cancel ? "正在停止" : "停止", false);
+                panel((EpdRect){48,280,588,460});
+                icon((EpdRect){310,394,64,64}, FOLIO_ICON_HOURGLASS, INK);
+                centered_in((EpdRect){72,492,540,72},30,INK,progress);
+                if (operation == FILE_DELETE)
+                    centered(342,602,540,26,MUTED,"已删除的文件无法恢复");
+                action_state(done_rect(), cancel ? "正在停止" : "停止", false, !cancel);
                 present(false);
                 drawn = true;
                 last_entries = entries; last_mib = mib; last_cancel = cancel;
@@ -117,7 +121,8 @@ static bool run_file_job(file_work_t operation, char* error, size_t cap) {
         }
         cst836u_touch_t touch = {0};
         if (drawn && s_hw.touch_ready && cst836u_read(s_hw.touch, &touch) == ESP_OK) {
-            if (touch.touched) cancel_down = touch.count == 1 && hit(done_rect(), touch.x, touch.y);
+            if (touch.touched) cancel_down = !atomic_load(&s_file_cancel) && touch.count == 1 &&
+                hit(done_rect(), touch.x, touch.y);
             else if (cancel_down) {
                 atomic_store(&s_file_cancel, true);
                 cancel_down = false;
@@ -247,6 +252,11 @@ static void inspect_local_update(void) {
     show_view(VIEW_UPDATE,true);
 }
 static void enter_update(void) {
+    // Font downloads share this view. Do not carry their status into firmware.
+    if (s_download_face) {
+        memset(&s_online_snapshot, 0, sizeof(s_online_snapshot));
+        s_online_message[0] = 0;
+    }
     s_download_face=0;
     s_update_local=false;s_online_confirm=false;s_online_wifi_setup=false;
     show_view(VIEW_UPDATE,true);
@@ -319,19 +329,23 @@ static bool keyboard_edit(unsigned i, char* field, size_t capacity, unsigned* mo
 static void edit_search_key(unsigned i,char* query,size_t capacity,unsigned* mode) {
     if (!keyboard_edit(i,query,capacity,mode)) return;
     draw_search_input(query);
-    present_region((EpdRect){48,540,588,76});
+    present_region(catalog_field());
 }
 
 static bool manage_tap(int x,int y) {
     if(s_view==VIEW_CATALOG) {
         if(hit(done_rect(),x,y)) {apply_catalog();return true;}
-        for(unsigned i=0;i<3;++i)if(hit((EpdRect){48+(int)i*200,252,188,72},x,y)) {
-            if (s_catalog_options.filter == i) return true;
-            s_catalog_options.filter=(folio_catalog_filter_t)i;show_view(s_view,false);return true;
+        int filter=ui_segment_hit(48,CATALOG_FILTER_Y,588,3,x,y);
+        if(filter>=0) {
+            if (s_catalog_options.filter == (folio_catalog_filter_t)filter) return true;
+            s_catalog_options.filter=(folio_catalog_filter_t)filter;show_view(s_view,false);return true;
         }
-        for(unsigned i=0;i<4;++i)if(hit((EpdRect){48+(int)(i%2)*300,348+(int)(i/2)*84,288,72},x,y)) {
-            if (s_catalog_options.sort == i) return true;
-            s_catalog_options.sort=(folio_catalog_sort_t)i;show_view(s_view,false);return true;
+        for(int row=0;row<2;++row) {
+            int column=ui_segment_hit(48,CATALOG_SORT_Y+row*CATALOG_SORT_PITCH,588,2,x,y);
+            if(column<0)continue;
+            folio_catalog_sort_t sort=(folio_catalog_sort_t)(2*row+column);
+            if (s_catalog_options.sort==sort) return true;
+            s_catalog_options.sort=sort;show_view(s_view,false);return true;
         }
         for(unsigned i=0;i<31;++i)if(hit(catalog_key(i),x,y)) {
             edit_search_key(i,s_search,sizeof(s_search),&s_search_keys);
@@ -340,8 +354,10 @@ static bool manage_tap(int x,int y) {
         return true;
     }
     if(s_view==VIEW_DEVICE) {
-        if(x<48 || x>=636 || y<232 || y>=904 || (y-232)%112>=96)return true;
-        switch((y-232)/112) {
+        unsigned row = 0;
+        while (row < 5 && !hit(system_row(row), x, y)) ++row;
+        if (row == 5 && !hit(rescan_rect(),x,y)) return true;
+        switch(row) {
             case 0:enter_wifi();break;case 1:enter_time();break;
             case 2:enter_file_directory(FOLIO_SD_ROOT);break;case 3:enter_storage();break;
             case 4:enter_update();break;
@@ -358,22 +374,24 @@ static bool manage_tap(int x,int y) {
         return true;
     }
     if(s_view==VIEW_STORAGE) {
-        if(hit((EpdRect){48,984,588,96},x,y))enter_file_directory(FOLIO_SD_ROOT);
+        if(hit(manage_secondary(),x,y))enter_file_directory(FOLIO_SD_ROOT);
         else if(hit(done_rect(),x,y)){s_format_armed=false;show_view(VIEW_FORMAT_CONFIRM,true);}
         return true;
     }
     if(s_view==VIEW_FILES) {
-        if(hit((EpdRect){448,108,188,64},x,y)){s_files_show_internal=!s_files_show_internal;s_file_page=0;refresh_files();return true;}
+        if(hit(file_visibility_rect(),x,y)){s_files_show_internal=!s_files_show_internal;s_file_page=0;refresh_files();return true;}
         int footer=footer_hit(x,y);if(footer==0 || footer==2){files_move(footer==0?-1:1);return true;}
         int row=list_hit(x,y);if(row>=0 && (size_t)row<s_file_count) {
+            EpdRect details=ui_list_action_rect(list_row_rect(row));
+            if (s_file_entries[row].directory && x>=details.x-16 && x<details.x) return true;
             s_file_selected=s_file_entries[row];
-            if(s_file_selected.directory && x<540)enter_file_directory(s_file_selected.path);
+            if(s_file_selected.directory && !hit(details,x,y))enter_file_directory(s_file_selected.path);
             else show_view(VIEW_FILE_ACTION,true);
         }return true;
     }
     if(s_view==VIEW_FILE_ACTION) {
-        if(hit((EpdRect){48,984,588,96},x,y))refresh_files();
-        else if(s_file_selected.directory && hit((EpdRect){48,856,588,96},x,y))enter_file_directory(s_file_selected.path);
+        if(hit(manage_secondary(),x,y))refresh_files();
+        else if(s_file_selected.directory && hit(file_open_rect(),x,y))enter_file_directory(s_file_selected.path);
         else if(hit(done_rect(),x,y)) {
             char error[192];
             if(!save_reader() || !activity_flush() || !catalog_save())show_error("记录未能保存，已取消删除。",VIEW_FILE_ACTION);
@@ -382,12 +400,12 @@ static bool manage_tap(int x,int y) {
         }return true;
     }
     if(s_view==VIEW_DELETE_CONFIRM) {
-        if(hit((EpdRect){48,984,588,96},x,y))manage_back();
+        if(hit(manage_secondary(),x,y))manage_back();
         else if(hit(done_rect(),x,y))delete_selected();
         return true;
     }
     if(s_view==VIEW_FORMAT_CONFIRM || s_view==VIEW_FORMAT_FINAL) {
-        if(hit((EpdRect){48,984,588,96},x,y))manage_back();
+        if(hit(manage_secondary(),x,y))manage_back();
         else if(hit(done_rect(),x,y)) {
             if(s_view==VIEW_FORMAT_CONFIRM){s_format_armed=true;show_view(VIEW_FORMAT_FINAL,true);}
             else format_card();

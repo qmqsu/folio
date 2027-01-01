@@ -9,6 +9,11 @@ static void wr_clock_text(char out[24],uint32_t seconds) {
     snprintf(out,24,"%02lu:%02lu:%02lu",(unsigned long)(seconds/3600),
         (unsigned long)(seconds/60%60),(unsigned long)(seconds%60));
 }
+// Hours may have more than two digits. Always leave the label its own column.
+static int wr_number_size(const char* value, int size, int available) {
+    while (size > 20 && text_width(size,value) > available) size-=2;
+    return size;
+}
 
 // Separate only a final, complete percentage. A chapter can contain middle dots.
 static void wr_location(int y,const char* source,const char* position) {
@@ -24,20 +29,20 @@ static void wr_location(int y,const char* source,const char* position) {
         size_t n=strspn(digits,"0123456789");
         if(n && n<=3 && !strcmp(digits+n,"%")){
             *split=0;
-            right_label(636,y,42,INK,suffix);
+            right_label(636,y,wr_number_size(suffix,42,212),INK,suffix);
         }
     }
-    label(48,y,408,27,MUTED,source);
-    wr_paragraph(48,y+64,636,34,46,2,INK,chapter[0]?chapter:"暂无位置信息");
+    label(48,y,408,26,MUTED,source);
+    wr_paragraph(48,y+64,636,34,46,2,INK,wr_text_or(chapter,"暂无位置信息"));
 }
 
 static bool wr_has_sync_tools(void) {
     return s_wr_status.time_available || s_wr_reader_path[0];
 }
 static void wr_sync_entry(EpdRect r,const char* title,const char* detail,bool enabled) {
-    label(r.x,r.y+36,r.x+r.width-38,30,enabled?INK:MUTED,title);
+    label(r.x,r.y+36,r.x+r.width-40,30,enabled?INK:RULE,title);
     label(r.x,r.y+80,r.x+r.width,24,MUTED,detail);
-    if(enabled)icon((EpdRect){r.x+r.width-28,r.y+10,28,28},FOLIO_ICON_CHEVRON_RIGHT,INK);
+    if(enabled)icon((EpdRect){r.x+r.width-24,r.y+12,24,24},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
 }
 static void wr_sync_draw(void) {
     wr_location(302,"本机位置",s_wr_status.local_position);
@@ -84,15 +89,15 @@ static void wr_time_draw(void) {
     right_label(636,294,26,INK,!s_wr_status.time_available?"暂不可用":
         s_wr_status.time_enabled?"记录已开启":"记录已关闭");
     wr_clock_text(clock,s_wr_status.pending_seconds);
-    label(48,410,636,text_width(92,clock)<=588?92:66,INK,clock);
+    label(48,410,636,wr_number_size(clock,92,588),INK,clock);
     rule_at(48,459,588,RULE);
     label(48,534,300,28,MUTED,"云端本书累计");
     wr_clock_text(clock,s_wr_status.cloud_total_seconds);
-    if(s_wr_status.cloud_time_available)right_label(636,534,42,INK,clock);
+    if(s_wr_status.cloud_time_available)right_label(636,534,wr_number_size(clock,42,320),INK,clock);
     else right_label(636,534,29,MUTED,"未返回");
     label(48,627,300,28,MUTED,"待核对");
     wr_clock_text(clock,s_wr_status.uncertain_seconds);
-    right_label(636,627,42,s_wr_status.uncertain_seconds?INK:MUTED,clock);
+    right_label(636,627,wr_number_size(clock,42,320),s_wr_status.uncertain_seconds?INK:MUTED,clock);
     rule_at(48,678,588,RULE);
     const char* message=s_wr_status.time_recheck?"已收到回执，云端累计还没增加。提交后两分钟内可再次核对。":
         s_wr_status.time_locked?"上次提交未核实，本次登录已暂停上传本书时长。请在手机上核对。":
@@ -152,8 +157,18 @@ static void wr_aux_tap(int x,int y) {
 static bool wr_time_multiple(void) {
     return s_wr_status.pending_seconds>FOLIO_WR_TIME_CHUNK;
 }
+static bool wr_can_confirm_sync(unsigned op) {
+    if (s_wr_status.state!=FOLIO_WR_SYNC || s_wr_status.busy) return false;
+    if (op==4) return s_wr_status.sync_local;
+    if (op==10) return s_wr_aux==2 && s_wr_upload[0];
+    if (s_wr_aux!=1 || !s_wr_status.time_available) return false;
+    if (op==7) return !s_wr_status.time_enabled;
+    if (op==8) return s_wr_status.time_enabled;
+    return op==9 && wr_time_sendable();
+}
 static void wr_confirm_extra(void) {
     const unsigned op=s_wr_confirm;
+    const bool enabled=wr_can_confirm_sync(op);
     const char* title=op==4?"用本机位置更新云端？":op==7?"开启本书时长记录？":
         op==8?"关闭本书时长记录？":op==9?"上传本次阅读时长？":
         s_wr_remove_note?"删除云端笔记？":s_wr_private_note?"上传这条想法？":"上传这条划线？";
@@ -169,7 +184,7 @@ static void wr_confirm_extra(void) {
         char clock[24],detail[160];
         uint32_t seconds=folio_weread_duration_batch(s_wr_status.pending_seconds);
         wr_clock_text(clock,seconds);
-        label(48,480,636,90,INK,clock);
+        label(48,480,636,wr_number_size(clock,90,588),INK,clock);
         wr_clock_text(clock,s_wr_status.pending_seconds-seconds);
         if(seconds<s_wr_status.pending_seconds)
             snprintf(detail,sizeof(detail),"分段上传 %lu 秒，剩余 %s 留在本机。",(unsigned long)seconds,clock);
@@ -196,21 +211,19 @@ static void wr_confirm_extra(void) {
         rule_at(48,676,588,RULE);
         wr_paragraph(48,754,636,28,46,4,MUTED,note);
     }
-    wr_link((EpdRect){48,984,588,96},"取消",true);
+    wr_link(wr_secondary(),"取消",true);
     if(op==9 && wr_time_multiple()){
-        wr_btn(wr_left(1096),"只传 30 秒",true);
-        wr_btn(wr_right(1096),"分段上传",true);
-    }else wr_btn(done_rect(),submit,true);
+        wr_btn(wr_left(1096),"只传 30 秒",enabled);
+        wr_btn(wr_right(1096),"分段上传",enabled);
+    }else wr_btn(done_rect(),submit,enabled);
 }
 static void wr_submit_extra(unsigned confirmation,bool multiple) {
-    if(s_wr_status.state!=FOLIO_WR_SYNC || s_wr_status.busy)return;
-    if(confirmation==10 && s_wr_aux==2){
-        if(s_wr_upload[0] && folio_weread_command(FOLIO_WR_PUSH_NOTE,0,s_wr_upload))s_wr_upload[0]=0;
-    }else if(s_wr_aux==1 && s_wr_status.time_available){
-        if(confirmation==7 && !s_wr_status.time_enabled)folio_weread_command(FOLIO_WR_ENABLE_TIME,0,NULL);
-        else if(confirmation==8 && s_wr_status.time_enabled)folio_weread_command(FOLIO_WR_DISABLE_TIME,0,NULL);
-        else if(confirmation==9 && wr_time_sendable())
-            folio_weread_command(FOLIO_WR_UPLOAD_TIME,multiple?folio_weread_duration_batch(s_wr_status.pending_seconds):0,NULL);
-    }
+    if(!wr_can_confirm_sync(confirmation))return;
+    if(confirmation==10){
+        if(folio_weread_command(FOLIO_WR_PUSH_NOTE,0,s_wr_upload))s_wr_upload[0]=0;
+    }else if(confirmation==7)folio_weread_command(FOLIO_WR_ENABLE_TIME,0,NULL);
+    else if(confirmation==8)folio_weread_command(FOLIO_WR_DISABLE_TIME,0,NULL);
+    else if(confirmation==9)
+        folio_weread_command(FOLIO_WR_UPLOAD_TIME,multiple?folio_weread_duration_batch(s_wr_status.pending_seconds):0,NULL);
     show_view(VIEW_WEREAD,false);
 }

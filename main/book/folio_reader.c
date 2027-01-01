@@ -1804,6 +1804,18 @@ bool folio_reader_image_size(const folio_reader_t* reader, int* width, int* heig
     *height = image->height;
     return true;
 }
+int folio_reader_overlay_top(const folio_reader_t* reader, int edge) {
+    if (!reader || !reader->ready || reader->scan.pixels || !reader->page) return edge;
+    const page_layout_t* page = reader->page;
+    for (unsigned i = 0; i < page->line_count; ++i) {
+        const line_layout_t* line = &page->lines[i];
+        if (!line->count) continue;
+        int top = page->placements[line->first].baseline - page->ascent;
+        if (top < edge && top + page->font_height > edge) return top < 0 ? 0 : top;
+    }
+    return edge;
+}
+
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer) {
     if (reader == NULL || !reader->ready || framebuffer == NULL) return;
     if (reader->scan.pixels) {

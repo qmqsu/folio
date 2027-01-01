@@ -42,9 +42,11 @@ static void marks_draw(void) {
     }
     if(s_marks->selecting) {
         folio_reader_mark_range(s_reader,fb(),s_marks->first,s_marks->last,true);
-        EpdRect r={24,height()-62,width()-48,56};
+        // A hidden footer leaves only 24 px below the reflowed text.
+        bool above=s_settings.footer_hidden;
+        EpdRect r=above?(EpdRect){24,0,width()-48,44}:(EpdRect){24,height()-62,width()-48,56};
         folio_gfx_fill_rect(fb(),r,PAPER);
-        rule_at(48,r.y,588,RULE);
+        rule_at(GUTTER,above?r.height-1:r.y,width()-2*GUTTER,RULE);
         centered_in(r,24,INK,"点末字完成选取    按键翻页    中键取消");
     }
 }
@@ -103,7 +105,7 @@ static EpdRect mark_sync_rect(void) {
     return (EpdRect){48,rows?252+144*(int)rows:628,588,96};
 }
 static void wr_note_submit(const char* text) {
-    wr_btn(done_rect(),"保存到本机",wr_ime_ready() && text[0]);
+    wr_btn(done_rect(),"保存到本机",wr_note_enabled(text));
 }
 static const char* mark_hint(const folio_wr_note_t* n) {
     if(n->state==FOLIO_WR_UNCERTAIN)return "上传结果待核对，请先下载本书笔记。";
@@ -190,9 +192,9 @@ static void mark_notebook(wr_annotation_view_t* v) {
         label(48,r.y+34,364,24,MUTED,thought?(item->is_private?"私密想法":"想法"):"划线");
         right_label(636,r.y+34,24,item->state==FOLIO_WR_SYNCED?MUTED:INK,mark_status(item));
         if(!thought)folio_gfx_fill_rect(fb(),(EpdRect){48,r.y+58,4,44},INK);
-        const char* text=item->content[0]?item->content:item->quote;
-        label(thought?48:72,r.y+93,590,31,INK,text+strspn(text," \t\r\n"));
-        icon((EpdRect){607,r.y+66,28,28},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
+        const char* text=wr_text_or(item->content,wr_text_or(item->quote,"暂不可用"));
+        label(thought?48:72,baseline_for_center_y(32,text,r.y+80),596,32,INK,text);
+        icon((EpdRect){612,r.y+68,24,24},FOLIO_ICON_CHEVRON_RIGHT,MUTED);
         rule_at(48,r.y+131,588,RULE);
     }
     wr_btn(mark_sync_rect(),"同步本书笔记",true);
@@ -211,8 +213,8 @@ static void mark_confirm(const folio_wr_note_t* n,bool drop) {
         "本机这条记录将移除。重新下载本书笔记，可取回云端仍保留的版本。":
         local?"这条笔记尚未上传，删除后无法恢复。":
         "本次只在本机标记。要从微信读书删除，还需上传这条更改并再次确认。");
-    wr_btn((EpdRect){48,984,588,96},"取消",true);
-    wr_link(done_rect(),drop?"确认放弃本机更改":local?"确认删除":"标记为待删除",true);
+    wr_link(wr_secondary(),"取消",true);
+    wr_btn(done_rect(),drop?"确认放弃本机更改":local?"删除本机笔记":"标记为待删除",true);
 }
 static void draw_marks(void) {
     if(!s_marks){wr_head("笔记不可用","请返回阅读页");return;}
@@ -311,11 +313,11 @@ static void marks_tap(int x,int y) {
     }
     if(v->mode==WR_COMPOSE){
         if(wr_ime_tap(x,y,v->draft,sizeof(v->draft),true))return;
-        if(hit(done_rect(),x,y) && wr_ime_ready() && v->draft[0])mark_save(true);
+        if(hit(done_rect(),x,y) && wr_note_enabled(v->draft))mark_save(true);
         return;
     }
     if(v->mode==WR_REMOVE || v->mode==WR_DROP) {
-        if(hit((EpdRect){48,984,588,96},x,y)){marks_back();return;}
+        if(hit(wr_secondary(),x,y)){marks_back();return;}
         if(!hit(done_rect(),x,y) || !mark_access())return;
         bool ok=v->mode==WR_DROP?folio_wr_notes_discard_change(s_current_book,v->owner,n):
             folio_wr_notes_delete(s_current_book,v->owner,n);

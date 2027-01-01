@@ -211,15 +211,24 @@ static bool online_setup_back(void) {
     s_online_wifi_setup=false;
     online_error("Wi-Fi 设置已返回。请手动重试检查或下载。");show_view(VIEW_UPDATE,true);return true;
 }
+// Offer a separate recheck only when the primary action is no longer Check.
+static bool online_version_action(void) {
+    return !strcmp(s_online_snapshot.channel, "stable") &&
+        (s_online_snapshot.state == FOLIO_ONLINE_AVAILABLE || s_online_snapshot.state == FOLIO_ONLINE_READY);
+}
+static EpdRect online_wifi_rect(void) {
+    return online_version_action() ? (EpdRect){48,984,282,96} : manage_secondary();
+}
+static EpdRect online_recheck_rect(void) { return (EpdRect){354,984,282,96}; }
 static void online_tap(int x,int y) {
     if(online_active()) {
-        if(hit(done_rect(),x,y)) {
+        if(!s_online_stopping && hit(done_rect(),x,y)) {
             online_cancel();show_view(VIEW_UPDATE,false);
         }
         return;
     }
     if(s_download_face) {
-        if(hit((EpdRect){48,984,588,96},x,y)){s_online_wifi_setup=true;enter_wifi_for(VIEW_UPDATE);return;}
+        if(hit(manage_secondary(),x,y)){s_online_wifi_setup=true;enter_wifi_for(VIEW_UPDATE);return;}
         if(hit(done_rect(),x,y)){
             if(!s_online_message[0] && s_online_snapshot.state==FOLIO_ONLINE_FONT_READY)select_font(s_download_face);
             else online_connect(ONLINE_ACTION_FONT);
@@ -227,21 +236,21 @@ static void online_tap(int x,int y) {
         return;
     }
     if(s_online_confirm) {
-        if(hit((EpdRect){48,984,588,96},x,y)){s_online_confirm=false;show_view(VIEW_UPDATE,true);}
+        if(hit(manage_secondary(),x,y)){s_online_confirm=false;show_view(VIEW_UPDATE,true);}
         else if(hit(done_rect(),x,y))online_install();
         return;
     }
-    if(hit((EpdRect){48,232,282,72},x,y) && s_update_local) {
+    if(hit(update_tab_rect(false),x,y) && s_update_local) {
         s_update_local=false;show_view(VIEW_UPDATE,true);return;
     }
-    if(hit((EpdRect){354,232,282,72},x,y) && !s_update_local) {
+    if(hit(update_tab_rect(true),x,y) && !s_update_local) {
         s_update_local=true;inspect_local_update();return;
     }
     if(s_update_local){if(hit(done_rect(),x,y))install_update();return;}
-    if(hit((EpdRect){48,984,282,96},x,y)) {
+    if(hit(online_wifi_rect(),x,y)) {
         s_online_wifi_setup=true;enter_wifi_for(VIEW_UPDATE);return;
     }
-    if(hit((EpdRect){354,984,282,96},x,y)){online_connect(ONLINE_ACTION_CHECK_STABLE);return;}
+    if(online_version_action() && hit(online_recheck_rect(),x,y)){online_connect(ONLINE_ACTION_CHECK_STABLE);return;}
     if(!hit(done_rect(),x,y))return;
     // A debug preview result is observational only; the user UI remains stable-only.
     bool stable=!strcmp(s_online_snapshot.channel,"stable");
@@ -303,48 +312,58 @@ static void refresh_online(void) {
         else show_view(target,true);
         return;
     }
-    if(s_online_stopping && !finished)online_error("操作已取消，可重新检查更新。");
+    if(s_online_stopping && !finished)
+        online_error(s_download_face?"下载已取消。":"操作已取消，可重新检查更新。");
     s_online_stopping=false;
     if(s_view==VIEW_UPDATE)show_view(VIEW_UPDATE,false);
 }
+static void draw_online_progress(int y) {
+    unsigned percent = s_online_snapshot.received >= s_online_snapshot.total ? 100 :
+        (unsigned)((uint64_t)s_online_snapshot.received * 100 / s_online_snapshot.total);
+    char progress[48];
+    snprintf(progress, sizeof(progress), "%u%% · %s", percent, percent == 100 ? "正在完成校验" : "处理中");
+    label(72, y, 612, 24, MUTED, progress);
+    manage_progress(72, y + 26, 540, percent);
+}
 static void draw_online_update(void) {
+    bool busy = online_active();
+    bool stopping = busy && s_online_stopping;
     if(s_download_face) {
         const char *name=folio_font_builtin_label(folio_font_builtin_path(s_download_face));
-        bool busy=online_active();
         bool ready=!s_online_message[0] && s_online_snapshot.state==FOLIO_ONLINE_FONT_READY;
-        page_header("字体","下载字体",name);
-        const char *message=s_online_message[0]?s_online_message:s_online_wait?"正在连接 Wi-Fi":
+        page_header("字体","下载字体",NULL);
+        panel((EpdRect){48,240,588,496});
+        label(72,312,612,38,INK,name);
+        const char *message=s_online_message[0]?s_online_message:stopping?"正在安全停止，请稍候":s_online_wait?"正在连接 Wi-Fi":
+            s_online_snapshot.state==FOLIO_ONLINE_CANCELLED?"下载已取消。":
             s_online_snapshot.message[0]?s_online_snapshot.message:"连接 Wi-Fi 后将字体保存到 TF 卡，下载后可离线阅读。";
-        paragraph(60,368,624,32,52,5,INK,message);
-        if(busy && s_online_snapshot.total) {
-            char percent[32];snprintf(percent,sizeof(percent),"%u%%",(unsigned)(100ull*s_online_snapshot.received/s_online_snapshot.total));
-            label(60,660,620,36,INK,percent);
-        }
-        if(!busy)text_action((EpdRect){48,984,588,96},"设置 Wi-Fi");
-        action(done_rect(),busy?"取消下载":ready?"启用字体":"下载到 TF 卡",true);return;
+        paragraph(72,392,612,28,44,5,INK,message);
+        if(busy && !stopping && !s_online_wait && s_online_snapshot.total)draw_online_progress(660);
+        if(!busy)text_action(manage_secondary(),"Wi-Fi 设置");
+        action_state(done_rect(),stopping?"正在取消":busy?"取消下载":ready?"启用字体":"下载到 TF 卡",
+                     !busy,!stopping);
+        return;
     }
     char current[80];snprintf(current,sizeof(current),"当前版本  %s",esp_app_get_description()->version);
     page_header(s_online_confirm?"取消":"返回",s_online_confirm?"确认安装":"固件升级",current);
     if(s_online_confirm) {
         panel((EpdRect){48,256,588,656});
         label(72,328,612,28,MUTED,"已完成签名与文件完整校验");
-        label(72,404,612,42,INK,s_online_snapshot.version);
+        draw_update_version(404,s_online_snapshot.version);
         label(72,468,612,26,INK,"正式版");
         paragraph(72,552,612,30,46,4,INK,"确认后开始安装并重新启动。请保持供电，不要拔出 TF 卡。");
         paragraph(72,780,612,24,36,3,MUTED,"需要有效电量至少 20%，且无低电量警告。书籍、字体资源和分区不会被更新。");
-        text_action((EpdRect){48,984,588,96},"暂不安装");action(done_rect(),"确认安装并重启",true);return;
+        text_action(manage_secondary(),"暂不安装");action(done_rect(),"确认安装并重启",true);return;
     }
-    bool busy=online_active();
-    action_state((EpdRect){48,232,282,72},"在线更新",true,!busy);
-    action_state((EpdRect){354,232,282,72},"本地 TF 卡",false,!busy);
+    draw_update_tabs(!busy);
     label(48,360,636,26,MUTED,"正式版 · 仅手动检查，结束后关闭 Wi-Fi");
-    panel((EpdRect){48,480,588,448});
+    panel((EpdRect){48,400,588,528});
     const char* title="手动检查更新";
     switch(s_online_snapshot.state) {
         case FOLIO_ONLINE_CHECKING:title="正在检查签名发布";break;
         case FOLIO_ONLINE_AVAILABLE:title="发现新版本";break;
         case FOLIO_ONLINE_DOWNLOADING:title="正在下载并校验";break;
-        case FOLIO_ONLINE_READY:title="文件已验证，可以安装";break;
+        case FOLIO_ONLINE_READY:title="更新文件已验证";break;
         case FOLIO_ONLINE_INSTALLING:title="正在安装，请保持供电";break;
         case FOLIO_ONLINE_INSTALLED:title="安装成功，正在重新启动";break;
         case FOLIO_ONLINE_NO_RELEASE:title="暂无可用发布";break;
@@ -352,28 +371,28 @@ static void draw_online_update(void) {
         case FOLIO_ONLINE_CANCELLED:title="操作已取消";break;
         default:break;
     }
-    if(s_online_wait)title="正在连接已保存网络";
-    if(s_online_stopping && busy)title="正在安全停止，请稍候";
-    label(72,540,612,32,INK,title);
-    if(s_online_snapshot.version[0])label(72,600,612,36,INK,s_online_snapshot.version);
-    const char* message=s_online_message[0]?s_online_message:s_online_wait?"连接成功后继续。可以随时取消或返回。":
-        s_online_snapshot.message[0]?s_online_snapshot.message:"使用已保存的 Wi-Fi 检查更新。下载不会自动安装，安装前还需再次确认。";
-    paragraph(72,664,612,26,40,4,INK,message);
-    if(s_online_snapshot.total && s_online_snapshot.state==FOLIO_ONLINE_DOWNLOADING) {
-        unsigned percent=(unsigned)((uint64_t)s_online_snapshot.received*100/s_online_snapshot.total);if(percent>100)percent=100;
-        char progress[48];snprintf(progress,sizeof(progress),"%u%% · %s",percent,percent==100?"正在完成校验":"处理中");
-        label(72,858,612,24,MUTED,progress);
-        epd_fill_rect((EpdRect){72,884,540,8},RULE,fb());
-        if(percent)epd_fill_rect((EpdRect){72,884,(int)(540*percent/100),8},INK,fb());
-    } else if(s_online_snapshot.state==FOLIO_ONLINE_INSTALLING)
+    if (stopping) title = "正在安全停止，请稍候";
+    else if (s_online_wait) title = "正在连接已保存网络";
+    else if (s_online_message[0]) title = "更新提示";
+    label(72,472,612,38,INK,title);
+    bool version = !s_online_wait && s_online_snapshot.version[0];
+    if(version)draw_update_version(540,s_online_snapshot.version);
+    const char* message=s_online_message[0]?s_online_message:stopping?"请保持供电，不要拔出 TF 卡。":
+        s_online_wait?"连接成功后继续。可以随时取消或返回。":
+        s_online_snapshot.message[0] && s_online_snapshot.state!=FOLIO_ONLINE_FONT_READY?
+            s_online_snapshot.message:"使用已保存的 Wi-Fi 检查更新。下载不会自动安装，安装前还需再次确认。";
+    paragraph(72,version?608:544,612,26,40,version?5:6,INK,message);
+    if(!stopping && !s_online_wait && s_online_snapshot.total && s_online_snapshot.state==FOLIO_ONLINE_DOWNLOADING) {
+        draw_online_progress(858);
+    } else if(!stopping && s_online_snapshot.state==FOLIO_ONLINE_INSTALLING)
         label(72,860,612,24,MUTED,"正在复验与安装，请勿拔卡");
-    else if(s_online_snapshot.notes[0] && !s_online_message[0])paragraph(72,844,612,22,30,2,MUTED,s_online_snapshot.notes);
+    else if(!busy && s_online_snapshot.notes[0] && !s_online_message[0])paragraph(72,844,612,22,30,2,MUTED,s_online_snapshot.notes);
     if(busy) {
-        label(48,1036,636,24,MUTED,"返回或 KEY2 同样会取消，等待安全停止");
-        action_state(done_rect(),s_online_stopping?"正在取消":"取消操作",false,!s_online_stopping);
+        if(!stopping)centered(342,1036,588,24,MUTED,"返回或 KEY2 同样会取消，等待安全停止");
+        action_state(done_rect(),stopping?"正在取消":"取消操作",false,!stopping);
     } else {
-        action((EpdRect){48,984,282,96},"Wi-Fi 设置",false);
-        action((EpdRect){354,984,282,96},"重新检查",false);
+        action(online_wifi_rect(),"Wi-Fi 设置",false);
+        if(online_version_action())action(online_recheck_rect(),"重新检查",false);
         bool stable=!strcmp(s_online_snapshot.channel,"stable");
         const char* button=s_online_snapshot.state==FOLIO_ONLINE_READY && stable?"安装此版本":
             s_online_snapshot.state==FOLIO_ONLINE_AVAILABLE && stable?"下载此版本":"检查更新";

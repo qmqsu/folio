@@ -49,4 +49,5 @@ fi
 folio_python=${FOLIO_PYTHON:-python3}
 "$folio_python" tools/tests/pgm_to_png.py "$folio_output"
 "$folio_python" tools/tests/preview_contact_sheet.py "$folio_output"
+"$folio_python" tools/tests/preview_design_guide.py "$folio_output" "$folio_version"
 echo "Native grayscale previews: $folio_output"

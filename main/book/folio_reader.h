@@ -50,6 +50,8 @@ bool folio_reader_turn(folio_reader_t* reader, bool next);
 bool folio_reader_next(folio_reader_t* reader);
 bool folio_reader_previous(folio_reader_t* reader);
 void folio_reader_draw(folio_reader_t* reader, uint8_t* framebuffer);
+// Move an overlay edge up to avoid splitting a laid-out line of text.
+int folio_reader_overlay_top(const folio_reader_t* reader, int edge);
 typedef struct {
     char key[17];
     uint16_t top, width, height; // A zero height denotes a dedicated image page.

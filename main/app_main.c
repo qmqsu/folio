@@ -1293,18 +1293,31 @@ static void handle_tap(int x,int y) {
         for(unsigned i=0;i<folio_activity_recent_count(s_activity);++i)
             if(hit(home_recent_rect(i),x,y)){open_recent(i);return;}
     } else if(s_view==VIEW_HOME_SETTINGS) {
-        if(hit((EpdRect){348,216,288,96},x,y)){s_settings_tab=1;s_settings_return=VIEW_SYSTEM;show_view(VIEW_SETTINGS,true);return;}
+        if(hit(power_tab_rect(1),x,y)){s_settings_tab=1;s_settings_return=VIEW_SYSTEM;show_view(VIEW_SETTINGS,true);return;}
         uint8_t old_chart=s_settings.home_chart,old_style=s_settings.keep_page_on_lock;
-        for(unsigned i=0;i<2;++i)if(hit((EpdRect){48+(int)i*300,400,288,96},x,y))s_settings.home_chart=i;
-        for(unsigned i=0;i<3;++i){
-            if(hit((EpdRect){48+(int)i*200,576,188,96},x,y))s_settings.keep_page_on_lock=(s_settings.keep_page_on_lock&12u)|i;
-            if(hit((EpdRect){48+(int)i*200,752,188,96},x,y))s_settings.keep_page_on_lock=(s_settings.keep_page_on_lock&3u)|(i<<2);
+        EpdRect chart = appearance_chart_rect();
+        int chart_choice = ui_segment_hit(chart.x, chart.y + chart.height / 2, chart.width, 2, x, y);
+        if (chart_choice >= 0) s_settings.home_chart = chart_choice;
+        for (int off = 0; off < 2; ++off) {
+            if (hit(appearance_preview_rect(off), x, y)) {
+                s_lock_preview_return = VIEW_HOME_SETTINGS;
+                s_lock_preview_off = off;
+                show_view(VIEW_LOCK_PREVIEW, true);
+                return;
+            }
+            if (hit(appearance_picker_rect(off), x, y)) {
+                s_overlay_picker = !off;
+                s_wallpaper_page = 0;
+                load_wallpapers();
+                return;
+            }
+            EpdRect group = appearance_style_rect(off);
+            for (int i = 0; i < 3; ++i) {
+                if (!hit(ui_segment_rect(group, 3, i), x, y)) continue;
+                if (off) s_settings.keep_page_on_lock = (old_style & 3u) | (i << 2);
+                else s_settings.keep_page_on_lock = (old_style & 12u) | i;
+            }
         }
-        if(hit((EpdRect){48,864,282,96},x,y)||hit((EpdRect){354,864,282,96},x,y)){
-            s_overlay_picker=x<342;s_wallpaper_page=0;load_wallpapers();return;
-        }
-        if(hit((EpdRect){48,976,282,96},x,y)||hit((EpdRect){354,976,282,96},x,y)){
-            s_lock_preview_return=VIEW_HOME_SETTINGS;s_lock_preview_off=x>=342;show_view(VIEW_LOCK_PREVIEW,true);return;}
         if(old_chart==s_settings.home_chart && old_style==s_settings.keep_page_on_lock)return;
         if(!folio_settings_save(&s_settings))show_error("设置尚未保存，请重试。",VIEW_HOME_SETTINGS);
         else show_view(VIEW_HOME_SETTINGS,false);
@@ -1368,7 +1381,7 @@ static void handle_tap(int x,int y) {
     } else if(s_view==VIEW_TOOLS) {
         int top=width()>height()?202:480;
         if(folio_reader_wr_native(s_reader) && hit(mark_menu_rect(),x,y)){marks_list(0);return;}
-        if(y<top || hit((EpdRect){56,top+24,width()-316,116},x,y) || hit(tool_bottom(2),x,y)) {tools_action(0);return;}
+        if(y<top || hit((EpdRect){56,top+24,width()-316,116},x,y) || hit(resume_rect(),x,y)) {tools_action(0);return;}
         const int actions[]={1,3,2,4,5,6};
         for(unsigned i=0;i<6;++i)if(hit(tool_rect(i),x,y)){tools_action(actions[i]);return;}
         if(hit(tool_bottom(0),x,y))tools_action(7);
@@ -1379,8 +1392,11 @@ static void handle_tap(int x,int y) {
         if(row<0)return;
         size_t index=s_list_page*list_rows()+(size_t)row;
         if(s_view==VIEW_FONTS) {
-            if(index>0 && index<FOLIO_FONT_BUILTIN_COUNT && x>=470 && strcmp(s_fonts[index],s_active_font) &&
-               (s_font_repair_face==index || !folio_font_builtin_installed(s_fonts[index]))) {
+            if (index>=s_font_count) return;
+            bool available=font_action_available(index);
+            EpdRect command=resource_action(list_row_rect(row));
+            if (available && x>=command.x-16 && x<command.x) return;
+            if(available && hit(command,x,y)) {
                 s_download_face=index;s_update_local=false;s_online_message[0]=0;
                 s_online_confirm=false;memset(&s_online_snapshot,0,sizeof(s_online_snapshot));
                 show_view(VIEW_UPDATE,true);
@@ -1389,8 +1405,11 @@ static void handle_tap(int x,int y) {
         }
         size_t count=s_view==VIEW_TOC?folio_reader_chapter_count(s_reader):folio_reader_bookmark_count(s_reader);
         if(index>=count)return;
-        if(s_view==VIEW_BOOKMARKS && x>=540) {s_pending_bookmark=index;show_view(VIEW_BOOKMARK_DELETE,true);return;}
-        if(s_view==VIEW_BOOKMARKS && x>=524)return;
+        if(s_view==VIEW_BOOKMARKS) {
+            EpdRect command=ui_list_action_rect(list_row_rect(row));
+            if(hit(command,x,y)) {s_pending_bookmark=index;show_view(VIEW_BOOKMARK_DELETE,true);return;}
+            if(x>=command.x-16)return;
+        }
         show_busy("正在定位阅读位置"); (void)folio_font_set_size(s_font,s_settings.font_size);
         bool okay=s_view==VIEW_TOC?folio_reader_jump_chapter(s_reader,index):folio_reader_jump_bookmark(s_reader,index);
         if(okay)show_view(VIEW_READING,true); else show_error(folio_reader_error(s_reader),VIEW_READING);
@@ -1412,15 +1431,14 @@ static void handle_tap(int x,int y) {
         }
     } else if(s_view==VIEW_SETTINGS) {
         if(hit((EpdRect){48,216,588,96},x,y)) {
-            bool right=x>=342;
-            if(s_settings_tab==1){if(!right)show_view(VIEW_HOME_SETTINGS,true);return;}
+            if(s_settings_tab==1){if(hit(power_tab_rect(0),x,y))show_view(VIEW_HOME_SETTINGS,true);return;}
             for(unsigned i=0;i<3;++i)if(hit(reading_choice(216,i),x,y) && s_settings_tab!=reading_tabs[i]){
                 s_settings_tab=reading_tabs[i];show_view(VIEW_SETTINGS,true);break;
             }
             return;
         }
         if(!s_settings_tab) {
-            if(hit((EpdRect){48,328,588,160},x,y)){enter_fonts();return;}
+            if(hit(type_preview_rect(),x,y)){enter_fonts();return;}
             if (folio_font_has_weight(s_font)) {
                 if(hit(setting_step(4,-1),x,y)){change_setting(16,-1);return;}
                 if(hit(setting_step(4,1),x,y)){change_setting(16,1);return;}
@@ -1429,16 +1447,16 @@ static void handle_tap(int x,int y) {
                 if(hit(setting_step(i,-1),x,y)){change_setting(i,-1);return;}
                 if(hit(setting_step(i,1),x,y)){change_setting(i,1);return;}
             }
-            bool indent=FOLIO_FIRST_LINE_INDENT(&s_settings);int t=toggle_hit(1064,x,y,indent);
+            bool indent=FOLIO_FIRST_LINE_INDENT(&s_settings);int t=toggle_hit(TYPE_INDENT_Y,x,y,indent);
             if(t>=0 && t!=(int)indent)change_setting(4,t?1:-1);
         } else if(s_settings_tab==1) {
             for(int i=0;i<2;++i) {
                 if(hit(setting_step(i,-1),x,y)){change_setting(5+i,-1);return;}
                 if(hit(setting_step(i,1),x,y)){change_setting(5+i,1);return;}
             }
-            int t=toggle_hit(560,x,y,s_settings.auto_resume);
+            int t=toggle_hit(POWER_RESUME_Y,x,y,s_settings.auto_resume);
             if(t>=0){if(t!=(int)(s_settings.auto_resume!=0))change_setting(7,1);return;}
-            t=toggle_hit(672,x,y,s_settings.auto_shutdown_enabled);
+            t=toggle_hit(POWER_SHUTDOWN_Y,x,y,s_settings.auto_shutdown_enabled);
             if(t>=0){if(t!=(int)(s_settings.auto_shutdown_enabled!=0))change_setting(14,1);return;}
             for(unsigned i=0;i<AUTO_SHUTDOWN_CHOICES;++i)if(hit(auto_shutdown_choice(i),x,y)){
                 change_setting(15,(int)i);return;
@@ -1457,7 +1475,7 @@ static void handle_tap(int x,int y) {
                     if (hit(turn_choice(1,col),x,y)) second=col;
                 }
                 choice.tap_layout=layouts[vertical][second];
-                int shake=toggle_hit(702,x,y,choice.shake_next);
+                int shake=toggle_hit(TURN_SHAKE_Y,x,y,choice.shake_next);
                 if(shake>=0)choice.shake_next=shake;
                 for(unsigned i=0;i<FOLIO_TURN_COUNT;++i)
                     if(hit(animation_choice(i),x,y))choice.page_animation=(uint8_t)i;
@@ -1479,15 +1497,15 @@ static void handle_tap(int x,int y) {
                 show_view(VIEW_SETTINGS,false);
                 return;
             }
-            int t=toggle_hit(336,x,y,!s_settings.footer_hidden);
+            int t=toggle_hit(DISPLAY_FOOTER_Y,x,y,!s_settings.footer_hidden);
             if(t>=0){if(t!=(int)!s_settings.footer_hidden)change_setting(9,1);return;}
             for(unsigned i=0;i<2;++i) {
-                if(hit(toggle_rect(448,i!=0),x,y)){change_setting(10,(int)i);return;}
-                if(hit(toggle_rect(560,i!=0),x,y)){change_setting(11,(int)i);return;}
+                if(hit(toggle_rect(DISPLAY_MODE_Y,i!=0),x,y)){change_setting(10,(int)i);return;}
+                if(hit(toggle_rect(DISPLAY_SCOPE_Y,i!=0),x,y)){change_setting(11,(int)i);return;}
             }
             for(unsigned i=0;i<3;++i) {
-                if(hit((EpdRect){48+(int)i*200,716,188,96},x,y)){change_setting(12,(int)i);return;}
-                if(hit((EpdRect){48+(int)i*200,880,188,96},x,y)){change_setting(13,(int)i);return;}
+                if(hit(ui_segment_target(48, DISPLAY_LINE_Y, 588, 3, i),x,y)){change_setting(12,(int)i);return;}
+                if(hit(ui_segment_target(48, DISPLAY_SHADE_Y, 588, 3, i),x,y)){change_setting(13,(int)i);return;}
             }
         }
     } else if(s_view==VIEW_SYSTEM) {
@@ -1629,7 +1647,7 @@ static void refresh_home_clock(void) {
         folio_gfx_fill_rect(fb(), strip, PAPER);draw_rail_clock();present_region(strip);
         s_last_activity=idle;
     }
-    if(s_view==VIEW_READING && s_font && s_reader && !s_reader_cover && !s_settings.footer_hidden &&
+    if(s_view==VIEW_READING && s_font && s_reader && !s_reader_cover && !s_settings.footer_hidden && !marks_selecting() &&
        minute!=s_reader_clock_minute) {
         int64_t idle=s_last_activity;
         folio_gfx_fill_rect(fb(), reader_clock_rect(), PAPER);
